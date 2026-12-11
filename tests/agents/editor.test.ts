@@ -365,16 +365,31 @@ describe("editor: fence length", () => {
     }
   });
 
-  it("a pair is refused when a line it would replace matches its own markers, at that fence only", () => {
+  it("a bare divider line alone never refuses: a setext file accepts edits to its body and its title at fence 7", () => {
     const text = "Title\n=======\nbody\n";
-    // a parsed SEARCH can't hold its own divider, so this takes a pair built by hand
-    const pair = (fence: number) => ({ search: ["Title", "======="], replace: ["New", "==="], fence });
-    const why = "README.md contains a line that matches this pair's markers; use a longer fence";
-    expect(applyPairs(text, "README.md", [pair(7)])).toEqual({ text, rejected: [{ path: "README.md", reason: why, search: "Title" }] });
-    expect(applyPairs(text, "README.md", [pair(8)])).toEqual({ text: "New\n===\nbody\n", rejected: [] });
+    expect(applyPairs(text, "a.md", [{ search: ["body"], replace: ["text"], fence: 7 }])).toEqual({ text: "Title\n=======\ntext\n", rejected: [] });
+    expect(applyPairs(text, "a.md", [{ search: ["Title"], replace: ["Name"], fence: 7 }])).toEqual({ text: "Name\n=======\nbody\n", rejected: [] });
   });
 
-  it("a REPLACE holding the pair's markers is split by the parser into two pairs; the file's own marker lines no longer stop that", async () => {
+  it("a file with an OPEN marker line refuses at that fence and accepts at a longer one", () => {
+    const text = "intro\n<<<<<<< SEARCH\nbody\n";
+    const pair = (fence: number) => ({ search: ["body"], replace: ["text"], fence });
+    const why = "a.md contains a line that matches this pair's markers; use a longer fence";
+    expect(applyPairs(text, "a.md", [pair(7)])).toEqual({ text, rejected: [{ path: "a.md", reason: why, search: "body" }] });
+    expect(applyPairs(text, "a.md", [pair(8)])).toEqual({ text: "intro\n<<<<<<< SEARCH\ntext\n", rejected: [] });
+  });
+
+  it("a CLOSE marker line in the file refuses too", () => {
+    const text = "intro\n>>>>>>> REPLACE\nbody\n";
+    expect(applyPairs(text, "a.md", [{ search: ["body"], replace: ["x"], fence: 7 }]).rejected).toHaveLength(1);
+  });
+
+  it("a merge-conflict style `<<<<<<< HEAD` line is not a marker", () => {
+    const text = "<<<<<<< HEAD\nbody\n";
+    expect(applyPairs(text, "a.md", [{ search: ["body"], replace: ["x"], fence: 7 }])).toEqual({ text: "<<<<<<< HEAD\nx\n", rejected: [] });
+  });
+
+  it("a REPLACE holding a full default-fence example is split into two pairs, and refused when the file already holds such an example", async () => {
     const r = await root();
     const doc = "Title\nExample:\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\n";
     await writeFile(join(r, "help.md"), doc);
@@ -382,10 +397,10 @@ describe("editor: fence length", () => {
     const split = parseBlocks(fenced(7, "help.md", ["Title", "Title2\n>>>>>>> REPLACE\n<<<<<<< SEARCH\nold\n=======\nolder"]));
     expect(split).toMatchObject([{ path: "help.md", pairs: [{ search: ["Title"] }, { search: ["old"] }] }]);
     expect(split[0]).not.toHaveProperty("malformed");
-    // neither SEARCH touches a marker line, so both apply (the whole-file check used to refuse this)
     const res = await applyBlocks(r, split, ["help.md"]);
-    expect(res.rejected).toEqual([]);
-    expect(await readFile(join(r, "help.md"), "utf8")).toBe(doc.replace("Title", "Title2").replace("old", "older"));
+    expect(res.written).toEqual([]);
+    expect(res.rejected).toHaveLength(2);
+    expect(await readFile(join(r, "help.md"), "utf8")).toBe(doc);
   });
 
   it("an EDIT header inside a FILE block is content", () => {

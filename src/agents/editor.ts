@@ -215,8 +215,8 @@ const loose = (a: string, b: string) => a.trimEnd() === b.trimEnd();
  * The file's text after one EDIT block's pairs, and every pair that couldn't apply. A SEARCH must match exactly
  * one place, ignoring each line's `\r`; when nothing matches exactly, trailing whitespace is ignored once more, and
  * nothing fuzzier. A SEARCH that matches once exactly but more than once without trailing whitespace is ambiguous.
- * A failed pair is skipped and the next is checked against the text so far. A pair is refused when one of the lines it
- * would replace matches that pair's own markers. The last replacement line keeps the ending of the last line it replaces,
+ * A failed pair is skipped and the next is checked against the text so far. A pair is refused when the file has a whole
+ * line equal to that pair's OPEN or CLOSE marker, since a REPLACE holding them would have been split into two pairs. The last replacement line keeps the ending of the last line it replaces,
  * the others the ending of the line in their place; added lines take the ending most of the file's lines have.
  * `original` is the file as it is on disk, to tell when an earlier pair in the answer made the copy that makes a
  * SEARCH ambiguous.
@@ -251,10 +251,12 @@ export function applyPairs(text: string, path: string, pairs: EditPair[], origin
       fail(`the SEARCH text isn't in ${path}`);
       continue;
     }
-    // a marker line among the lines being replaced would have ended the pair early, so what was parsed may not be
-    // what was meant; one elsewhere in the file (a setext underline) has nothing to do with this edit
-    const f = fence(pair.fence);
-    if (lines.text.slice(at, at + search.length).some((l) => f.search.test(l) || f.divider.test(l) || f.replace.test(l))) {
+    // a REPLACE that holds this pair's own markers is split by the parser into two pairs, and a parsed pair can't
+    // show it, so the file is the tell: a whole line equal to this pair's OPEN or CLOSE marker anywhere in it (a bare
+    // divider, like a setext underline, or a merge-conflict `<<<<<<< HEAD`, is not one) means the answer is suspect
+    const open = `${"<".repeat(pair.fence)} SEARCH`;
+    const close = `${">".repeat(pair.fence)} REPLACE`;
+    if (lines.text.some((l) => l === open || l === close)) {
       fail(`${path} contains a line that matches this pair's markers; use a longer fence`);
       continue;
     }
