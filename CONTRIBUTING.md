@@ -26,4 +26,4 @@ Publishing to npm runs in GitHub Actions (`.github/workflows/publish.yml`). To r
 
 The workflow checks that the tag matches `package.json`, runs the tests, and publishes `@tensorcost/pairloop`. A version that's already on npm is skipped. You can also run it by hand from the Actions tab to publish the version in `package.json`.
 
-It needs one repository secret, `NPM_TOKEN`: an npm access token that can publish to the `@tensorcost` scope. npm adds a provenance statement only when the repository is public.
+It publishes with npm trusted publishing (OIDC), so no npm token is stored in the repository. Set it up once on npmjs.com, in the package's settings under Trusted publisher: GitHub Actions, organization `vaadhlabs`, repository `pairloop`, workflow `publish.yml`. The fields are case-sensitive, and the package has to exist on npm first, so the very first version is published by hand (`npm publish --access public`, signed in to npm with access to `@tensorcost`) or with an `NPM_TOKEN` repository secret, which the workflow uses when it's set. npm adds a provenance statement only when the repository is public.
