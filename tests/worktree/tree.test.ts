@@ -177,7 +177,7 @@ describe("tree", () => {
 
   it("tree: setup output is bounded", async () => {
     const root = await project();
-    const err = await createRunTree(root, "r1", cfg({ setup: "node -e \"for(let i=0;i<5000;i++)console.log('line'+i);process.exit(1)\"" }), O).catch((e) => e);
+    const err = await createRunTree(root, "r1", cfg({ setup: "node -e \"for(let i=0;i<5000;i++)console.log('line'+i);process.exitCode=1\"" }), O).catch((e) => e);
     expect(err.message).toMatch(/line4999/);
     expect(err.message).not.toMatch(/line1\n/);
   });
