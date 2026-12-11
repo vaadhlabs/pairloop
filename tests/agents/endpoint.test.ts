@@ -543,4 +543,109 @@ describe("endpoint chat: streamed answers", () => {
     const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 5000 });
     expect(r).toEqual({ ok: false, error: `the connection to ${s.base} closed before the answer finished` });
   });
+
+  it("a stream that closes cleanly without its end is an unfinished answer, in either shape", async () => {
+    const oa = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.end(oaChunk("half an answ"));
+    });
+    const an = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.end(anChunk("half an answ"));
+    });
+    for (const [s, api] of [[oa, undefined], [an, "anthropic"]] as const) {
+      const r = await chat({ endpoint: s.base, ...(api ? { api } : {}) }, "", "m", undefined, "hi", { timeoutMs: 5000 });
+      expect(r).toEqual({ ok: false, error: `the connection to ${s.base} closed before the answer finished` });
+    }
+  });
+
+  it("an OpenAI chunk with a finish_reason ends the answer even without [DONE]", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.end(`${oaChunk("all ")}data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "done" }, finish_reason: "stop" }] })}\n\n`);
+    });
+    expect(await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 5000 })).toEqual({ ok: true, text: "all done" });
+  });
+
+  it("an answer cut at the model's output limit is marked, streamed or whole, in either shape", async () => {
+    const oa = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.end(`${oaChunk("cut")}data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "length" }] })}\n\ndata: [DONE]\n\n`);
+    });
+    const an = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.write(anChunk("cut"));
+      res.write(`event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}\n\n`);
+      res.end(`event: message_stop\ndata: {"type":"message_stop"}\n\n`);
+    });
+    const oaJson = await raw((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "cut" }, finish_reason: "length" }] }));
+    });
+    const anJson = await raw((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ content: [{ type: "text", text: "cut" }], stop_reason: "max_tokens" }));
+    });
+    for (const [s, api] of [[oa, undefined], [an, "anthropic"], [oaJson, undefined], [anJson, "anthropic"]] as const) {
+      const r = await chat({ endpoint: s.base, ...(api ? { api } : {}) }, "", "m", undefined, "hi", { timeoutMs: 5000 });
+      expect(r).toEqual({ ok: true, text: "cut", truncated: true });
+    }
+  });
+
+  it("an edit cut at the output limit fails; a read-only step keeps the text", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.end(`${oaChunk("=== FILE: a.txt ===\nnew a\n=== END FILE ===\n=== FILE: b.txt ===\nhal")}data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "length" }] })}\n\ndata: [DONE]\n\n`);
+    });
+    const t = await gitTask({ mode: "edit", allowedPaths: ["a.txt", "b.txt"] });
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    expect(r.ok).toBe(false);
+    expect(r.error).toBe("the model stopped at its output limit before finishing");
+    await expect(readFile(join(t.cwd, "a.txt"), "utf8")).rejects.toThrow();
+
+    const ro = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(await task());
+    expect(ro.ok).toBe(true);
+    expect(ro.stdout).toContain("=== FILE: a.txt ===");
+  });
+
+  it("an error event's message is cut to its first line", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.end(`data: ${JSON.stringify({ error: { message: "model crashed\n  at frame 1\n  at frame 2" } })}\n\n`);
+    });
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 5000 });
+    expect(r.ok === false && r.error).toBe("the endpoint sent an error: model crashed");
+  });
+
+  it("the user name is hidden from errors along with the password", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(403, { "content-type": "text/plain" });
+      res.end("user alice-admin may not use this model");
+    });
+    const r = await chat({ endpoint: s.base.replace("http://", "http://alice-admin:pw-1234@") }, "", "m", undefined, "hi", { timeoutMs: 5000 });
+    expect(r.ok === false && r.error).toBe("HTTP 403: user [redacted] may not use this model");
+  });
+
+  it("a redirect names where it points, scrubbed", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(307, { location: "https://elsewhere.example/v1/chat/completions?key=sk-redir-5" });
+      res.end();
+    });
+    const r = await chat({ endpoint: s.base }, "sk-redir-5", "m", undefined, "hi", { timeoutMs: 5000 });
+    expect(r.ok === false && r.error).toBe("HTTP 307 -> https://elsewhere.example/v1/chat/completions?key=[redacted]");
+  });
+
+  it("an upper-case HTTPS:// address is sent over https", async () => {
+    const r = await chat({ endpoint: "HTTPS://127.0.0.1:1/v1" }, "", "m", undefined, "hi", { timeoutMs: 5000 });
+    expect(r.ok === false && r.error).toBe("no answer from HTTPS://127.0.0.1:1/v1 (connection refused)");
+  });
+
+  it("an event stream sent with the wrong content type is still read as one", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(`${oaChunk("streamed ")}${oaChunk("anyway")}data: [DONE]\n\n`);
+    });
+    expect(await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 5000 })).toEqual({ ok: true, text: "streamed anyway" });
+  });
 });
+

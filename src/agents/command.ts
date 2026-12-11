@@ -94,14 +94,17 @@ const MIN_KEY = 4;
 
 /**
  * The result with the role's key (from api_key_env, which a preset may hand the tool) and the endpoint's user and
- * password hidden from stderr and the error, so a tool that echoes them can't carry them into the log or a reason.
+ * password hidden from stdout, stderr and the error, so a tool that echoes them can't carry them into the log, a
+ * reason or the saved output. Output files the tool wrote itself are read later and are not touched.
  */
 function hideSecrets(res: AgentResult, rc: RoleConfig): AgentResult {
   const key = rc.api_key_env ? process.env[rc.api_key_env] ?? "" : "";
-  const { secrets, fragments } = rc.endpoint ? splitUserinfo(rc.endpoint) : { secrets: [], fragments: [] };
+  const { secrets, fragments, names } = rc.endpoint ? splitUserinfo(rc.endpoint) : { secrets: [], fragments: [], names: [] };
   const all = [key.length >= MIN_KEY ? key : "", ...secrets].filter(Boolean);
-  if (!all.length) return res;
-  return { ...res, stderr: scrub(res.stderr, all, fragments), ...(res.error ? { error: scrub(res.error, all, fragments) } : {}) };
+  const parts = [...fragments, ...names];
+  if (!all.length && !parts.some((p) => p.length >= MIN_KEY)) return res;
+  const hide = (t: string) => scrub(t, all, parts);
+  return { ...res, stdout: hide(res.stdout), stderr: hide(res.stderr), ...(res.error ? { error: hide(res.error) } : {}) };
 }
 
 export class CommandAgent implements Agent {

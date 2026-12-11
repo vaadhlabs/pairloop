@@ -143,7 +143,7 @@ export function authHeaders(api: "openai" | "anthropic" | undefined, key: string
 }
 
 export type ChatResult =
-  | { ok: true; text: string }
+  | { ok: true; text: string; truncated?: true }
   | { ok: false; error: string; stderr?: string; timedOut?: boolean };
 
 /** The first non-empty line of a text, capped, for a one-line error. */
@@ -175,26 +175,47 @@ function noAnswer(e: unknown): string {
 /** Thrown while reading a streamed answer: the endpoint said in an event that it failed. */
 class StreamError extends Error {
   constructor(public data: string, message: string) {
-    super(message);
+    super(firstLine(message));
   }
 }
 
+/** What an answer came to: its text, whether it ended as the API says an answer ends, whether the output limit cut it. */
+type Answer = { text: string; finished: boolean; truncated: boolean };
+
 /**
- * The text of a server-sent event stream, in either API shape: OpenAI-style `data: {...}` chunks
- * (`choices[0].delta.content`, ending at `data: [DONE]`) and Anthropic-style events (`content_block_delta` with
- * `delta.text`, ending at `message_stop`). An `error` event throws StreamError.
+ * Reads server-sent events in either API shape, fed in pieces as they arrive: OpenAI-style `data: {...}` chunks
+ * (`choices[0].delta.content`, finished by a `finish_reason` or `data: [DONE]`) and Anthropic-style events
+ * (`content_block_delta` with `delta.text`, finished by `message_stop`). An answer the output limit cut
+ * (`finish_reason: "length"`, `stop_reason: "max_tokens"`) is marked truncated. An `error` event throws StreamError.
  */
-async function readEvents(res: IncomingMessage): Promise<string> {
-  let text = "";
-  let pending = "";
-  const event = (block: string): boolean => {
+class EventReader {
+  readonly answer: Answer = { text: "", finished: false, truncated: false };
+  private pending = "";
+
+  /** Takes the next piece of the stream; true once the answer has ended. */
+  feed(chunk: string): boolean {
+    this.pending += chunk;
+    const blocks = this.pending.split(/\r?\n\r?\n/);
+    this.pending = blocks.pop()!;
+    return blocks.some((b) => this.event(b));
+  }
+
+  /** The stream closed: reads what is left. */
+  end(): Answer {
+    if (this.pending.trim()) this.event(this.pending);
+    this.pending = "";
+    return this.answer;
+  }
+
+  private event(block: string): boolean {
+    const a = this.answer;
     const data = block
       .split(/\r?\n/)
       .filter((l) => l.startsWith("data:"))
       .map((l) => l.slice(5).replace(/^ /, ""))
       .join("\n");
     if (!data) return false;
-    if (data.trim() === "[DONE]") return true;
+    if (data.trim() === "[DONE]") return (a.finished = true);
     let json: any;
     try {
       json = JSON.parse(data);
@@ -203,24 +224,26 @@ async function readEvents(res: IncomingMessage): Promise<string> {
     }
     if (json?.type === "error" || json?.error) {
       const err = json.error;
-      throw new StreamError(data, typeof err?.message === "string" ? err.message : typeof err === "string" ? err : firstLine(data));
+      throw new StreamError(data, typeof err?.message === "string" ? err.message : typeof err === "string" ? err : data);
     }
-    if (json?.type === "message_stop") return true;
-    if (json?.type === "content_block_delta" && typeof json.delta?.text === "string") text += json.delta.text;
-    const c = json?.choices?.[0]?.delta?.content;
-    if (typeof c === "string") text += c;
-    return false;
-  };
-  res.setEncoding("utf8");
-  for await (const chunk of res as AsyncIterable<string>) {
-    pending += chunk;
-    const blocks = pending.split(/\r?\n\r?\n/);
-    pending = blocks.pop()!;
-    for (const b of blocks) if (event(b)) return text;
+    if (json?.type === "message_stop") return (a.finished = true);
+    if (json?.type === "message_delta" && json.delta?.stop_reason === "max_tokens") a.truncated = true;
+    if (json?.type === "content_block_delta" && typeof json.delta?.text === "string") a.text += json.delta.text;
+    const choice = json?.choices?.[0];
+    if (typeof choice?.delta?.content === "string") a.text += choice.delta.content;
+    if (choice?.finish_reason) {
+      a.finished = true;
+      if (choice.finish_reason === "length") a.truncated = true;
+    }
+    return false; // a finish_reason comes before [DONE]; keep reading to the end of the stream
   }
-  // a server that closes the stream without a closing event: what came is the answer
-  if (pending.trim()) event(pending);
-  return text;
+}
+
+async function readEvents(res: IncomingMessage): Promise<Answer> {
+  const reader = new EventReader();
+  res.setEncoding("utf8");
+  for await (const chunk of res as AsyncIterable<string>) if (reader.feed(chunk)) return reader.answer;
+  return reader.end();
 }
 
 async function readAll(res: IncomingMessage): Promise<string> {
@@ -236,9 +259,10 @@ async function readAll(res: IncomingMessage): Promise<string> {
  * only time limits are the role's timeout and the caller's signal. `agent: false` keeps the request off the shared
  * keep-alive agent and its socket timeout.
  */
-function post(url: string, headers: Record<string, string>, body: string, signal: AbortSignal): Promise<IncomingMessage> {
+function post(address: string, headers: Record<string, string>, body: string, signal: AbortSignal): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {
-    const send = url.startsWith("https:") ? httpsRequest : httpRequest;
+    const url = new URL(address);
+    const send = url.protocol === "https:" ? httpsRequest : httpRequest;
     const req = send(url, { method: "POST", headers: { ...headers, "content-length": String(Buffer.byteLength(body)) }, signal, agent: false }, resolve);
     req.on("error", reject);
     req.end(body);
@@ -248,8 +272,10 @@ function post(url: string, headers: Record<string, string>, body: string, signal
 /**
  * One chat request to an endpoint in either API shape, with the key (already read from its variable) sent as
  * the API expects and `user:pass@` in the address sent as Basic auth. The answer is asked for as a stream and read
- * as it comes; a server that answers with plain JSON instead is read whole. Errors come back scrubbed of the key,
- * the password and the user name, and say what happened in plain words; nothing here throws for a failed request.
+ * as it comes; a server that answers with plain JSON instead is read whole. `truncated` marks an answer the model's
+ * output limit cut. Errors come back scrubbed of the key, the password and the user name (a name shorter than four
+ * characters is left, as hiding it would garble the message), and say what happened in plain words; nothing here
+ * throws for a failed request.
  */
 export async function chat(
   rc: { endpoint: string; api?: "openai" | "anthropic" },
@@ -260,7 +286,7 @@ export async function chat(
   opts: { timeoutMs: number; signal?: AbortSignal },
 ): Promise<ChatResult> {
   // user:pass@host sends Basic auth; the userinfo is cut from the URL so it is never fetched, logged or echoed
-  const { clean, basic, secrets, fragments } = splitUserinfo(rc.endpoint);
+  const { clean, basic, secrets, fragments, names } = splitUserinfo(rc.endpoint);
   const base = clean.replace(/\/+$/, "");
   const anthropic = rc.api === "anthropic";
   const url = anthropic ? `${base}/messages` : `${base}/chat/completions`;
@@ -268,7 +294,7 @@ export async function chat(
   const body = anthropic
     ? { model, max_tokens: 16000, stream: true, ...(system ? { system } : {}), messages: [{ role: "user", content: user }] }
     : { model, stream: true, messages: [...(system ? [{ role: "system", content: system }] : []), { role: "user", content: user }] };
-  const hide = (text: string) => scrub(text, [key, ...secrets], fragments);
+  const hide = (text: string) => scrub(text, [key, ...secrets], [...fragments, ...names]);
   const timeout = AbortSignal.timeout(opts.timeoutMs);
   const signal = opts.signal ? AbortSignal.any([timeout, opts.signal]) : timeout;
   let answered = false;
@@ -279,18 +305,34 @@ export async function chat(
     if (status < 200 || status >= 300) {
       // an error body can echo the key back; it never leaves here
       const shown = hide(await readAll(res));
-      return { ok: false, error: `HTTP ${status}: ${firstLine(shown)}`, stderr: shown };
+      const line = firstLine(shown);
+      const location = status >= 300 && status < 400 && res.headers.location ? ` -> ${hide(res.headers.location)}` : "";
+      return { ok: false, error: `HTTP ${status}${line ? `: ${line}` : ""}${location}`, stderr: shown };
     }
-    if (/^text\/event-stream\b/i.test(res.headers["content-type"] ?? "")) return { ok: true, text: await readEvents(res) };
-    const raw = await readAll(res);
-    let json: unknown;
-    try {
-      json = JSON.parse(raw);
-    } catch {
-      const shown = hide(raw);
-      return { ok: false, error: `the answer from ${base} is neither JSON nor an event stream: ${firstLine(shown, 200)}`, stderr: shown };
+    let answer: Answer;
+    if (/^text\/event-stream\b/i.test(res.headers["content-type"] ?? "")) answer = await readEvents(res);
+    else {
+      const raw = await readAll(res);
+      if (/^\s*data:/.test(raw)) {
+        // an event stream sent under another content type
+        const reader = new EventReader();
+        reader.feed(raw);
+        answer = reader.end();
+      } else {
+        let json: any;
+        try {
+          json = JSON.parse(raw);
+        } catch {
+          const shown = hide(raw);
+          return { ok: false, error: `the answer from ${base} is neither JSON nor an event stream: ${firstLine(shown, 200)}`, stderr: shown };
+        }
+        const truncated = anthropic ? json?.stop_reason === "max_tokens" : json?.choices?.[0]?.finish_reason === "length";
+        answer = { text: extractText(json, anthropic), finished: true, truncated };
+      }
     }
-    return { ok: true, text: extractText(json, anthropic) };
+    // a clean close before the stream said it was done is still an answer cut short
+    if (!answer.finished) return { ok: false, error: `the connection to ${base} closed before the answer finished` };
+    return answer.truncated ? { ok: true, text: answer.text, truncated: true } : { ok: true, text: answer.text };
   } catch (e) {
     if (timeout.aborted) return { ok: false, error: `timed out after ${seconds(opts.timeoutMs)} s`, timedOut: true };
     if (opts.signal?.aborted) return { ok: false, error: "aborted" };
@@ -337,6 +379,8 @@ export class EndpointAgent implements Agent {
     const sent = await chat(rc, key, task.model ?? rc.model, task.systemText, prompt, { timeoutMs: task.timeoutMs, signal: task.signal });
     if (!sent.ok) return fail(sent.error, { ...(sent.stderr ? { stderr: sent.stderr } : {}), ...(sent.timedOut ? { timedOut: true } : {}) });
     const text = sent.text;
+    // half a file block would be written as the whole file; a read-only step keeps what it got
+    if (edit && sent.truncated) return fail("the model stopped at its output limit before finishing", { stdout: text });
 
     const done = (r: Partial<AgentResult>): AgentResult => ({
       ok: true, exitCode: null, timedOut: false, stdout: text, stderr: "", durationMs: Date.now() - start, ...r,

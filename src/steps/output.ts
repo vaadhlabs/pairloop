@@ -17,13 +17,14 @@ const REASON_CHARS = 500;
 
 /**
  * What went wrong, as the run's log, status.reason and the saved output say it: the agent's error (or its exit code),
- * then, when a program ran, the last few lines it wrote to stderr that the error doesn't already say (at most five
+ * then, when a program ran, the last few lines it wrote to stderr that aren't already a line of the error (at most five
  * lines and 500 characters). An endpoint's stderr is the whole error body; its error already carries the first line.
  */
 export function failureCause(res: AgentResult): string {
   const head = res.error ?? `exited with code ${res.exitCode}`;
   if (res.exitCode === null && !res.timedOut) return head;
-  const lines = res.stderr.split(/\r?\n/).filter((l) => l.trim() && !head.includes(l.trim()));
+  const said = new Set(head.split(/\r?\n/).map((l) => l.trim()));
+  const lines = res.stderr.split(/\r?\n/).filter((l) => l.trim() && !said.has(l.trim()));
   const tail: string[] = [];
   let used = 0;
   for (const line of lines.slice(-REASON_LINES).reverse()) {

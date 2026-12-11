@@ -120,7 +120,8 @@ describe("command agent", () => {
     expect(e.argv).toContain("--no-gitignore");
     expect(e.argv).toContain("http://x/v1");
     expect(e.argv.join(" ")).not.toContain("sk-test-123");
-    expect(e.openaiKey).toBe("sk-test-123");
+    // stdout is scrubbed, so the child's echo of the key comes back hidden: proof it got exactly that key
+    expect(e.openaiKey).toBe("[redacted]");
     expect(await readFile(e.argv[e.argv.indexOf("--message-file") + 1]!, "utf8")).toBe("RULES\n\naider job");
   });
 
@@ -307,4 +308,20 @@ describe("command agent on Windows", () => {
     expect(c.argv).toContain("--append-system-prompt");
     expect(c.stdin).toBe("x\ny");
   });
+
+  it("a tool that prints the role's key or the endpoint's user and password has them hidden in stdout, stderr and the error", async () => {
+    process.env.PAIRLOOP_HIDE_KEY = "sk-printed-77";
+    try {
+      const script = `console.log("key sk-printed-77 user alice-admin pass s3cret-pw"); console.error("err sk-printed-77 s3cret-pw"); process.exit(2)`;
+      const agent = templateAgent("t", { read_only: [], edit: [process.execPath, "-e", script] }, rc({ api_key_env: "PAIRLOOP_HIDE_KEY", endpoint: "http://alice-admin:s3cret-pw@llm.internal/v1" }));
+      const r = await agent.run(await setup());
+      expect(r.ok).toBe(false);
+      expect(r.stdout).toBe("key [redacted] user [redacted] pass [redacted]");
+      const all = JSON.stringify(r);
+      for (const secret of ["sk-printed-77", "alice-admin", "s3cret-pw"]) expect(all).not.toContain(secret);
+    } finally {
+      delete process.env.PAIRLOOP_HIDE_KEY;
+    }
+  });
 });
+

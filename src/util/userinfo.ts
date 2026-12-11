@@ -12,11 +12,13 @@ export function hideUserinfo(url: string): string {
 /**
  * Splits `user:pass@` off an endpoint URL: the URL without it, the Basic header, the secrets that are always
  * hidden (the token and the whole password) and fragments that are hidden too when long enough to mean anything
- * (the password as typed, and its pieces around an `@` in case something on the way split it there).
+ * (the password as typed, and its pieces around an `@` in case something on the way split it there). `names` is the
+ * user name, decoded and as typed: an error report hides it as a fragment; a model's answer is left alone, where
+ * hiding a common name would garble ordinary text.
  */
-export function splitUserinfo(endpoint: string): { clean: string; basic: string; secrets: string[]; fragments: string[] } {
+export function splitUserinfo(endpoint: string): { clean: string; basic: string; secrets: string[]; fragments: string[]; names: string[] } {
   const m = USERINFO.exec(endpoint);
-  if (!m) return { clean: endpoint, basic: "", secrets: [], fragments: [] };
+  if (!m) return { clean: endpoint, basic: "", secrets: [], fragments: [], names: [] };
   const info = m[2]!;
   const decode = (v: string) => { try { return decodeURIComponent(v); } catch { return v; } };
   const colon = info.indexOf(":");
@@ -29,6 +31,7 @@ export function splitUserinfo(endpoint: string): { clean: string; basic: string;
     basic: `Basic ${token}`,
     secrets: [token, pass].filter((x) => x.length > 0),
     fragments: [rawPass, ...pass.split("@"), ...rawPass.split("@")].filter((x) => x.length > 0 && x !== pass),
+    names: [...new Set([user, colon < 0 ? info : info.slice(0, colon)])].filter((x) => x.length > 0),
   };
 }
 
