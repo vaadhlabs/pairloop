@@ -46,7 +46,7 @@ async function runAgent(
   } finally {
     if (mcpFile) await removeMcpFile(mcpFile);
   }
-  await saveOutput(ctx.runDir, o.step, o.n, res);
+  const savedTo = await saveOutput(ctx.runDir, o.step, o.n, res);
   await appendLog(ctx.runDir, {
     role: o.role,
     agent: o.agent.name,
@@ -56,7 +56,7 @@ async function runAgent(
     exit: res.exitCode,
     cost_usd: res.costUsd ?? null,
   });
-  return res;
+  return { ...res, savedTo };
 }
 
 export async function runBuild(ctx: StepContext, plan: Plan): Promise<AgentResult> {

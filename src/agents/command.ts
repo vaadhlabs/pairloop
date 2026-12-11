@@ -5,7 +5,8 @@ import type { RoleConfig } from "../config/schema.js";
 import { finishResult, runProcess, type RawResult } from "./process.js";
 import type { Preset } from "./presets.js";
 import { readRules, warnOnce, workspaceReadRoots } from "./scope.js";
-import { stripUserinfo } from "../util/userinfo.js";
+import { splitUserinfo, stripUserinfo } from "../util/userinfo.js";
+import { scrub } from "./endpoint.js";
 import type { Agent, AgentResult, AgentTask } from "./types.js";
 
 /** Write `<name>.with-rules.md` (rules, blank line, prompt) next to the prompt file; the original stays untouched. */
@@ -88,6 +89,21 @@ export function dashSafe(prompt: string): string {
   return prompt.startsWith("-") ? `Instructions:\n${prompt}` : prompt;
 }
 
+/** Keys shorter than this are dummies ("x", "ollama" is longer); hiding one would garble the whole report. */
+const MIN_KEY = 4;
+
+/**
+ * The result with the role's key (from api_key_env, which a preset may hand the tool) and the endpoint's user and
+ * password hidden from stderr and the error, so a tool that echoes them can't carry them into the log or a reason.
+ */
+function hideSecrets(res: AgentResult, rc: RoleConfig): AgentResult {
+  const key = rc.api_key_env ? process.env[rc.api_key_env] ?? "" : "";
+  const { secrets, fragments } = rc.endpoint ? splitUserinfo(rc.endpoint) : { secrets: [], fragments: [] };
+  const all = [key.length >= MIN_KEY ? key : "", ...secrets].filter(Boolean);
+  if (!all.length) return res;
+  return { ...res, stderr: scrub(res.stderr, all, fragments), ...(res.error ? { error: scrub(res.error, all, fragments) } : {}) };
+}
+
 export class CommandAgent implements Agent {
   /**
    * `binOverride` is test-only: it replaces the preset's bin, e.g. [process.execPath, fixturePath].
@@ -102,6 +118,10 @@ export class CommandAgent implements Agent {
   ) {}
 
   async run(task: AgentTask): Promise<AgentResult> {
+    return hideSecrets(await this.attempt(task), this.rc);
+  }
+
+  private async attempt(task: AgentTask): Promise<AgentResult> {
     const start = Date.now();
     try {
       // On Windows the rules can't ride in a flag value (line breaks). A tool with a rules-file flag
@@ -184,60 +204,64 @@ export function templateAgent(
     name,
     writesOutput: (mode) => (mode === "read_only" ? t.read_only : t.edit).some((e) => e.includes("{output_file}")),
     async run(task: AgentTask): Promise<AgentResult> {
-      const start = Date.now();
-      try {
-        const tpl = task.mode === "read_only" ? t.read_only : t.edit;
-        const usesSystemFile = tpl.some((e) => e.includes("{system_file}"));
-        // Without {system_file} the rules would be lost, so they ride in the prompt.
-        const eff = usesSystemFile ? task : await withRules(task);
-        const values: Record<string, string | undefined> = {
-          prompt_file: eff.promptFile,
-          model: task.model ?? rc.model,
-          // argv is visible to every process on the machine; the user and password stay out of it
-          endpoint: rc.endpoint && stripUserinfo(rc.endpoint),
-          output_file: task.outputFile,
-        };
-        if (tpl.some((e) => e.includes("{prompt}"))) {
-          const text = await readFile(eff.promptFile, "utf8");
-          values.prompt = platform === "win32" ? argvPrompt(await readablePromptFile(eff, eff.promptFile), text, platform) : text;
-        }
-        if (usesSystemFile) {
-          const f = join(task.runDir, `${task.role}.system.md`);
-          await ensureParent(f);
-          await writeFile(f, task.systemText);
-          values.system_file = f;
-        }
-        const argv: string[] = [];
-        for (const el of tpl) {
-          let missing = false;
-          const out = el.replace(PLACEHOLDER, (_, key: string) => {
-            const v = values[key];
-            if (v === undefined || v === null) missing = true;
-            return v ?? "";
-          });
-          if (missing) {
-            if (argv.length > 1 && argv[argv.length - 1]!.startsWith("-")) argv.pop();
-            continue;
-          }
-          argv.push(out);
-        }
-        argv.push(...(rc.extra_args ?? []));
-        const tooLong = argvTooLong(argv[0] ?? name, argv, platform);
-        if (tooLong) {
-          return {
-            ok: false, exitCode: null, timedOut: false, stdout: "", stderr: "",
-            durationMs: Date.now() - start, error: tooLong,
-          };
-        }
-        const raw = await runProcess(argv, { cwd: task.cwd, timeoutMs: task.timeoutMs, signal: task.signal });
-        await fillOutput(task, raw);
-        return await finishResult(task, raw);
-      } catch (e) {
-        return {
-          ok: false, exitCode: null, timedOut: false, stdout: "", stderr: "",
-          durationMs: Date.now() - start, error: e instanceof Error ? e.message : String(e),
-        };
-      }
+      return hideSecrets(await attempt(task), rc);
     },
   };
+
+  async function attempt(task: AgentTask): Promise<AgentResult> {
+    const start = Date.now();
+    try {
+      const tpl = task.mode === "read_only" ? t.read_only : t.edit;
+      const usesSystemFile = tpl.some((e) => e.includes("{system_file}"));
+      // Without {system_file} the rules would be lost, so they ride in the prompt.
+      const eff = usesSystemFile ? task : await withRules(task);
+      const values: Record<string, string | undefined> = {
+        prompt_file: eff.promptFile,
+        model: task.model ?? rc.model,
+        // argv is visible to every process on the machine; the user and password stay out of it
+        endpoint: rc.endpoint && stripUserinfo(rc.endpoint),
+        output_file: task.outputFile,
+      };
+      if (tpl.some((e) => e.includes("{prompt}"))) {
+        const text = await readFile(eff.promptFile, "utf8");
+        values.prompt = platform === "win32" ? argvPrompt(await readablePromptFile(eff, eff.promptFile), text, platform) : text;
+      }
+      if (usesSystemFile) {
+        const f = join(task.runDir, `${task.role}.system.md`);
+        await ensureParent(f);
+        await writeFile(f, task.systemText);
+        values.system_file = f;
+      }
+      const argv: string[] = [];
+      for (const el of tpl) {
+        let missing = false;
+        const out = el.replace(PLACEHOLDER, (_, key: string) => {
+          const v = values[key];
+          if (v === undefined || v === null) missing = true;
+          return v ?? "";
+        });
+        if (missing) {
+          if (argv.length > 1 && argv[argv.length - 1]!.startsWith("-")) argv.pop();
+          continue;
+        }
+        argv.push(out);
+      }
+      argv.push(...(rc.extra_args ?? []));
+      const tooLong = argvTooLong(argv[0] ?? name, argv, platform);
+      if (tooLong) {
+        return {
+          ok: false, exitCode: null, timedOut: false, stdout: "", stderr: "",
+          durationMs: Date.now() - start, error: tooLong,
+        };
+      }
+      const raw = await runProcess(argv, { cwd: task.cwd, timeoutMs: task.timeoutMs, signal: task.signal });
+      await fillOutput(task, raw);
+      return await finishResult(task, raw);
+    } catch (e) {
+      return {
+        ok: false, exitCode: null, timedOut: false, stdout: "", stderr: "",
+        durationMs: Date.now() - start, error: e instanceof Error ? e.message : String(e),
+      };
+    }
+  }
 }

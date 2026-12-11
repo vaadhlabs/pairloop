@@ -254,8 +254,8 @@ export async function runReviewer(
       exit: res.exitCode,
       cost_usd: res.costUsd ?? null,
     });
-    await saveOutput(ctx.runDir, "review", round, res);
-    if (!res.ok) throw agentFailure("reviewer", res);
+    const saved = await saveOutput(ctx.runDir, "review", round, res);
+    if (!res.ok) throw agentFailure("reviewer", res, saved);
 
     let out: string;
     try {

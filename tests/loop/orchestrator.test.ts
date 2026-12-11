@@ -4,6 +4,10 @@ import { join } from "node:path";
 import { execa } from "execa";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FakeAgent, type FakeStep } from "../../src/agents/fake.js";
+import { templateAgent } from "../../src/agents/command.js";
+import { EndpointAgent } from "../../src/agents/endpoint.js";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import type { Agent, AgentTask } from "../../src/agents/types.js";
 import type { RoleName } from "../../src/config/schema.js";
 import { resumeLoop, runLoop, RunRefused } from "../../src/loop/orchestrator.js";
@@ -337,6 +341,81 @@ describe("loop", () => {
 
     const again = await resumeLoop(root, r.runId, { agents: agents({ implementer: [score(3, 0)], reviewer: [review("accept")] }), log: (m) => logs.push(m) });
     expect(again.exitCode).toBe(0);
+  });
+
+  describe("a failed step says what went wrong", () => {
+    const servers: Server[] = [];
+    afterEach(async () => {
+      delete process.env.PAIRLOOP_TEST_KEY;
+      for (const s of servers.splice(0)) await new Promise((r) => s.close(r));
+    });
+    async function answer(status: number, body: string): Promise<string> {
+      const server = createServer((req, res) => {
+        req.resume();
+        req.on("end", () => {
+          res.writeHead(status, { "content-type": "application/json" });
+          res.end(body);
+        });
+      });
+      servers.push(server);
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      return `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+    }
+    /** The run's log after "Error during", and the build step's saved output. */
+    async function failed(implementer: Agent) {
+      const r = await run({ planner: [{ output: PLAN() }], implementer });
+      expect(r.exitCode).toBe(1);
+      expect(r.status).toMatchObject({ state: "error", step: "build" });
+      const lines = logs.join("\n").split("\n");
+      const tail = lines.slice(lines.findIndex((l) => l.startsWith("Error during build: ")));
+      const out = await readFile(join(root, ".pairloop", "runs", r.runId, "build-1.out.txt"), "utf8");
+      return { r, tail, out, error: out.split("## error\n\n")[1]?.trim() };
+    }
+    const seeAndResume = (tail: string[], id: string) => {
+      expect(tail[1]).toBe(`see ${join(root, ".pairloop", "runs", id, "build-1.out.txt")}`);
+      expect(tail[2]).toBe(`Fix the cause, then pairloop resume ${id} runs build again.`);
+    };
+
+    it("an endpoint that refuses the connection names the endpoint and the reason", async () => {
+      const { r, tail, error } = await failed(new EndpointAgent({ endpoint: "http://alice:s3cret-pw@127.0.0.1:1/v1", model: "m" }));
+      expect(tail[0]).toBe("Error during build: implementer failed: no answer from http://127.0.0.1:1/v1 (connection refused)");
+      seeAndResume(tail, r.runId);
+      expect(error).toBe("no answer from http://127.0.0.1:1/v1 (connection refused)");
+      expect(JSON.stringify(logs)).not.toContain("s3cret");
+    });
+
+    it("an endpoint that answers 500 gives the status and the first line of the body, scrubbed", async () => {
+      process.env.PAIRLOOP_TEST_KEY = "sk-five-hundred";
+      const base = await answer(500, "model crashed for sk-five-hundred\nstack line 1\nstack line 2");
+      const { r, tail, out, error } = await failed(new EndpointAgent({ endpoint: base, model: "m", api_key_env: "PAIRLOOP_TEST_KEY" }));
+      expect(tail[0]).toBe("Error during build: implementer failed: HTTP 500: model crashed for [redacted]");
+      seeAndResume(tail, r.runId);
+      expect(error).toBe("HTTP 500: model crashed for [redacted]");
+      expect(JSON.stringify(logs) + out).not.toContain("sk-five-hundred");
+    });
+
+    it("a command agent that exits 2 gives the exit code and its last stderr lines, scrubbed and capped", async () => {
+      process.env.PAIRLOOP_TEST_KEY = "sk-cmd-secret";
+      const script = `for (let i = 1; i <= 8; i++) console.error("line " + i); console.error("auth sk-cmd-secret refused"); console.error("y".repeat(600)); process.exit(2)`;
+      const agent = templateAgent("tool", { read_only: [], edit: [process.execPath, "-e", script] }, { agent: "tool", api_key_env: "PAIRLOOP_TEST_KEY" } as never);
+      const { r, tail, out, error } = await failed(agent);
+      const cause = tail.slice(0, tail.findIndex((l) => l.startsWith("see ")));
+      const text = cause.join("\n");
+      expect(cause[0]).toBe("Error during build: implementer failed: exited with code 2");
+      expect(text).toContain("auth [redacted] refused");
+      expect(text).not.toContain("line 1\n");
+      expect(text.length).toBeLessThanOrEqual("Error during build: implementer failed: exited with code 2\n".length + 500);
+      seeAndResume(tail.slice(cause.length - 1), r.runId);
+      expect(error).toBe(r.status.reason!.replace(/^implementer failed: /, ""));
+      expect(JSON.stringify(logs) + out).not.toContain("sk-cmd-secret");
+    });
+
+    it("a missing program is named", async () => {
+      const agent = templateAgent("tool", { read_only: [], edit: ["pairloop-no-such-tool", "{prompt_file}"] }, { agent: "tool" } as never);
+      const { r, tail } = await failed(agent);
+      expect(tail[0]).toBe("Error during build: implementer failed: pairloop-no-such-tool was not found; is it installed and on PATH?");
+      seeAndResume(tail, r.runId);
+    });
   });
 
   it("loop: a planner that fails is an error, not a stop", async () => {

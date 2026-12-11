@@ -28,7 +28,7 @@ A role is either a tool or an endpoint.
 | Key | Default | Meaning |
 |---|---|---|
 | `agent` | none | A preset name (see [agents.md](agents.md)) or a name from `agents:`. |
-| `endpoint` | none | Base URL of an OpenAI-compatible or Anthropic-compatible API. |
+| `endpoint` | none | Base URL of an OpenAI-compatible or Anthropic-compatible API. pairloop asks for a streamed answer and reads it as it comes; a server that answers with plain JSON works too. The role's `timeout_s` is the only time limit, however long the model takes to start answering. |
 | `model` | none | Model name. Required when `endpoint` is set without `agent`. |
 | `api_key_env` | none | Name of the environment variable that holds the key. `null` means no key. The key itself is never in the file. |
 | `api` | `openai` | `openai` or `anthropic`. Only used when there is no `agent`. |
@@ -116,7 +116,7 @@ This list, `tests.command` and `worktree.setup` are the only things pairloop run
 
 | Key | Default | Meaning |
 |---|---|---|
-| `require_clean` | true | Refuse to start when the working tree has uncommitted changes, including modified or committed-over tracked files inside a submodule and edits to files flagged assume-unchanged or skip-worktree. Files under `.pairloop/` do not count, and neither does untracked content inside a submodule (pairloop checks with `--ignore-submodules=untracked`). |
+| `require_clean` | true | Refuse to start when the working tree has uncommitted changes, including modified or committed-over tracked files inside a submodule and edits to files flagged assume-unchanged or skip-worktree. Files under `.pairloop/` do not count, and neither does untracked content inside a submodule (pairloop checks with `--ignore-submodules=untracked`). Nor does the line `init` adds to `.gitignore`: a `.gitignore` whose only change adds lines that ignore `.pairloop` (`.pairloop`, `.pairloop/`, `/.pairloop`, `/.pairloop/`, and blank lines), or a new one that holds only those, is clean. The refusal names the changed files. |
 
 ## rules
 

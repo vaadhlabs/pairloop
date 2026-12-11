@@ -34,6 +34,8 @@ export type AgentResult = {
   costUsd?: number | null;
   durationMs: number;
   error?: string;
+  /** Where the step saved this result (`<step>-<n>.out.txt`); set by the step, not the agent. */
+  savedTo?: string;
 };
 
 export interface Agent {

@@ -443,6 +443,20 @@ describe("workspace runs", () => {
     await rm(join(folder, "api", "check.mjs"));
   });
 
+  it("ws run: a failed step names its cause, its saved output and the resume command with the workspace", async () => {
+    const ws = await workspace(["api", "web"], [], "my shop");
+    const r = await run(ws, { planner: [{ output: PLAN }], implementer: [{ exitCode: 2, stderr: "out of tokens" }] });
+    expect(r.status).toMatchObject({ state: "error", step: "build" });
+    const lines = logs.join("\n").split("\n");
+    const at = lines.findIndex((l) => l.startsWith("Error during build: "));
+    expect(lines.slice(at, at + 4)).toEqual([
+      "Error during build: implementer failed: exited with code 2",
+      "out of tokens",
+      `see "${join(runDirOf(ws, r.runId), "build-1.out.txt")}"`,
+      `Fix the cause, then pairloop resume ${r.runId} --workspace "${ws.file}" runs build again.`,
+    ]);
+  });
+
   // the workspace file's name has a space, so every hint has to quote it to be pasted as printed
   it("ws run: the interrupted and resume hints name the workspace and run as printed from a folder outside it", async () => {
     const ws = await workspace(["api", "web"], [], "my shop");

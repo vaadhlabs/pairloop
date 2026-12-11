@@ -160,8 +160,15 @@ describe("finishResult", () => {
     expect((await finishResult(base(), raw)).ok).toBe(true);
   });
 
+  it("a program that isn't there is named, without the rest of its command line", async () => {
+    const raw = await runProcess(["pairloop-no-such-tool", "the whole prompt"], { cwd: tmpdir(), timeoutMs: 5000 });
+    expect(raw).toMatchObject({ exitCode: null, missing: "pairloop-no-such-tool", stderr: "pairloop-no-such-tool: not found" });
+    const r = await finishResult({ role: "implementer", mode: "edit", cwd: tmpdir(), runDir: tmpdir(), promptFile: "p", systemText: "", timeoutMs: 5000 } as AgentTask, raw);
+    expect(r.error).toBe("pairloop-no-such-tool was not found; is it installed and on PATH?");
+  });
+
   it("reports timeout, exit code and abort", async () => {
-    expect((await finishResult(base(), { ...raw, exitCode: null, timedOut: true })).error).toBe("timed out after 1000 ms");
+    expect((await finishResult(base(), { ...raw, exitCode: null, timedOut: true })).error).toBe("timed out after 1 s");
     expect((await finishResult(base(), { ...raw, exitCode: 2 })).error).toBe("exited with code 2");
     const ac = new AbortController();
     ac.abort();

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { helperIgnoredNote } from "../helper/wire.js";
 import { resolveAgent } from "../agents/registry.js";
 import type { Agent, AgentResult } from "../agents/types.js";
@@ -18,7 +18,7 @@ import { startWorkspaceRun, treeGoneMessage, unusedRunId } from "../run/workspac
 import { runBuild, runEscalation, runFix } from "../steps/build.js";
 import { PlanError, runPlanner, type Plan, type StepContext } from "../steps/plan.js";
 import { ReviewError, runReviewer, type Review } from "../steps/review.js";
-import { agentFailure } from "../steps/output.js";
+import { AgentFailure, agentFailure } from "../steps/output.js";
 import { stuckSignals } from "../steps/stuck.js";
 import { runTests } from "../steps/tests.js";
 import { loadPlan, readReview, readReviewIfAny, testResult } from "./files.js";
@@ -26,7 +26,7 @@ import { bestRoundMessage, patchFiles, summaryLines, workspaceLines, worktreeLin
 import { Aborted, assertMembersUnmoved, headState, readOnly, requireGreenTests, Stop, unverifiedOf, verifyOrRestore, type TreeOpts } from "./guard.js";
 import { createRunTree, keepRunTree, keptTreesWarning, removeRunTree } from "../worktree/tree.js";
 import type { Workspace } from "../workspace/file.js";
-import { workspaceArg } from "../util/shell.js";
+import { shellPath, workspaceArg } from "../util/shell.js";
 
 export { RunRefused };
 
@@ -379,7 +379,7 @@ async function drive(run: Run): Promise<LoopResult> {
         return end(run, "stopped", 3, e.message);
       }
       reset(status, before);
-      return end(run, "error", 1, e instanceof Error ? e.message : String(e));
+      return end(run, "error", 1, e instanceof Error ? e.message : String(e), e instanceof AgentFailure ? e.outFile : undefined);
     }
   }
 }
@@ -407,7 +407,13 @@ async function runStep(run: Run): Promise<Step> {
   }
 }
 
-async function end(run: Run, state: Status["state"], exitCode: LoopResult["exitCode"], reason?: string): Promise<LoopResult> {
+/** A path as the person running pairloop can open it: relative to where they are when it lies below, else whole. */
+function shownPath(file: string): string {
+  const rel = relative(process.cwd(), file);
+  return rel && !rel.startsWith("..") && !isAbsolute(rel) ? shellPath(rel) : shellPath(file);
+}
+
+async function end(run: Run, state: Status["state"], exitCode: LoopResult["exitCode"], reason?: string, outFile?: string): Promise<LoopResult> {
   const { status } = run;
   status.state = state;
   if (reason) status.reason = reason;
@@ -417,6 +423,8 @@ async function end(run: Run, state: Status["state"], exitCode: LoopResult["exitC
     run.log(`Interrupted during ${status.step}; ${NAME} resume ${status.id}${workspaceArg(status.workspace)} continues from there.`);
   } else if (state === "error") {
     run.log(`Error during ${status.step}: ${reason}`);
+    if (outFile) run.log(`see ${shownPath(outFile)}`);
+    run.log(`Fix the cause, then ${NAME} resume ${status.id}${workspaceArg(status.workspace)} runs ${status.step} again.`);
   } else {
     const best = bestRoundMessage(status);
     if (best) run.log(best);

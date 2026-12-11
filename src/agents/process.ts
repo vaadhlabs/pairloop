@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { execa } from "execa";
 import type { AgentResult, AgentTask } from "./types.js";
+import { seconds } from "../util/time.js";
 import { isWin, killGroupNow, signalGroup, trackGroup, untrackGroup } from "./groups.js";
 
 export type RawResult = {
@@ -11,6 +12,8 @@ export type RawResult = {
   /** stdout and stderr interleaved; only when `all` was asked for. */
   all?: string;
   durationMs: number;
+  /** The program that could not be started because it isn't there (ENOENT). */
+  missing?: string;
 };
 
 export type RunOpts = {
@@ -123,8 +126,10 @@ export async function runProcess(argv: string[], opts: RunOpts): Promise<RawResu
     const text = (v: unknown): string => (typeof v === "string" ? v : "");
     let stderr = text(r.stderr);
     let all = opts.all ? text(r.all) : undefined;
+    // a program that isn't there: say its name, not execa's message, which repeats the whole command line
+    const missing = r.failed && r.exitCode === undefined && (r as { code?: unknown }).code === "ENOENT" && !opts.shell ? file : undefined;
     if (!stderr && r.failed && r.exitCode === undefined && !timedOut && !aborted) {
-      stderr = r.shortMessage ?? r.message ?? "failed to start";
+      stderr = missing ? `${missing}: not found` : r.shortMessage ?? r.message ?? "failed to start";
       if (opts.all && !all) all = stderr;
     }
     return done({
@@ -133,6 +138,7 @@ export async function runProcess(argv: string[], opts: RunOpts): Promise<RawResu
       stdout: text(r.stdout),
       stderr,
       ...(all !== undefined ? { all } : {}),
+      ...(missing ? { missing } : {}),
     });
   } catch (e) {
     // reject:false should make this unreachable; never let it escape anyway.
@@ -157,8 +163,9 @@ export async function finishResult(task: AgentTask, raw: RawResult): Promise<Age
     stderr: raw.stderr,
     durationMs: raw.durationMs,
   };
-  if (raw.timedOut) return { ...base, ok: false, error: `timed out after ${task.timeoutMs} ms` };
+  if (raw.timedOut) return { ...base, ok: false, error: `timed out after ${seconds(task.timeoutMs)} s` };
   if (task.signal?.aborted) return { ...base, ok: false, error: "aborted" };
+  if (raw.missing) return { ...base, ok: false, error: `${raw.missing} was not found; is it installed and on PATH?` };
   if (raw.exitCode !== 0) return { ...base, ok: false, error: `exited with code ${raw.exitCode}` };
   if (task.outputFile) {
     let output = "";

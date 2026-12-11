@@ -53,4 +53,22 @@ describe("e2e: init, then a run", () => {
     expect(r.exitCode, r.all).toBe(0);
     expect(r.all).toMatch(/accepted/);
   });
+
+  it("a step that fails prints its cause, where its output is, and how to resume", async () => {
+    const { root, run } = await setup({ planner: [{ output: PLAN }], implementer: [{ exitCode: 2, stderr: "warming up\nmodel not loaded" }] });
+    const r = await run("write a file please");
+    expect(r.exitCode, r.all).toBe(1);
+    const [id] = await readdir(join(root, ".pairloop", "runs"));
+    const lines = r.all!.split("\n");
+    const at = lines.findIndex((l) => l.startsWith("Error during build: "));
+    expect(lines.slice(at, at + 5)).toEqual([
+      "Error during build: implementer failed: exited with code 2",
+      "warming up",
+      "model not loaded",
+      `see .pairloop/runs/${id}/build-1.out.txt`,
+      `Fix the cause, then pairloop resume ${id} runs build again.`,
+    ]);
+    const out = await readFile(join(root, ".pairloop", "runs", id!, "build-1.out.txt"), "utf8");
+    expect(out).toContain("## error\n\nexited with code 2\nwarming up\nmodel not loaded\n");
+  });
 });

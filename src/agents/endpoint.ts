@@ -6,6 +6,7 @@ import type { RoleConfig } from "../config/schema.js";
 import { visibleFiles } from "../git/git.js";
 import type { Agent, AgentResult, AgentTask } from "./types.js";
 import { splitUserinfo } from "../detect/detect.js";
+import { seconds } from "../util/time.js";
 import { applyFileBlocks, parseFileBlocks } from "./editor.js";
 import { splitMemberPath } from "../run/members.js";
 import { FILE_CAP, NOT_A_MEMBER, readMemberFiles, readVisibleFiles, TOTAL_CAP } from "./visible.js";
@@ -144,11 +145,6 @@ export function authHeaders(api: "openai" | "anthropic" | undefined, key: string
 export type ChatResult =
   | { ok: true; text: string }
   | { ok: false; error: string; stderr?: string; timedOut?: boolean };
-
-/** `1800000` → `1800`, `100` → `0.1`: a timeout in seconds, as a person reads it. */
-export function seconds(ms: number): string {
-  return String(Number((ms / 1000).toFixed(3)));
-}
 
 /** The first non-empty line of a text, capped, for a one-line error. */
 function firstLine(text: string, cap = 300): string {

@@ -231,8 +231,8 @@ export async function runPlanner(ctx: StepContext, opts: { feedback?: string } =
       exit: res.exitCode,
       cost_usd: res.costUsd ?? null,
     });
-    await saveOutput(ctx.runDir, "plan", 1, res);
-    if (!res.ok) throw agentFailure("planner", res);
+    const saved = await saveOutput(ctx.runDir, "plan", 1, res);
+    if (!res.ok) throw agentFailure("planner", res, saved);
 
     let md: string;
     try {

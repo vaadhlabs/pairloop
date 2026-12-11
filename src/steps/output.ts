@@ -4,7 +4,8 @@ import type { AgentResult } from "../agents/types.js";
 
 /** An agent or tool failed (non-zero exit, timeout, missing program, HTTP error). The run ends in error, resumable. */
 export class AgentFailure extends Error {
-  constructor(message: string) {
+  /** The step's saved output (`<step>-<n>.out.txt`), when it was saved. */
+  constructor(message: string, readonly outFile?: string) {
     super(message);
     this.name = "AgentFailure";
   }
@@ -12,21 +13,39 @@ export class AgentFailure extends Error {
 
 const REASON_LINES = 5;
 const REASON_LINE_CHARS = 300;
+const REASON_CHARS = 500;
 
-/** Saves what an agent printed to `<step>-<n>.out.txt` in the run folder. */
-export async function saveOutput(runDir: string, step: string, n: number, res: AgentResult): Promise<void> {
-  const parts = [`## stdout\n\n${res.stdout}`, `## stderr\n\n${res.stderr}`];
-  if (res.error) parts.push(`## error\n\n${res.error}`);
-  await writeFile(join(runDir, `${step}-${n}.out.txt`), parts.join("\n\n") + "\n");
+/**
+ * What went wrong, as the run's log, status.reason and the saved output say it: the agent's error (or its exit code),
+ * then, when a program ran, the last few lines it wrote to stderr that the error doesn't already say (at most five
+ * lines and 500 characters). An endpoint's stderr is the whole error body; its error already carries the first line.
+ */
+export function failureCause(res: AgentResult): string {
+  const head = res.error ?? `exited with code ${res.exitCode}`;
+  if (res.exitCode === null && !res.timedOut) return head;
+  const lines = res.stderr.split(/\r?\n/).filter((l) => l.trim() && !head.includes(l.trim()));
+  const tail: string[] = [];
+  let used = 0;
+  for (const line of lines.slice(-REASON_LINES).reverse()) {
+    const cut = line.slice(0, REASON_LINE_CHARS);
+    if (used + cut.length + 1 > REASON_CHARS) break;
+    tail.unshift(cut);
+    used += cut.length + 1;
+  }
+  return tail.length ? `${head}\n${tail.join("\n")}` : head;
 }
 
-/** The failure for status.reason: what went wrong, then the last few lines the agent wrote to stderr. */
-export function agentFailure(role: string, res: AgentResult): AgentFailure {
-  const head = `${role} failed: ${res.error ?? `exit code ${res.exitCode}`}`;
-  const tail = res.stderr
-    .split(/\r?\n/)
-    .filter((l) => l.trim())
-    .slice(-REASON_LINES)
-    .map((l) => l.slice(0, REASON_LINE_CHARS));
-  return new AgentFailure(tail.length ? `${head}\n${tail.join("\n")}` : head);
+/** Saves what an agent printed to `<step>-<n>.out.txt` in the run folder, and says where. */
+export async function saveOutput(runDir: string, step: string, n: number, res: AgentResult): Promise<string> {
+  const parts = [`## stdout\n\n${res.stdout}`, `## stderr\n\n${res.stderr}`];
+  if (!res.ok) parts.push(`## error\n\n${failureCause(res)}`);
+  else if (res.error) parts.push(`## error\n\n${res.error}`);
+  const file = join(runDir, `${step}-${n}.out.txt`);
+  await writeFile(file, parts.join("\n\n") + "\n");
+  return file;
+}
+
+/** The failure for status.reason, carrying where the step's output was saved. */
+export function agentFailure(role: string, res: AgentResult, outFile: string | undefined = res.savedTo): AgentFailure {
+  return new AgentFailure(`${role} failed: ${failureCause(res)}`, outFile);
 }
