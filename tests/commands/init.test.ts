@@ -157,11 +157,11 @@ describe("init", () => {
   });
 
   /** Runs init in a fresh repo after `make` lays out the project; returns the loaded worktree section and the text. */
-  async function initWith(make: (root: string) => Promise<void>) {
+  async function initWith(make: (root: string) => Promise<void>, testCommand?: string) {
     const root = await repo();
     await make(root);
     quiet();
-    await initCommand(root, { detectors: none });
+    await initCommand(root, { detectors: testCommand ? { ...none, testCommand: async () => testCommand } : none });
     return { root, cfg: await loadConfig(root), text: await readFile(join(root, ".pairloop", "config.yaml"), "utf8") };
   }
 
@@ -244,6 +244,41 @@ describe("init", () => {
     );
     expect(plain.cfg.worktree).toMatchObject({ link: [".venv"], setup: null });
     expect(plain.cfg.tests.command).toBe("pytest");
+  });
+
+  it("init: with both .venv and venv editable, neither is linked and one environment is made", async () => {
+    const { cfg, text } = await initWith(async (root) => {
+      await writeFile(join(root, ".gitignore"), ".venv/\nvenv/\n");
+      await writeFile(join(root, "pyproject.toml"), "[project]\nname = 'app'\n");
+      await mkdir(join(root, "src"));
+      for (const v of [".venv", "venv"]) {
+        const site = join(root, v, "lib", "python3.12", "site-packages");
+        await mkdir(site, { recursive: true });
+        await writeFile(join(site, "_app.pth"), `${join(root, "src")}\n`);
+      }
+    });
+    expect(cfg.worktree).toMatchObject({ link: [], setup: "python3 -m venv .venv && .venv/bin/pip install -e . pytest" });
+    expect(text).toMatch(/^\s*# \.venv isn't linked: it holds an editable install/m);
+    expect(text).toMatch(/^\s*# venv isn't linked: it holds an editable install/m);
+  });
+
+  it("init: the editable-venv rewrite covers pytest <args> and python -m pytest <args>, keeping the args", async () => {
+    const editable = async (root: string) => {
+      await writeFile(join(root, ".gitignore"), ".venv/\n");
+      await writeFile(join(root, "pyproject.toml"), "[project]\nname = 'app'\n");
+      const site = join(root, ".venv", "lib", "python3.12", "site-packages");
+      await mkdir(site, { recursive: true });
+      await mkdir(join(root, "src"));
+      await writeFile(join(site, "_app.pth"), `${join(root, "src")}\n`);
+    };
+    const run = async (cmd: string) => (await initWith(editable, cmd)).cfg.tests.command;
+    expect(await run("pytest -x tests/unit")).toBe(".venv/bin/python -m pytest -x tests/unit");
+    expect(await run("python -m pytest -q")).toBe(".venv/bin/python -m pytest -q");
+    expect(await run("python3 -m pytest tests -k a")).toBe(".venv/bin/python -m pytest tests -k a");
+    expect(await run("pytest")).toBe(".venv/bin/python -m pytest");
+    // not pytest at all, or only starting with the letters: left alone
+    expect(await run("pytester -x")).toBe("pytester -x");
+    expect(await run("tox")).toBe("tox");
   });
 
   it("init: does not overwrite existing config", async () => {

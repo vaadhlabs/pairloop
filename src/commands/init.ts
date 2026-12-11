@@ -168,18 +168,22 @@ async function worktreePlan(root: string, testCmd: string | null): Promise<Workt
   const installs: string[] = [];
   const why: string[] = [];
   let tests: string | null = null;
-  // one environment is made per worktree, even when the project has both .venv and venv
+  // one environment is made per worktree, even when the project has both .venv and venv; when both are editable
+  // installs, neither can be linked
   let python = false;
   for (const d of await ignoredDepFolders(root)) {
     if (d === "node_modules" && (await jsWorkspace(root))) {
       installs.push(await jsInstall(root));
       why.push("node_modules isn't linked: this is a JS workspace, and its node_modules links back to the project's own packages, so a worktree's tests would run your original code");
-    } else if ((d === ".venv" || d === "venv") && !python && (await editableVenv(root, d))) {
+    } else if ((d === ".venv" || d === "venv") && (await editableVenv(root, d))) {
+      why.push(`${d} isn't linked: it holds an editable install of this project, so a worktree's tests would import your original code`);
+      if (python) continue;
       python = true;
       const uv = await exists(join(root, "uv.lock"));
       installs.push(uv ? "uv sync" : `python3 -m venv ${d} && ${d}/bin/pip install -e . pytest`);
-      why.push(`${d} isn't linked: it holds an editable install of this project, so a worktree's tests would import your original code`);
-      if (testCmd === "pytest") tests = uv ? "uv run pytest" : `${d}/bin/python -m pytest`;
+      // `pytest`, `pytest <args>`, `python -m pytest <args>`: the worktree's own pytest, with the same args
+      const m = testCmd === null ? null : /^(?:pytest|python3? -m pytest)(?:\s+(.*))?$/.exec(testCmd.trim());
+      if (m) tests = `${uv ? "uv run pytest" : `${d}/bin/python -m pytest`}${m[1] ? ` ${m[1]}` : ""}`;
     } else link.push(d);
   }
   if (installs.length) return { link, setup: installs.join(" && "), why, suggest: null, tests };
