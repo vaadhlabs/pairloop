@@ -1,0 +1,12 @@
+# A model on your own machine, served through an OpenAI-compatible endpoint (Ollama here).
+# No agent is named, so pairloop calls the endpoint itself and its built-in editor writes the files.
+version: 1
+roles:
+  planner: { endpoint: "http://localhost:11434/v1", model: qwen3-coder, api_key_env: null }
+  implementer: { endpoint: "http://localhost:11434/v1", model: qwen3-coder, api_key_env: null }
+  reviewer: { endpoint: "http://localhost:11434/v1", model: qwen3-coder, api_key_env: null }
+  escalation: none
+loop:
+  max_fix_rounds: 3
+tests:
+  command: "npm test"

@@ -1,0 +1,138 @@
+# Config
+
+The file is `.pairloop/config.yaml`. Only `version` and the first three roles are required. A key you leave out takes the default below. An unknown agent name or an out-of-range value is an error, and the message names the key. An unknown key, such as a misspelling, is ignored; `pairloop run` and `pairloop doctor` print a warning that names it.
+
+```yaml
+version: 1
+roles:
+  planner: { agent: claude-code }
+  implementer: { agent: aider, endpoint: "http://localhost:11434/v1", model: qwen3-coder }
+  reviewer: { agent: claude-code, model: opus }
+  escalation: none
+loop:
+  max_fix_rounds: 2
+tests:
+  command: "npm test"
+```
+
+## version
+
+Always `1`.
+
+## roles
+
+Four entries: `planner`, `implementer`, `reviewer` and `escalation`. `escalation` can be `none`, which is also the default. The other three are required.
+
+A role is either a tool or an endpoint.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `agent` | none | A preset name (see [agents.md](agents.md)) or a name from `agents:`. |
+| `endpoint` | none | Base URL of an OpenAI-compatible or Anthropic-compatible API. |
+| `model` | none | Model name. Required when `endpoint` is set without `agent`. |
+| `api_key_env` | none | Name of the environment variable that holds the key. `null` means no key. The key itself is never in the file. |
+| `api` | `openai` | `openai` or `anthropic`. Only used when there is no `agent`. |
+| `timeout_s` | 1800 | Seconds before the step is stopped. |
+| `extra_args` | none | Extra arguments added to the end of the tool's command line. |
+| `helper` | none | `implementer` and `escalation` only: a model endpoint (`endpoint`, `model`, optional `api`, `api_key_env`) that reads files for the agent. See [helper.md](helper.md). |
+
+A role needs `agent`, or `endpoint` and `model`. Among the presets only `aider` accepts an `endpoint` next to its `agent`; a custom agent can use `{endpoint}`. The planner and reviewer must use something that can run read-only; see [agents.md](agents.md).
+
+## loop
+
+| Key | Default | Meaning |
+|---|---|---|
+| `max_fix_rounds` | 2 | Fix rounds after the first build, 0 to 5. |
+| `difficulty_gate` | true | A plan rated hard skips the implementer and goes to escalation. With no escalation agent, the run stops and asks you. |
+| `max_must_fix` | 5 | At most this many findings stay must-fix. Once that many are kept, the remaining must-fix findings are lowered to should-fix with the note "over the must-fix cap", and their checks don't run. |
+| `verify_findings` | true | Run each must-fix finding's check. A finding whose check passes on the current code is lowered to should-fix, since the check shows it is wrong. One whose check errors, times out, is missing or is not allowed is lowered to should-fix and tagged unverified; the run can still be accepted, and the summary and `status.json` list the findings that could not be verified. |
+
+## tests
+
+| Key | Default | Meaning |
+|---|---|---|
+| `command` | `null` | A shell string, run in the project root after each build and fix. `null` skips testing. `pairloop init` fills it in when it recognises the project (npm's placeholder test script doesn't count). While this command fails, a run is never accepted: a review that would accept becomes a fix round with a must-fix finding "Tests fail" whose check is this command. |
+| `timeout_s` | 900 | Seconds before the test command is stopped. |
+
+pairloop reads pass and fail counts from the summary that jest, vitest, pytest, `go test`, `cargo test`, `node --test`, `bun test` and mocha print. It uses them to name the best round and to notice when a fix made fewer tests pass.
+
+If you keep worktree runs, make sure this command doesn't also collect the tests in `.pairloop/worktrees/`; vitest does by default. See [worktrees.md](worktrees.md#your-test-runner-and-kept-worktrees) for the one-line exclude.
+
+## worktree
+
+| Key | Default | Meaning |
+|---|---|---|
+| `default` | false | Run every `pairloop run` in its own git worktree under `.pairloop/worktrees/<run-id>`, as if `--worktree` were given. |
+| `setup` | `null` | One shell command, run in the new worktree before planning (install dependencies, build). A non-zero exit, or running longer than `tests.timeout_s`, stops the run with the last lines of the command's output. It inherits your environment, like `tests.command`. Don't reinstall into a linked folder from here. |
+| `link` | `[]` | Paths of ignored folders, such as `node_modules`, to symlink from your project into the worktree. A path must be relative, inside the project and not tracked by git; a path under `.pairloop` or `.git`, or one that doesn't exist or isn't ignored, is refused or skipped with a note. A linked folder is your project's own folder, not a copy: agents and `setup` can write to it, parallel runs share it, and removing the worktree only removes the link. |
+
+The worktree starts from HEAD plus your current changes: tracked files are copied as they are on disk (edits staged or not; deleted files are deleted), along with untracked files that aren't ignored. Ignored files are never copied.
+
+## Workspace config
+
+A workspace run (`init --workspace`, then `run --workspace <file>`) reads `.pairloop/ws-<stem>/config.yaml` in the workspace's folder instead of a repo's `.pairloop/config.yaml`. Roles, `loop`, `verify`, `parallel` and the `worktree` defaults come from that file. Two keys are only read there, and are ignored in a single-repo run:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `tests.members.<name>` | `{}` | The test command for one member, replacing whatever that repo says. `null` turns that member's tests off. |
+| `worktree.members.<name>` | `{}` | `link` and `setup` for one member, with the same rules as `worktree.link` and `worktree.setup`. A member that leaves one out gets the workspace-level value. |
+
+A member with no entry under `tests.members` uses the `tests.command` in its own `.pairloop/config.yaml`. If it has none, or that file is missing or invalid, the member is skipped for tests and the run says so (a config that is a link pointing outside the repo, over 256 KB or unreadable counts as missing; the note names the file and the kind of failure, never its text); a broken member config never stops the workspace. A name under `members` that isn't a member of the workspace is an error that names it.
+
+```yaml
+# .pairloop/ws-site/config.yaml, next to site.code-workspace
+version: 1
+roles:
+  planner: { agent: claude-code }
+  implementer: { agent: claude-code }
+  reviewer: { agent: claude-code }
+tests:
+  members:
+    website: npx vitest run --maxWorkers=2
+    strapi: null            # strapi's own tests.command, if any, is not used
+worktree:
+  link: [node_modules]      # for every member that doesn't set its own
+  members:
+    strapi:
+      link: [node_modules, .cache]
+      setup: npm ci
+```
+
+## parallel
+
+| Key | Default | Meaning |
+|---|---|---|
+| `max` | 2 | How many worktree runs may be active at once, 1 to 8. One more is refused with the ids of the running ones. A run in your own working tree still goes one at a time. |
+
+## verify
+
+| Key | Default | Meaning |
+|---|---|---|
+| `allow` | `npm test`, `npx vitest`, `pytest`, `go test`, `cargo test` | A reviewer's check runs only if it starts with one of these prefixes. `pairloop init` adds the leading words of the test command it found when they are missing. |
+
+This list, `tests.command` and `worktree.setup` are the only things pairloop runs through a shell.
+
+## git
+
+| Key | Default | Meaning |
+|---|---|---|
+| `require_clean` | true | Refuse to start when the working tree has uncommitted changes, including modified or committed-over tracked files inside a submodule and edits to files flagged assume-unchanged or skip-worktree. Files under `.pairloop/` do not count, and neither does untracked content inside a submodule (pairloop checks with `--ignore-submodules=untracked`). |
+
+## rules
+
+| Key | Default | Meaning |
+|---|---|---|
+| `max_tokens` | 1500 | Warn when the shared rules plus one role's rules exceed this. Tokens are estimated as characters divided by four. |
+
+## agents
+
+Your own command agents. Each has a name, a `read_only` command and an `edit` command. See [agents.md](agents.md) for the placeholders.
+
+```yaml
+agents:
+  my-tool:
+    read_only: ["my-tool", "--ask", "{prompt_file}"]
+    edit: ["my-tool", "--do", "{prompt_file}"]
+```
+
+A name here wins over a preset with the same name.

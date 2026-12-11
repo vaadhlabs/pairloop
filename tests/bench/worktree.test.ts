@@ -1,0 +1,189 @@
+import { existsSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { execa } from "execa";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { withWorktree } from "../../src/bench/worktree.js";
+import { makeRepo } from "../helpers/repo.js";
+
+let repo: Awaited<ReturnType<typeof makeRepo>>;
+let wt: string;
+const list = async () => (await execa("git", ["worktree", "list", "--porcelain"], { cwd: repo.root })).stdout;
+beforeEach(async () => {
+  repo = await makeRepo();
+  wt = join(repo.root, ".pairloop", "bench", "b1", "wt-1");
+  await mkdir(join(repo.root, ".pairloop", "rules"), { recursive: true });
+  await writeFile(join(repo.root, ".pairloop", "rules", "r.md"), "rule");
+});
+afterEach(() => repo.cleanup());
+
+describe("bench worktree", () => {
+  it("worktree: removed after success", async () => {
+    const seen = await withWorktree(repo.root, wt, async (p) => {
+      expect(existsSync(join(p, "README.md"))).toBe(true);
+      expect(existsSync(join(p, ".pairloop", "rules", "r.md"))).toBe(true);
+      expect(await list()).toContain(p);
+      return "ok";
+    });
+    expect(seen).toBe("ok");
+    expect(existsSync(wt)).toBe(false);
+    expect(await list()).not.toContain("wt-1");
+  });
+
+  it("worktree: removed after a throw", async () => {
+    await expect(withWorktree(repo.root, wt, async () => { throw new Error("boom"); })).rejects.toThrow("boom");
+    expect(existsSync(wt)).toBe(false);
+    expect(await list()).not.toContain("wt-1");
+  });
+
+  it("worktree: removed when the callback is aborted", async () => {
+    const ac = new AbortController();
+    const p = withWorktree(repo.root, wt, (path) => new Promise<void>((_, rej) => {
+      writeFile(join(path, "dirty.txt"), "x").then(() => ac.abort());
+      ac.signal.addEventListener("abort", () => rej(new Error("aborted")));
+    }));
+    await expect(p).rejects.toThrow("aborted");
+    expect(existsSync(wt)).toBe(false);
+    expect(await list()).not.toContain("wt-1");
+  });
+});
+
+describe("bench worktree removal failure", () => {
+  it("worktree: a refused removal still leaves no registration behind", async () => {
+    await expect(
+      withWorktree(repo.root, wt, async (p) => { await execa("git", ["worktree", "lock", p], { cwd: repo.root }); }),
+    ).rejects.toThrow();
+    expect(existsSync(wt)).toBe(false);
+    expect(await list()).not.toContain("wt-1");
+  });
+});
+
+describe("bench worktree path guard", () => {
+  it("worktree: refuses a worktree outside .pairloop/bench and leaves it registered", async () => {
+    const { mkdtemp, realpath } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { addWorktree, removeWorktree } = await import("../../src/git/git.js");
+    const outside = join(await realpath(await mkdtemp(join(tmpdir(), "pairloop-outside-"))), "wt");
+    await execa("git", ["worktree", "add", "--detach", outside, "HEAD"], { cwd: repo.root });
+    try {
+      await writeFile(join(outside, "keep.txt"), "x");
+      await expect(removeWorktree(repo.root, outside)).rejects.toThrow(/not inside/);
+      await expect(addWorktree(repo.root, join(repo.root, "elsewhere"))).rejects.toThrow(/not inside/);
+      await expect(removeWorktree(repo.root, join(repo.root, ".pairloop", "bench"))).rejects.toThrow(/not inside/);
+      expect(existsSync(join(outside, "keep.txt"))).toBe(true);
+      expect(await list()).toContain(outside);
+    } finally {
+      await execa("git", ["worktree", "remove", "--force", outside], { cwd: repo.root }).catch(() => {});
+      await execa("git", ["worktree", "prune"], { cwd: repo.root });
+    }
+  });
+
+  it("worktree: a relative path means relative to root, whatever the process cwd is", async () => {
+    const { addWorktree, removeWorktree } = await import("../../src/git/git.js");
+    const bench = join(repo.root, ".pairloop", "bench");
+    await mkdir(bench, { recursive: true });
+    const cwd = process.cwd();
+    process.chdir(bench);
+    try {
+      // from the cwd this looks inside the bench folder; against root it is outside
+      await expect(addWorktree(repo.root, "wt-x")).rejects.toThrow(/not inside/);
+      await expect(removeWorktree(repo.root, "wt-x")).rejects.toThrow(/not inside/);
+      expect(existsSync(join(repo.root, "wt-x"))).toBe(false);
+      expect(existsSync(join(bench, "wt-x"))).toBe(false);
+      // and the inside spelling works, landing under root
+      await addWorktree(repo.root, ".pairloop/bench/wt-x");
+      expect(existsSync(join(bench, "wt-x", "README.md"))).toBe(true);
+      await removeWorktree(repo.root, ".pairloop/bench/wt-x");
+      expect(existsSync(join(bench, "wt-x"))).toBe(false);
+      expect(await list()).not.toContain("wt-x");
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+});
+
+describe("bench never touches the user's own worktrees", () => {
+  // a user worktree whose folder is gone (unmounted disk): git still lists it, and only the user may drop it
+  async function strayWorktree() {
+    const { mkdtemp, realpath, rename } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "pairloop-stray-")));
+    const stray = join(dir, "wt");
+    await execa("git", ["worktree", "add", "--detach", stray, "HEAD"], { cwd: repo.root });
+    await rename(stray, join(dir, "moved"));
+    expect(await list()).toContain(stray);
+    return stray;
+  }
+
+  it("worktree: a missing user worktree stays listed after a bench run", async () => {
+    const stray = await strayWorktree();
+    await withWorktree(repo.root, wt, async () => "ok");
+    expect(await list()).toContain(stray);
+  });
+
+  it("worktree: a missing user worktree stays listed after a failed removal, and the bench one is gone", async () => {
+    const { addWorktree, removeWorktree } = await import("../../src/git/git.js");
+    const stray = await strayWorktree();
+    await addWorktree(repo.root, wt);
+    await execa("git", ["worktree", "lock", wt], { cwd: repo.root });
+    await expect(removeWorktree(repo.root, wt)).rejects.toThrow();
+    const after = await list();
+    expect(after).toContain(stray);
+    expect(after).not.toContain("wt-1");
+  });
+
+  it("worktree: the start-up sweep and the exit clean-up leave a missing user worktree listed", async () => {
+    const { addWorktree, sweepBenchWorktrees, removeLiveWorktreesSync } = await import("../../src/git/git.js");
+    const stray = await strayWorktree();
+    await addWorktree(repo.root, wt);
+    removeLiveWorktreesSync();
+    expect(existsSync(wt)).toBe(false);
+    expect(await list()).not.toContain("wt-1");
+    expect(await list()).toContain(stray);
+    // a bench worktree left behind by a killed run, folder already gone
+    await execa("git", ["worktree", "add", "--detach", wt, "HEAD"], { cwd: repo.root });
+    const { rm } = await import("node:fs/promises");
+    await rm(wt, { recursive: true, force: true });
+    expect(await sweepBenchWorktrees(repo.root)).toBe(1);
+    const after = await list();
+    expect(after).toContain(stray);
+    expect(after).not.toContain("wt-1");
+  });
+});
+
+describe("bench worktree registration matching", () => {
+  it("worktree: a relative gitdir (worktree.useRelativePaths) is matched and its registration dropped", async () => {
+    const { readFile, writeFile: wf, rm } = await import("node:fs/promises");
+    const { relative } = await import("node:path");
+    const { addWorktree, removeWorktree } = await import("../../src/git/git.js");
+    await addWorktree(repo.root, wt);
+    await execa("git", ["worktree", "lock", wt], { cwd: repo.root });
+    const admin = join(repo.root, ".git", "worktrees", "wt-1");
+    const target = (await readFile(join(admin, "gitdir"), "utf8")).trim();
+    // what git >= 2.48 writes with worktree.useRelativePaths, made by hand so any git version runs this
+    await wf(join(admin, "gitdir"), relative(admin, target) + "\n");
+    await rm(wt, { recursive: true, force: true });
+    await removeWorktree(repo.root, wt).catch(() => {});
+    expect(existsSync(admin)).toBe(false);
+  });
+
+  it("worktree: a path through a symlinked parent is matched after its folder is gone", async () => {
+    const { symlink, rm, mkdtemp, realpath } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { addWorktree, removeWorktree } = await import("../../src/git/git.js");
+    const holder = await realpath(await mkdtemp(join(tmpdir(), "pairloop-link-")));
+    const link = join(holder, "link");
+    await symlink(repo.root, link);
+    try {
+      const viaLink = join(link, ".pairloop", "bench", "b1", "wt-1");
+      await addWorktree(link, viaLink);
+      // git refuses to remove a locked worktree, so only our own matching can drop the registration
+      await execa("git", ["worktree", "lock", viaLink], { cwd: repo.root });
+      await rm(join(repo.root, ".pairloop", "bench", "b1", "wt-1"), { recursive: true, force: true });
+      await removeWorktree(link, viaLink).catch(() => {});
+      expect(existsSync(join(repo.root, ".git", "worktrees", "wt-1"))).toBe(false);
+    } finally {
+      await rm(holder, { recursive: true, force: true });
+    }
+  });
+});

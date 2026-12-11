@@ -1,0 +1,12 @@
+{
+  "name": "pairloop",
+  "description": "Plan, build, test, review and fix loop across AI coding tools",
+  "owner": { "name": "pairloop" },
+  "plugins": [
+    {
+      "name": "pairloop",
+      "source": "./plugins/pairloop",
+      "description": "Run the pairloop plan, build, test, review and fix loop from Claude Code"
+    }
+  ]
+}

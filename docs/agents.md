@@ -1,0 +1,108 @@
+# Agents and endpoints
+
+A role is filled by an agent or by an endpoint.
+
+An agent is a program that reads and edits files and runs commands on its own. pairloop starts it in the project folder with a prompt and waits for it to exit. An endpoint is a model behind an HTTP API. It only returns text, so pairloop gives it hands (see below).
+
+## Presets
+
+These names work in `agent:` with no further setup.
+
+| Name | Program | Read-only | Flags checked on this machine | Version checked |
+|---|---|---|---|---|
+| `claude-code` | `claude` | yes | yes | 2.1.148 |
+| `cursor-agent` | `cursor-agent` | yes, with `--mode plan` | yes | 2026.04.17-787b533 |
+| `codex` | `codex` | yes, with `--sandbox read-only` | no | not checked |
+| `grok` | `grok` | no | no | not checked |
+| `gemini` | `gemini` | no | no | not checked |
+| `agy` | `agy` | no | no | not checked |
+| `aider` | `aider` | no | no | not checked |
+| `opencode` | `opencode` | no | no | not checked |
+
+"Checked" means the flags the preset uses were found in `<program> --help` for that version. It does not mean a full run was tried. The presets marked not checked were written from the tools' documentation. If one fails on your version, set `extra_args` on the role, or define the tool as your own agent (below), and tell us which flag changed.
+
+`agy` is Antigravity CLI, which replaced Gemini CLI on 2026-06-18. It only works with credentials cached from an earlier interactive login. When it can't get approval for a step it denies that step and still exits 0, so a run can look finished when nothing happened. That is why pairloop's no-output and no-change checks matter for it: a step with no answer or no changed files fails, whatever the exit code says.
+
+agy has no model option, so a role's `model:` is ignored with it. `pairloop doctor` prints a warning for that. agy also has no approval flag in the argv pairloop uses. When it can't get approval for an edit it refuses the edit and still exits 0. So an agy implementer or escalation role may never edit anything, and doctor warns about that too. If your agy has an approval setting, add its flag under `extra_args` on the role:
+
+```yaml
+roles:
+  implementer: { agent: agy, extra_args: ["<approval flag from agy --help>"] }
+```
+
+Real-tool smoke run: `tests/e2e/smoke.test.ts` runs a whole loop against whatever tools are installed. It only runs when `PAIRLOOP_E2E=1` is set, because it uses paid tools. Results of that run are not recorded here yet.
+
+### On Windows
+
+npm installs these tools as `.cmd` files, and Windows can't pass an argument with a line break to one of those. So on Windows a tool that normally gets the prompt as an argument (`cursor-agent`, `grok`, `gemini`, `agy`, `opencode`, and `{prompt}` in your own agent) gets one line instead: "Read the task in <path> and do it.", where the file holds the rules and the prompt. `claude-code` gets its rules through `--append-system-prompt-file` rather than `--append-system-prompt`. `codex` and `aider` work the same as elsewhere. On macOS and Linux nothing changes.
+
+## Read-only roles
+
+`claude-code` uses its own sign-in (`claude auth login`) or `ANTHROPIC_API_KEY` from the environment; `api_key_env` is not used for it. `pairloop doctor` checks sign-in for `claude-code` and `cursor-agent`; if the check itself can't run or says nothing, doctor prints `warn ... could not check sign-in` and the exit code is unaffected.
+
+The planner and reviewer must not edit files. A preset that cannot run read-only is refused in those two roles when the config loads: `grok`, `gemini`, `agy`, `aider` and `opencode` are fine as implementer or escalation, but not as planner or reviewer. Pick `claude-code`, `cursor-agent`, `codex`, an endpoint, or your own agent with a `read_only` command.
+
+Only `claude-code` can use a `helper:` today (it takes `--mcp-config`); see [helper.md](helper.md).
+
+## Your own agent
+
+Describe any command line tool in the `agents:` section.
+
+```yaml
+agents:
+  my-tool:
+    read_only: ["my-tool", "--ask", "{prompt_file}"]
+    edit: ["my-tool", "--do", "{prompt_file}", "--model", "{model}"]
+roles:
+  implementer: { agent: my-tool, model: small-1 }
+```
+
+The first element is the program. pairloop starts it directly with those arguments, never through a shell. Placeholders:
+
+| Placeholder | Becomes |
+|---|---|
+| `{prompt_file}` | Path of the file that holds the prompt. |
+| `{prompt}` | The prompt text itself (on Windows, a one-line pointer to the prompt file). |
+| `{system_file}` | Path of a file with the role's rules. |
+| `{output_file}` | Path where the tool should write its answer. With it, the prompt names that path; without it, the prompt asks for the answer as the reply. |
+| `{model}` | The role's `model`. |
+| `{endpoint}` | The role's `endpoint`, with any user name and password cut out. |
+
+If a placeholder has no value, that argument is dropped along with the flag before it. If the command has no `{system_file}`, the rules are put at the top of the prompt file instead. For a read-only step with no `{output_file}`, whatever the tool prints becomes the answer.
+
+## Endpoints
+
+```yaml
+roles:
+  implementer: { endpoint: "http://localhost:11434/v1", model: qwen3-coder, api_key_env: null }
+```
+
+With no `agent`, pairloop calls the endpoint itself: `/chat/completions` for `api: openai` (the default) or `/messages` for `api: anthropic`. For a hosted endpoint, set `api_key_env` to the name of the variable that holds the key.
+
+For a read-only role pairloop sends the context and reads back the reply. A planner endpoint also gets the project's file list (tracked and untracked files that git doesn't ignore, up to 2,000 of them), since it can't look around for itself.
+
+For an edit role the model cannot run anything, so it returns whole files in a fixed block:
+
+```
+=== FILE: src/health.ts ===
+<the full new content of the file>
+=== END FILE ===
+```
+
+Before it asks, pairloop sends the current text of every path the model may write, so it rewrites files it has seen. A path that doesn't exist yet is marked as a new file. A file over 200,000 characters isn't sent, and a block for it is refused.
+
+pairloop writes each block as the whole file and keeps the file's permissions. It writes only paths the plan lists under Files (plus paths named by findings in later rounds). It refuses `.git` anywhere in a path, the `.pairloop` folder, paths that leave the project and links that point outside it. If the reply uses Windows line ends, they come back as plain line ends. A malformed or refused block is reported and not written. If nothing could be written, the step fails.
+
+An endpoint cannot run the tests or the shell, so for hard work pick a tool that can, or use the endpoint as a planner or reviewer.
+
+To use a local endpoint through an agent, `aider` accepts `endpoint` next to `agent: aider` and passes it as its API base.
+
+### Basic auth
+
+An endpoint behind a proxy that wants a user name and password can carry them in the address: `http://alice:pa55word@llm.internal:8080/v1`. pairloop cuts them out of the address and sends them as a Basic `authorization` header, and `doctor`, the settings page and error messages show the address as `http://***@llm.internal:8080/v1`. A password may hold a raw `@`; the host is what follows the last `@` before the path.
+
+The password then sits in `config.yaml` in plain text, and that file is meant to be committed. Prefer a key: if the server takes a bearer token, put it in an environment variable and name the variable in `api_key_env`. With both set, `api: openai` sends only the key, since both go in the same header, and `api: anthropic` sends the key as `x-api-key` next to the Basic header. `pairloop doctor` warns about the first case, and it asks the endpoint's `/models` with the same headers a run sends, so a refused password or key shows up as "refused the credentials" before a run does.
+
+Basic auth only applies when pairloop calls the endpoint itself, in a role with no `agent`. `aider` and your own agents get the address with the user name and password cut out, since a program's arguments can be read by anything else on the machine, and `pairloop doctor` warns about such a role.
+
+On the settings page the field shows `***@` in place of the user name and password. Leave it as it is and saving keeps the stored address; change it and what you typed is saved, so type the full address with the password again.

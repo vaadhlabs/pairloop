@@ -1,0 +1,110 @@
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { execa } from "execa";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runCommand } from "../../src/commands/run.js";
+import { resumeCommand } from "../../src/commands/resume.js";
+import { latestRun, readStatus } from "../../src/run/store.js";
+import { makeRepo } from "../helpers/repo.js";
+import { PLAN, writeConfig, writeScript } from "./helpers.js";
+
+const cli = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
+
+let repo: Awaited<ReturnType<typeof makeRepo>>;
+let scratch: string;
+let out: string[];
+
+beforeEach(async () => {
+  repo = await makeRepo();
+  scratch = await mkdtemp(join(tmpdir(), "pairloop-script-"));
+  await writeConfig(repo.root);
+  out = [];
+  vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => void out.push(a.join(" ")));
+  vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => void out.push(a.join(" ")));
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  await repo.cleanup();
+  await rm(scratch, { recursive: true, force: true });
+});
+
+describe("run", () => {
+  it("run: prints summary and exits with loop code", async () => {
+    vi.stubEnv("PAIRLOOP_FAKE_SCRIPT", await writeScript(scratch));
+    const code = await runCommand(repo.root, "write a file");
+    expect(code).toBe(0);
+    const text = out.join("\n");
+    expect(text).toMatch(/\[plan\]/);
+    expect(text).toMatch(/\[build\]/);
+    expect(text).toMatch(/accepted/);
+    expect(text).toMatch(/Known cost/);
+    expect(text).toMatch(/Files changed:\n[^\n]*out\.txt/);
+    expect(await readFile(join(repo.root, "out.txt"), "utf8")).toBe("hello\n");
+  });
+
+  it("run: an empty prompt exits 1 with a usage hint", async () => {
+    expect(await runCommand(repo.root, "   ")).toBe(1);
+    expect(out.join("\n")).toMatch(/usage/i);
+  });
+
+  it("run: a one-word prompt never starts a run", async () => {
+    expect(await runCommand(repo.root, "statsu")).toBe(1);
+    expect(out.join("\n")).toBe('did you mean "pairloop status"?');
+    out.length = 0;
+    expect(await runCommand(repo.root, "hello")).toBe(1);
+    expect(out.join("\n")).toBe('a prompt needs more than one word, e.g. pairloop "add a health check endpoint"');
+    expect(existsSync(join(repo.root, ".pairloop", "runs"))).toBe(false);
+  });
+
+  it("run: a one-word prompt from a file is fine", async () => {
+    vi.stubEnv("PAIRLOOP_FAKE_SCRIPT", await writeScript(scratch));
+    expect(await runCommand(repo.root, "hello", { fromFile: true })).toBe(0);
+  });
+
+  it("run: a missing config prints its message, no stack, and exits 1", async () => {
+    await rm(join(repo.root, ".pairloop"), { recursive: true });
+    expect(await runCommand(repo.root, "do a thing")).toBe(1);
+    const text = out.join("\n");
+    expect(text).toMatch(/pairloop init/);
+    expect(text).not.toMatch(/\n\s+at /);
+  });
+
+  it("resume: continues a run that was interrupted", async () => {
+    // first attempt: the planner fails, so the run ends in error with the plan step unfinished
+    vi.stubEnv("PAIRLOOP_FAKE_SCRIPT", await writeScript(scratch, [{ exitCode: 1 }]));
+    expect(await runCommand(repo.root, "write a file")).toBe(1);
+    const id = (await latestRun(repo.root))!;
+    expect((await readStatus(join(repo.root, ".pairloop", "runs", id))).state).toBe("error");
+    out.length = 0;
+    vi.stubEnv("PAIRLOOP_FAKE_SCRIPT", await writeScript(scratch));
+    expect(await resumeCommand(repo.root, id)).toBe(0);
+    expect(out.join("\n")).toMatch(/accepted/);
+  });
+
+  it("run: Ctrl-C stops the loop, keeps the run and prints how to resume", async () => {
+    const script = await writeScript(scratch, [{ delayMs: 30000, output: PLAN }]);
+    const child = execa("node", [cli, "write a file"], {
+      cwd: repo.root,
+      reject: false,
+      env: { NODE_ENV: "test", PAIRLOOP_FAKE_SCRIPT: script },
+    });
+    let seen = "";
+    let sent = false;
+    child.stdout?.on("data", (d: Buffer) => {
+      seen += d.toString();
+      if (seen.includes("[plan]") && !sent) {
+        sent = true;
+        child.kill("SIGINT");
+      }
+    });
+    const res = await child;
+    expect(res.exitCode).toBe(1);
+    expect(res.stdout).toMatch(/Interrupted/);
+    const id = (await latestRun(repo.root))!;
+    expect((await readStatus(join(repo.root, ".pairloop", "runs", id))).state).toBe("interrupted");
+  });
+});

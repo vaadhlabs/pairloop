@@ -1,0 +1,7 @@
+version: 1
+roles:
+  planner: { agent: claude-code }
+  implementer: { agent: aider }
+  reviewer: { agent: claude-code }
+loop:
+  max_fix_rounds: 6

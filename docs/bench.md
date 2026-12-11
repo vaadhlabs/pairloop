@@ -1,0 +1,66 @@
+# Bench
+
+`pairloop bench` runs a set of small tasks under each config you give it and tells you which setup earns its cost.
+
+```
+pairloop bench examples/bench --config cheap.yaml --config strong.yaml --repeat 3
+```
+
+## What it does
+
+For every task, config and repeat, pairloop makes a throwaway git worktree of the last commit under `.pairloop/bench/<bench-id>/wt-<n>`, writes the config there as `.pairloop/config.yaml` (your rules are copied in), runs the loop on the task's prompt, runs the task's check, records the result and removes the worktree. Runs go one at a time, and the repository lock is held for the whole bench, so a run or another bench can't start meanwhile.
+
+Bench tests the last commit. Uncommitted changes are not included, and pairloop says so before it starts. If a config has `git.require_clean` on (the default) and your tree has uncommitted changes, bench refuses, as a run does. Your working tree, index and branches are never touched, and `.pairloop/bench/` is added to `.git/info/exclude` so its output stays out of `git status`.
+
+The worktree is checked out from HEAD only. Anything git ignores or doesn't track is not in it: `.env` files, `node_modules`, `.venv`, build output, generated files. A task's `check`, and the project's `tests.command` in each config, must install or build whatever they need first, or every run fails the same way under every config and the report blames the configs. For a Node project:
+
+```yaml
+check: npm ci && npm run build && npm test
+```
+
+The same goes for a Python project (`python -m venv .venv && .venv/bin/pip install -e . && .venv/bin/pytest`). If `tests.command` also needs the setup, put it there too, since the loop runs it before your check does. Anything slow and shared is worth caching outside the repository, because each run starts from a bare checkout.
+
+A config is named after its file without the extension (`cheap.yaml` is `cheap`). Two configs with the same name are refused.
+
+## Task folders
+
+The tasks folder holds one subfolder per task. A subfolder needs a `task.yaml`; folders without one are skipped.
+
+```yaml
+prompt: |
+  Create sum.js that exports a function sum(numbers) returning the total of an array.
+check: node -e "const s=require('./sum.js');process.exit(s([1,2,3])===6?0:1)"
+timeout_s: 300
+```
+
+- `prompt` is what the planner is asked to build.
+- `check` is one shell command, run in the worktree after the loop. Exit code 0 means the task is done. It is the only judge of success: the loop's own verdict does not count. Write it so it works on every platform you care about; `node -e` is a good default.
+- `timeout_s` is optional (default 900) and limits the check.
+
+`examples/bench/` has two tiny tasks to start from.
+
+## Reading the report
+
+`report.md` has a table per config, then a table per task, then any errors. `results.json` holds every result for your own scripts; it is written after each run, so a crash or Ctrl-C keeps what finished.
+
+| Column | Meaning |
+| --- | --- |
+| Passed | runs whose check exited 0, out of runs |
+| Pass rate | passed divided by runs |
+| Median rounds | the middle value of the loop rounds each run took |
+| Median seconds | the middle value of wall time per run, check included |
+| Total cost | the sum of costs the tools reported |
+| Cost per success | total cost divided by passes |
+| Helper calls | how many times the agents called a helper model (see below) |
+
+Cost per success is "—" when no run reported a cost or when nothing passed. Only claude-code reports cost today, so a config built on other tools shows "—" for cost. The pass rate and rounds still compare across configs; cost comparisons only mean something between configs that all report it. If some runs of a config report cost and others don't, the total counts only the ones that did.
+
+Failed and errored runs count in the medians, with the rounds and seconds they used, so a config that fails early pulls its medians down.
+
+Helper calls are not priced. Helper mode ([helper.md](helper.md)) sends the agent's reading and searching to a cheaper model, and bench counts those calls from each run's log but doesn't know what they cost. A config that used a helper has "(excludes helper)" next to its costs, in the report and in `results.json`, whose per-run results and per-config `summary` both carry `helperCalls`. Compare cost per success across configs with that in mind: a config with a hosted helper is cheaper in this table than it is on your bill.
+
+Each run's folder is kept at `.pairloop/bench/<bench-id>/runs/<config>/<task>/<repeat>/`, with the plan, reviews and logs.
+
+## Stopping
+
+Ctrl-C stops the current run, removes its worktree, writes the results so far and exits 1. The cut-short run is not counted as a result. A second Ctrl-C kills every agent at once.

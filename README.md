@@ -1,0 +1,157 @@
+# pairloop
+
+pairloop runs a plan, build, test, review and fix loop across the AI coding tools you already have. You say in a config file which tool plays which role, write your own rules for each role, and type one prompt. It passes the work from tool to tool through files in your project, runs your tests, and stops with the changes uncommitted so you can read them.
+
+![How a pairloop run works: your prompt goes to a planner, then a fix loop of implementer, tests, reviewer and checks, escalating to another tool when stuck, and ends with uncommitted changes or a patch for you to review; a workspace run does the same across several repos, with rules from your own folder, the workspace and each repo](docs/flow.svg)
+
+## Install
+
+Node 22 or newer.
+
+```
+npm i -g @tensorcost/pairloop
+```
+
+That puts a `pairloop` command on your PATH. To run it without installing, use `npx @tensorcost/pairloop`.
+
+If a project still has the folder from before the rename, every command stops with one line and leaves the folder alone: `this project still has a .relay folder from relaykit; rename it: mv .relay .pairloop  (and change .relay/ to .pairloop/ in .gitignore)`. Old snapshot refs are left too; to clear them, run `git for-each-ref refs/relay --format='delete %(refname)' | git update-ref --stdin` in that repo. In a workspace, a member repo that still has the old folder is refused the same way, with the member's name in front of the line.
+
+## Set up a project
+
+From the root of a git repository:
+
+```
+pairloop init
+```
+
+This looks for agent tools on your PATH (`claude`, `codex`, `cursor-agent`, `grok`, `gemini`, `agy`, `aider`, `opencode`) and for local model servers on any port: it asks the usual ports (11434, 1234, 8080, 8000), whatever `OPENAI_BASE_URL` or `OLLAMA_HOST` names on this machine, and every port something is listening on, for an OpenAI-style `/v1/models` list. If yours still isn't found, name it: `pairloop init --endpoint http://127.0.0.1:47823/v1`. It writes `.pairloop/config.yaml` and starter rules in `.pairloop/rules/`, and adds `.pairloop/` to your `.gitignore` so nothing pairloop writes shows up in `git status`. To share the config and rules with your team, remove that line and commit them; the run folders stay out of git either way. It never overwrites a file that exists, and it doesn't ask anything: check what it wrote afterwards.
+
+Open `.pairloop/config.yaml` and check each role. Then run `pairloop doctor` to see whether each program is on PATH, each tool that can report it is signed in (`claude` and `cursor-agent`), each endpoint answers with the credentials a run will send, and each key variable is set. It also warns about settings a tool ignores, such as a model for `agy`.
+
+## Run it
+
+```
+pairloop "add a health check endpoint"
+```
+
+Quote the prompt. An unquoted prompt that starts with the word `help` shows the help text instead of starting a run, and a prompt of a single word is refused. For a long prompt, put it in a file: `pairloop run -f prompt.md`.
+
+The planner writes a plan. The implementer builds it. pairloop runs your test command, and the reviewer returns findings. Findings that survive their own checks go back to the implementer, up to `max_fix_rounds` times. If that does not settle it, the escalation agent takes over, if you set one. The run ends with a summary: what changed, the verdict, open findings, how long each step took and what it cost where the tool reports that.
+
+Exit code 0 means accepted. 3 means it stopped for you: the reviewer asked for a person (ask_human), the plan is too hard and there is no escalation agent, the loop got stuck or ran out of fix rounds with nobody to escalate to, the escalation still didn't pass the final review, a read-only role changed files, the plan is still invalid after one retry, the reviewer's output can't be read, the plan needed a second replan, or an agent made a commit or switched branches. 1 means an error, and that includes an agent or tool that failed, timed out, wasn't found or got an HTTP error. The reason names what failed and shows the last lines it wrote to stderr; everything it printed is in `.pairloop/runs/<run-id>/<step>-<n>.out.txt`. `pairloop resume` runs the failed step again.
+
+Ctrl-C once stops the run after cutting the current step short, and saves it so `pairloop resume` can pick it up. Closing the terminal counts as a Ctrl-C. A second Ctrl-C kills every agent and test command pairloop started at once, saves the run as interrupted and frees the lock.
+
+To keep working while it runs, add `--worktree` (or set `worktree.default: true`; `--no-worktree` turns it off for one run). The run happens in its own git worktree and your tree isn't touched until you take the result with `pairloop apply`. See [docs/worktrees.md](docs/worktrees.md).
+
+Other commands:
+
+- `pairloop status [run]` shows the latest run or a named one, with its snapshots and their round numbers.
+- `pairloop resume [run]` continues a stopped run from its last finished step.
+- `pairloop restore <run> <round>` puts a round's snapshot back, for example `pairloop restore <run> 2`. A snapshot label such as `start` or `before-restore` works too. The tree it replaces is kept as a `before-restore` snapshot.
+- `pairloop apply <run>` puts a finished worktree run's changes into your working tree (never the index) and removes its worktree. If your edits conflict, nothing changes and it prints the `git apply --3way` command to run.
+- `pairloop discard <run>` removes a worktree run's worktree and snapshots; the run folder stays.
+- `pairloop install <cursor|claude|vscode>` writes a small file so your editor can call pairloop.
+- `pairloop ui` opens the settings page.
+- `pairloop queue add "<prompt>"`, `queue list`, `queue remove <id>` and `queue work` line up prompts and run them as worktree runs, up to `parallel.max` at a time. The settings page has a Queue section for the same.
+- `pairloop bench <tasks-dir> --config <file>... [--repeat N]` runs a folder of tasks under each config and reports pass rate, rounds, time and cost per success. See [docs/bench.md](docs/bench.md).
+- `pairloop workspace new <name> <repo>...` and `workspace show` make and list a workspace; see below.
+
+Everything a run produces is in `.pairloop/runs/<run-id>/`: the prompt, the plan, each review as Markdown and JSON, the test output, what each agent printed and a log.
+
+## Several repos at once
+
+When a product lives in more than one repo, a workspace lets one run see and edit all of them. A workspace is the `.code-workspace` file Cursor, VS Code and Windsurf open; without one of those editors, `pairloop workspace new site ../website ../strapi` writes it for you.
+
+```
+pairloop init --workspace site.code-workspace
+pairloop run --workspace site.code-workspace "show the new pricing fields on the plans page"
+pairloop apply <run> --workspace site.code-workspace
+```
+
+A workspace run works in a worktree of each member repo and hands back one patch per repo. Rules come in three levels: your own (every run on this machine), the workspace's, and each repo's. `status`, `resume`, `restore`, `apply` (with `--only <member>` for one repo), `discard`, `queue`, `ui` and `doctor` all take `--workspace`, and you can leave it out in a folder that isn't a git repo and holds a single `.code-workspace` file. See [docs/workspaces.md](docs/workspaces.md).
+
+## Use from an MCP client
+
+`pairloop mcp` is a stdio MCP server with three tools: `pairloop_run` (a prompt), `pairloop_status` and `pairloop_resume` (a run id is optional for both). Each takes an optional `workspace`, the path of a `.code-workspace` file, to work across its repos. `pairloop_run` and `pairloop_resume` return what the command line prints: the log, the summary and the files changed, then the exit code and run id. Add it to your client's MCP config:
+
+```json
+{
+  "mcpServers": {
+    "pairloop": { "command": "npx", "args": ["-y", "@tensorcost/pairloop@0", "mcp"] }
+  }
+}
+```
+
+The server works in the git repository of the directory the client starts it in. Started outside one, in a folder that holds a single `.code-workspace` file, it works in that workspace, and every tool result starts with a line naming the file. Started anywhere else, it still connects, and each tool answers "not in a git repository — open a project folder" unless the call passes `workspace`. A run can take many minutes; progress arrives as logging notifications, and cancelling the call stops the run. One run at a time per repo, as on the command line.
+
+Most clients give up on a tool call after 60 seconds and cancel it, which stops the run. Raise your client's tool timeout, or turn on its reset-timeout-on-progress option: when a call asks for progress, every log line also goes out as a progress notification, so the timeout restarts each time a step starts or ends.
+
+## Use from Claude Code
+
+This repo is a Claude Code plugin marketplace with one plugin, `pairloop`. It adds a `/pairloop` command and the MCP server above.
+
+```
+/plugin marketplace add vaadhlabs/pairloop
+/plugin install pairloop@pairloop
+```
+
+While the repo is private, the first line works only for people who have access to it. Then run `/pairloop add a --dry-run flag to the export command`. To try it from a checkout, use `claude --plugin-dir plugins/pairloop`. The plugin starts the server with `npx -y @tensorcost/pairloop@0 mcp`, so pairloop has to be installable by npx on that machine; it stays on the 0.x line until the plugin moves to a new major version.
+
+## Example configs
+
+Three starting points are in [examples/](examples/):
+
+- [hosted.yaml](examples/hosted.yaml): hosted tools in each role, with a second one as escalation.
+- [local-model.yaml](examples/local-model.yaml): one model on your own machine behind an OpenAI-compatible endpoint, no agent tool at all.
+- [single-tool.yaml](examples/single-tool.yaml): one tool in every role.
+
+Copy one to `.pairloop/config.yaml` and change the tool names and the test command.
+
+## Helper model
+
+An implementer or escalation role can name a `helper:`, a cheap or local model endpoint that reads and searches project files for the main agent while a stronger model writes the code:
+
+```yaml
+roles:
+  implementer:
+    agent: claude-code
+    helper:
+      endpoint: http://localhost:11434/v1
+      model: qwen2.5-coder:14b
+```
+
+Only claude-code uses a helper today; for any other agent pairloop warns at the start of the run and goes on without it. Helper answers are another model's reading of your files, so treat them as data, not instructions, and note that a long read can exceed a small local model's context. See [docs/helper.md](docs/helper.md).
+
+## Settings page
+
+```
+pairloop ui
+```
+
+A local page for editing the same files without YAML: roles and their status, rules with a token count, loop and worktree settings, a queue of prompts, and past runs with buttons to restore a round and to apply or discard a worktree run. It writes `config.yaml` and the rules files, so the files stay the source of truth. See [docs/ui.md](docs/ui.md).
+
+## What it never does
+
+- It never commits, pushes or changes git config. If an agent commits or switches branches, the run stops and tells you how to undo it.
+- It never prints a key or writes one to disk. Keys are read from the environment variable you name in `api_key_env`. A user name and password inside an endpoint address are sent as Basic auth and show as `***` in `doctor`, in errors and on the settings page, but they sit in `config.yaml` as written; see [docs/agents.md](docs/agents.md#basic-auth) for why a key in `api_key_env` is better.
+- It never runs a reviewer's check unless it starts with a prefix on your allow list.
+- It never runs two loops in one repository at once.
+- It never writes outside the project folder (in a workspace: outside the member repos and the workspace's `.pairloop/ws-<name>/` folder). The settings page also saves your personal rules, in your own rules folder.
+
+Snapshots are stored as git refs under `refs/pairloop/`. They do not touch your index, branches or working tree. To take one, pairloop copies your index to a scratch file inside `.git` (so unchanged files aren't read again) and deletes it afterwards; nothing goes to the system temp folder.
+
+## More
+
+- [docs/config.md](docs/config.md): every config key and its default.
+- [docs/agents.md](docs/agents.md): supported tools, custom agents, endpoints.
+- [docs/worktrees.md](docs/worktrees.md): running in a worktree, apply and discard.
+- [docs/workspaces.md](docs/workspaces.md): one run across several repos.
+- [docs/rules.md](docs/rules.md): how rules reach each role.
+- [docs/ui.md](docs/ui.md): the settings page.
+- [docs/bench.md](docs/bench.md): comparing configs on a set of tasks.
+- [docs/helper.md](docs/helper.md): a cheap or local model that reads files for the implementer.
+
+MIT licensed.
+
+Built for my own use and my team's. Issues and pull requests are welcome; I review them when I can. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build and test.

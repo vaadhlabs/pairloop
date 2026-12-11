@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "pairloop": {
+      "command": "npx",
+      "args": ["-y", "@tensorcost/pairloop@0", "mcp"]
+    }
+  }
+}

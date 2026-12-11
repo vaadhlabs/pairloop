@@ -1,0 +1,5 @@
+version: 1
+roles:
+  planner: { agent: claude-code }
+  implementer: { endpoint: "http://localhost:11434/v1", api: openai }
+  reviewer: { agent: claude-code }

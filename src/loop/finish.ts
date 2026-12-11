@@ -1,0 +1,150 @@
+import { readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { ROLES } from "../config/schema.js";
+import { NAME } from "../constants.js";
+import { labelRefs, patchMembers, type RunMember } from "../run/members.js";
+import type { LogEntry, RoundRecord, Status } from "../run/store.js";
+import { writeAtomic } from "../util/fs.js";
+import { workspaceArg } from "../util/shell.js";
+import type { Review } from "../steps/review.js";
+
+/** Names the earlier round with the most passing tests when it beats the final round. */
+export function bestRoundMessage(s: Status): string | null {
+  const rounds = s.rounds ?? [];
+  const final = rounds.at(-1)?.tests?.passed;
+  if (final === null || final === undefined) return null;
+  let best: { r: RoundRecord; passed: number } | null = null;
+  for (const r of rounds.slice(0, -1)) {
+    const passed = r.tests?.passed;
+    if (passed !== null && passed !== undefined && passed > final && (!best || passed > best.passed)) best = { r, passed };
+  }
+  if (!best) return null;
+  return `Round ${best.r.label} passed more tests; ${NAME} restore ${s.id} ${best.r.label}${workspaceArg(s.workspace)} brings it back.`;
+}
+
+async function readLog(runDir: string): Promise<LogEntry[]> {
+  let text: string;
+  try {
+    text = await readFile(join(runDir, "log.jsonl"), "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw e;
+  }
+  return text
+    .split("\n")
+    .filter((l) => l.trim())
+    .map((l) => JSON.parse(l) as LogEntry);
+}
+
+const AGENT_ROLES = new Set<string>(ROLES);
+
+/** End-of-run lines: outcome, verdicts, open findings, time per step and the costs agents reported. */
+export async function summaryLines(runDir: string, s: Status, last: Review | null): Promise<string[]> {
+  const lines = [`Run ${s.id} ${s.state}${s.reason ? `: ${s.reason}` : ""}`];
+  if (s.verdicts.length) lines.push(`Verdicts: ${s.verdicts.join(", ")}`);
+  const open = (last?.findings ?? []).filter((f) => f.severity !== "optional");
+  if (open.length) lines.push(`Open findings: ${open.map((f) => `${f.id} ${f.title}`).join("; ")}`);
+  const unverified = s.unverified ?? [];
+  if (unverified.length) {
+    const n = unverified.length;
+    lines.push(`${n} finding${n === 1 ? "" : "s"} could not be verified: ${unverified.map((f) => `${f.id} ${f.title}`).join("; ")}`);
+  }
+
+  const entries = await readLog(runDir);
+  const ms = new Map<string, number>();
+  // helper calls run inside an agent's own entry, so counting them per step would double the wall time
+  for (const e of entries.filter((x) => x.role !== "helper")) ms.set(e.step, (ms.get(e.step) ?? 0) + (Date.parse(e.ended) - Date.parse(e.started)));
+  if (ms.size) lines.push(`Time: ${[...ms].map(([step, t]) => `${step} ${(t / 1000).toFixed(1)}s`).join(", ")}`);
+
+  const helper = entries.filter((e) => e.role === "helper");
+  if (helper.length) {
+    const t = helper.reduce((sum, e) => sum + (Date.parse(e.ended) - Date.parse(e.started)), 0);
+    lines.push(`Helper calls: ${helper.length}, ${(t / 1000).toFixed(1)}s`);
+  }
+
+  const calls = entries.filter((e) => AGENT_ROLES.has(e.role));
+  const priced = calls.filter((e) => typeof e.cost_usd === "number");
+  const total = priced.reduce((sum, e) => sum + (e.cost_usd as number), 0);
+  lines.push(
+    priced.length
+      ? `Known cost: $${total.toFixed(2)} (${priced.length} of ${calls.length} agent calls reported a cost)`
+      : "Known cost: none reported",
+  );
+  return lines;
+}
+
+/**
+ * After a worktree run: where the work is, where its patch is and how to take it or drop it. `patch` is null
+ * when result.patch couldn't be written. Nothing for a run in the project's own tree.
+ */
+export function worktreeLines(s: Status, patch: string | null): string[] {
+  if (s.worktree === undefined) return [];
+  return [
+    `Worktree: ${s.worktree}`,
+    patch ? `Patch: ${patch}` : "Patch: not written (see above)",
+    `${NAME} apply ${s.id} puts it in your working tree; ${NAME} discard ${s.id} drops it.`,
+  ];
+}
+
+/**
+ * After a workspace run: where its member worktrees are, each changed member's patch (null: it couldn't be
+ * written), and how to take them or drop them.
+ */
+export function workspaceLines(s: Status, patches: Array<{ name: string; file: string | null }>): string[] {
+  if (s.workspace === undefined || s.worktree === undefined) return [];
+  const lines = [`Worktrees: ${s.worktree}`];
+  for (const p of patches) lines.push(`Patch for ${p.name}: ${p.file ?? "not written (see above)"}`);
+  const changed = new Set(patches.map((p) => p.name));
+  const same = (s.members ?? []).filter((m) => !changed.has(m.name)).map((m) => m.name);
+  if (same.length) lines.push(`No changes in ${same.join(", ")}`);
+  const ws = workspaceArg(s.workspace);
+  lines.push(`${NAME} apply ${s.id}${ws} puts them in your working trees; ${NAME} discard ${s.id}${ws} drops them.`);
+  return lines;
+}
+
+/** The patch files a worktree run's end writes, in member order: result.patch, or result-<name>.patch per member. */
+export function patchFiles(status: Status): string[] {
+  return status.members ? status.members.map((m) => `result-${m.name}.patch`) : ["result.patch"];
+}
+
+/**
+ * Writes each member's patch from the start snapshot to its tree as it is now, in the run folder: result.patch for
+ * a single-repo run (empty when nothing changed), result-<name>.patch for each workspace member that changed (an
+ * unchanged member's file is removed). A patch that can't be written is removed rather than left stale, and said
+ * through `say`; its entry's file is null. Never throws.
+ */
+export async function writeResultPatches(
+  dir: string,
+  status: Status,
+  members: readonly RunMember[],
+  say: (line: string) => void,
+): Promise<Array<{ name: string; file: string | null }>> {
+  let starts: Record<string, string> | undefined;
+  let failure: unknown;
+  try {
+    starts = labelRefs(status, "start");
+  } catch (e) {
+    failure = e;
+  }
+  const names = patchFiles(status);
+  const written: Array<{ name: string; file: string | null }> = [];
+  for (const [i, m] of members.entries()) {
+    const file = join(dir, names[i]!);
+    try {
+      if (!starts) throw failure;
+      // one member at a time, so a member whose patch can't be built doesn't cost the others theirs
+      const bytes = (await patchMembers([m], starts))[m.name]!;
+      if (status.members && bytes.length === 0) {
+        await rm(file, { force: true });
+        continue;
+      }
+      await writeAtomic(file, bytes);
+      written.push({ name: m.name, file });
+    } catch (e) {
+      await rm(file, { force: true }).catch(() => {});
+      say(`could not write ${file}: ${e instanceof Error ? e.message : String(e)}`);
+      written.push({ name: m.name, file: null });
+    }
+  }
+  return written;
+}

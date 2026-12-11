@@ -1,0 +1,306 @@
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { loadConfig, loadWorkspaceConfig } from "../config/load.js";
+import { NAME } from "../constants.js";
+import { ensureExcludes } from "../git/git.js";
+import { runLoop, type LoopOptions } from "../loop/orchestrator.js";
+import { RunRefused } from "../run/refused.js";
+import { LockError, ParallelLimitError, liveWorktreeRunsIn, lockFileIn, lockHeld, newRunId, runDirIn, takeLock, type Status } from "../run/store.js";
+import type { Workspace } from "../workspace/file.js";
+import { workspaceArg } from "../util/shell.js";
+import { claimQueued, finishQueued, headline, itemFiles, listQueued, markRunning, queueDir, queueLabel, stateOf, unclaimQueued, type QueueItem, type QueuePlace } from "./store.js";
+
+/** `workspace`: work the workspace's queue (`<stateDir>/queue/`), each item a workspace run; `root` is then the workspace folder. */
+export type WorkOptions = { signal?: AbortSignal; log?: (m: string) => void; agents?: LoopOptions["agents"]; workspace?: Workspace };
+
+/** How often the worker looks again: for a free slot, for prompts added while it works, after a lost race for a slot. */
+const RETRY_MS = 2000;
+
+type Outcome = { item: QueueItem; runId: string; state: Status["state"] | "not started"; exitCode: 0 | 1 | 3; reason?: string };
+
+/** The short tag that tells concurrent runs' lines apart: the last four characters of the run id. */
+const tagOf = (runId: string) => `[${runId.slice(-4)}]`;
+
+/** A promise that resolves the next time `fire` is called; each fire hands out a fresh one. */
+function pulse(): { readonly next: Promise<void>; fire(): void } {
+  let resolve!: () => void;
+  let next = new Promise<void>((r) => (resolve = r));
+  return {
+    get next() {
+      return next;
+    },
+    fire() {
+      resolve();
+      next = new Promise<void>((r) => (resolve = r));
+    },
+  };
+}
+
+/**
+ * Resolves when `event` does, after `ms` (null: no timeout), or at once when `signal` aborts. The timer and the
+ * abort listener go as soon as it resolves, so nothing outlives the worker.
+ */
+function waitFor(event: Promise<void>, ms: number | null, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    let t: NodeJS.Timeout | undefined;
+    const done = () => {
+      if (t) clearTimeout(t);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    if (ms !== null) t = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+    void event.then(done, done);
+  });
+}
+
+const recorded = (place: QueuePlace, runId: string) => existsSync(join(runDirIn(stateOf(place), runId), "status.json"));
+
+/**
+ * Runs the queue: holds `.pairloop/queue/worker.lock` (a second worker is refused), takes waiting items oldest first
+ * and starts each as a worktree run, all in this process, while fewer than parallel.max worktree runs are live
+ * (its own and any other process's). Returns when no item is waiting and nothing runs: 0 when every run was
+ * accepted, 3 when any stopped for the human, 1 when any failed, the signal aborted or the worker itself failed.
+ * On abort, or an error of its own, it starts nothing more, cuts its runs short and waits for them to end
+ * interrupted before it lets go of anything; waiting items stay queued.
+ *
+ * An item is claimed when its run is about to start and leaves the queue once that run is recorded (the run folder
+ * has a status), whatever the outcome: the run is resumable from there. An item whose run couldn't begin goes back
+ * to waiting and is skipped until the next worker, so a broken worktree.setup doesn't eat the queue.
+ */
+export async function workQueue(root: string, opts: WorkOptions = {}): Promise<number> {
+  const log = opts.log ?? (() => {});
+  const ws = opts.workspace;
+  // the queue, its runs and their locks: the project's .pairloop, or the workspace's state folder
+  const place: QueuePlace = ws ?? root;
+  const state = stateOf(place);
+  const max = (ws ? await loadWorkspaceConfig(ws) : await loadConfig(root)).parallel.max;
+  await mkdir(queueDir(place), { recursive: true });
+  const lockPath = join(queueDir(place), "worker.lock");
+  let release: () => Promise<void>;
+  try {
+    release = await takeLock(lockPath, "queue-worker");
+  } catch (e) {
+    if (e instanceof LockError) {
+      throw new RunRefused(ws ? `another queue worker is already running in this workspace; ${NAME} runs one worker per workspace` : `another queue worker is already running in this project; ${NAME} runs one worker per repo`);
+    }
+    throw e;
+  }
+  // the runs listen to this one: the caller's abort and the worker's own failure both end them
+  const ac = new AbortController();
+  const signal = ac.signal;
+  const forward = () => ac.abort();
+  if (opts.signal?.aborted) ac.abort();
+  opts.signal?.addEventListener("abort", forward, { once: true });
+  /** Items this worker has claimed, by item id, with the run id each runs as. */
+  const claimed = new Map<string, QueueItem & { run_id: string }>();
+  const onExit = () => abandonSync(place, lockPath, claimed);
+  process.on("exit", onExit);
+  const inflight = new Map<string, Promise<void>>();
+  try {
+    // once here, so the runs started together don't each append the same lines; a workspace run writes no excludes
+    if (!ws) await ensureExcludes(root);
+    await recover(place, log, workspaceArg(ws?.file));
+    const skip = new Set<string>();
+    const used = new Set<string>();
+    const outcomes: Outcome[] = [];
+    const ended = pulse();
+    const noted = new Set<string>();
+    const list = () =>
+      listQueued(place, {
+        onSkip: (name, why) => {
+          if (noted.has(name)) return;
+          noted.add(name);
+          log(`queue: skipped ${queueLabel(place)}/${name}: ${why}`);
+        },
+      });
+    let retryAt = 0;
+    let fullNoted = false;
+
+    /** A run id no run folder, lock or earlier run of this worker has. */
+    const freshId = () => {
+      let id = newRunId();
+      while (used.has(id) || existsSync(runDirIn(state, id)) || existsSync(lockFileIn(state, id, true))) id = newRunId();
+      used.add(id);
+      return id;
+    };
+
+    const runItem = async (item: QueueItem, runId: string): Promise<void> => {
+      const tag = tagOf(runId);
+      claimed.set(item.id, { ...item, run_id: runId });
+      let outcome: Outcome | null = null;
+      let lostSlot = false;
+      try {
+        const r = await runLoop(root, item.prompt, {
+          worktree: true, runId, signal,
+          ...(ws ? { workspace: ws } : {}),
+          log: (m) => log(m.split("\n").map((l) => `${tag} ${l}`).join("\n")),
+          // the run holds its slot: only now does the item name it, and only now has it started
+          onStart: async () => {
+            await markRunning(place, item, runId);
+            log(`${tag} started ${runId}: ${headline(item.prompt, 60)}`);
+          },
+          ...(opts.agents ? { agents: opts.agents } : {}),
+        });
+        outcome = { item, runId, state: r.status.state, exitCode: r.exitCode, ...(r.status.reason ? { reason: r.status.reason } : {}) };
+      } catch (e) {
+        // another process took the last slot between our count and the run's lock: not this item's fault
+        if (e instanceof ParallelLimitError) lostSlot = true;
+        else outcome = { item, runId, state: "not started", exitCode: 1, reason: e instanceof Error ? e.message : String(e) };
+      }
+      try {
+        if (recorded(place, runId)) {
+          await finishQueued(place, item.id);
+          if (outcome?.state === "not started") outcome = { ...outcome, state: "error" };
+        } else {
+          await unclaimQueued(place, item);
+          if (!lostSlot) skip.add(item.id);
+        }
+      } catch (e) {
+        log(`${tag} could not update queue item ${item.id}: ${e instanceof Error ? e.message : String(e)}`);
+      } finally {
+        claimed.delete(item.id);
+      }
+      if (lostSlot) {
+        retryAt = Date.now() + RETRY_MS + Math.floor(Math.random() * 500);
+      } else if (!outcome || (outcome.state === "not started" && signal.aborted)) {
+        log(`${tag} not started (stopping); ${item.id} stays in the queue`);
+      } else {
+        outcomes.push(outcome);
+        log(`${tag} ${endLine(outcome, workspaceArg(ws?.file))}`);
+      }
+    };
+
+    let failure: unknown = null;
+    try {
+      while (!signal.aborted) {
+        const waiting = (await list()).filter((i) => i.state === "waiting" && !skip.has(i.id));
+        if (waiting.length === 0 && inflight.size === 0) break;
+        if (waiting.length > 0 && inflight.size < max) {
+          // other processes' worktree runs count too; ours that haven't taken their lock yet are in inflight
+          const others = (await liveWorktreeRunsIn(state)).filter((id) => !used.has(id));
+          if (others.length + inflight.size < max && Date.now() >= retryAt) {
+            const item = await claimQueued(place, waiting[0]!);
+            if (item) {
+              fullNoted = false;
+              const runId = freshId();
+              inflight.set(
+                item.id,
+                runItem(item, runId).finally(() => {
+                  inflight.delete(item.id);
+                  ended.fire();
+                }),
+              );
+            }
+            continue;
+          }
+          if (others.length + inflight.size >= max && !fullNoted) {
+            fullNoted = true;
+            log(`queue: waiting for a free slot: ${others.length} other worktree run${others.length === 1 ? " is" : "s are"} running (parallel.max is ${max}): ${others.join(", ")}`);
+          }
+        }
+        // a run ending frees a slot; otherwise look again soon, for a slot elsewhere or prompts added meanwhile
+        await waitFor(ended.next, inflight.size >= max ? null : RETRY_MS, signal);
+      }
+    } catch (e) {
+      failure = e;
+      log(`queue: ${e instanceof Error ? e.message : String(e)}; stopping the runs in progress`);
+      ac.abort();
+    }
+    await Promise.allSettled(inflight.values());
+
+    const left = (await list().catch(() => [] as QueueItem[])).filter((i) => i.state === "waiting").length;
+    const stopped = signal.aborted;
+    for (const line of recap(outcomes, left, stopped)) log(line);
+    if (failure !== null || stopped || outcomes.some((o) => o.exitCode === 1)) return 1;
+    return outcomes.some((o) => o.exitCode === 3) ? 3 : 0;
+  } finally {
+    // nothing is let go while one of our runs is still going
+    await Promise.allSettled(inflight.values());
+    opts.signal?.removeEventListener("abort", forward);
+    process.off("exit", onExit);
+    await release();
+  }
+}
+
+/** `wsArg`: the ` --workspace <file>` every command in the line needs, or "" for a project's queue. */
+function endLine(o: Outcome, wsArg: string): string {
+  const why = o.reason ? `: ${o.reason.split("\n")[0]}` : "";
+  switch (o.state) {
+    case "accepted":
+      return `${o.runId} accepted; ${NAME} apply ${o.runId}${wsArg} takes the result`;
+    case "stopped":
+      return `${o.runId} stopped for you${why}`;
+    case "interrupted":
+      return `${o.runId} interrupted; ${NAME} resume ${o.runId}${wsArg} continues it`;
+    case "not started":
+      return `${o.runId} could not start${why}; ${o.item.id} stays in the queue`;
+    default:
+      return `${o.runId} ${o.state}${why}`;
+  }
+}
+
+/** One line per run this worker started, then the tally. */
+function recap(outcomes: Outcome[], waiting: number, aborted: boolean): string[] {
+  const left = waiting ? `; ${waiting} item${waiting === 1 ? "" : "s"} still waiting` : "";
+  if (outcomes.length === 0) return [aborted ? `Queue stopped before any run began${left}.` : `The queue is empty.`];
+  const counts = new Map<string, number>();
+  for (const o of outcomes) counts.set(o.state, (counts.get(o.state) ?? 0) + 1);
+  const tally = [...counts].map(([s, n]) => `${n} ${s === "stopped" ? "stopped for you" : s}`).join(", ");
+  return [
+    `${aborted ? "Queue stopped" : "Queue done"}: ${outcomes.length} run${outcomes.length === 1 ? "" : "s"}, ${tally}${left}.`,
+    ...outcomes.map((o) => `  ${o.runId}  ${o.state.padEnd(11)}  ${headline(o.item.prompt, 60)}`),
+  ];
+}
+
+/**
+ * Items left `running` by a worker that died. One whose run still holds a live lock is left alone; one whose run
+ * was recorded leaves the queue (the run is resumable, and running the prompt again would pay twice); one whose
+ * run never began waits again.
+ */
+async function recover(root: QueuePlace, log: (m: string) => void, wsArg: string): Promise<void> {
+  for (const item of await listQueued(root)) {
+    if (item.state !== "running") continue;
+    if (item.run_id && (await lockHeld(lockFileIn(stateOf(root), item.run_id, true)))) {
+      log(`queue: ${item.id} is still running as ${item.run_id}; left as it is`);
+    } else if (item.run_id && recorded(root, item.run_id)) {
+      await finishQueued(root, item.id);
+      log(`queue: ${item.id} ran as ${item.run_id}, which stopped with its worker; ${NAME} resume ${item.run_id}${wsArg} continues it`);
+    } else {
+      await unclaimQueued(root, item);
+      log(`queue: ${item.id} was claimed by a worker that stopped before its run began; it waits again`);
+    }
+  }
+}
+
+/**
+ * Hard exit (second Ctrl-C, closed terminal): the same rule as a normal end, done synchronously. An item whose
+ * run is recorded leaves the queue (the active-run registry has just saved that run as interrupted); any other
+ * claimed item goes back to waiting. Then the worker lock goes.
+ */
+function abandonSync(root: QueuePlace, lockPath: string, claimed: Map<string, QueueItem & { run_id: string }>): void {
+  for (const item of claimed.values()) {
+    try {
+      const files = itemFiles(root, item.id);
+      if (recorded(root, item.run_id)) {
+        rmSync(files.running, { force: true });
+      } else {
+        const tmp = `${files.running}.${process.pid}.tmp`;
+        writeFileSync(tmp, JSON.stringify({ prompt: item.prompt, added_at: item.added_at, state: "waiting" }, null, 2));
+        renameSync(tmp, files.running);
+        renameSync(files.running, files.waiting);
+      }
+    } catch {
+      /* best effort: the process is going away */
+    }
+  }
+  claimed.clear();
+  try {
+    const held = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: number };
+    if (held.pid === process.pid) rmSync(lockPath, { force: true });
+  } catch {
+    /* no lock, or not ours */
+  }
+}

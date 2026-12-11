@@ -1,0 +1,11 @@
+# Hosted tools: one plans and reviews, another builds, a third takes over when the build can't finish.
+version: 1
+roles:
+  planner: { agent: claude-code }
+  implementer: { agent: cursor-agent }
+  reviewer: { agent: claude-code, model: opus }
+  escalation: { agent: codex }
+loop:
+  max_fix_rounds: 2
+tests:
+  command: "npm test"

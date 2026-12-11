@@ -1,0 +1,118 @@
+import { rmSync } from "node:fs";
+import { mkdir, readFile } from "node:fs/promises";
+import { basename, extname, join, resolve } from "node:path";
+import { parse } from "yaml";
+import { renderReport, summarize } from "../bench/report.js";
+import { badName, runOne, type BenchResult } from "../bench/runner.js";
+import { loadTasks } from "../bench/tasks.js";
+import { ConfigError } from "../config/load.js";
+import { configSchema } from "../config/schema.js";
+import { DIR } from "../constants.js";
+import { ensureExcludes, headCommit, isClean, sweepBenchWorktrees } from "../git/git.js";
+import type { LoopOptions } from "../loop/orchestrator.js";
+import { acquireLock, newRunId } from "../run/store.js";
+import { writeAtomic } from "../util/fs.js";
+import { UserError, guard, withInterrupt } from "./common.js";
+
+export type BenchOptions = { config: string[]; repeat: number };
+/** `agentsFor` is for tests: fresh scripted agents for each run. */
+export type BenchDeps = { agentsFor?: () => LoopOptions["agents"] };
+
+/** The `git.require_clean` a config file asks for; a config that can't be read or is invalid stops the bench before anything starts. */
+async function requiresClean(file: string): Promise<boolean> {
+  let text: string;
+  try {
+    text = await readFile(file, "utf8");
+  } catch (e) {
+    throw new UserError(`can't read config ${file}: ${(e as NodeJS.ErrnoException).code === "ENOENT" ? "no such file" : (e as Error).message}`);
+  }
+  let raw: unknown;
+  try {
+    raw = parse(text);
+  } catch (e) {
+    throw new ConfigError(`${file} is not valid YAML: ${(e as Error).message}`);
+  }
+  const parsed = configSchema.safeParse(raw ?? {});
+  if (!parsed.success) {
+    throw new ConfigError(`invalid config ${file}:\n${parsed.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("\n")}`);
+  }
+  return parsed.data.git.require_clean;
+}
+
+/** The lock file a running bench holds; the single exit listener removes it, and a bench between runs holds none. */
+let heldLock: string | null = null;
+let exitHooked = false;
+export function dropLock(): void {
+  if (heldLock) rmSync(heldLock, { force: true });
+}
+
+export async function benchCommand(root: string, tasksDir: string, opts: BenchOptions, deps: BenchDeps = {}): Promise<number> {
+  return guard(async () => {
+    if (opts.config.length === 0) throw new UserError("bench needs at least one --config <file>");
+    const files = opts.config.map((c) => resolve(c));
+    const names = files.map((f) => basename(f, extname(f)));
+    const dup = names.find((n, i) => names.indexOf(n) !== i);
+    if (dup) throw new UserError(`two configs are both named "${dup}"; a config is named after its file without the extension, so rename one`);
+    const cleanNeeded = (await Promise.all(files.map(requiresClean))).some(Boolean);
+    const tasks = await loadTasks(resolve(tasksDir)).catch((e: NodeJS.ErrnoException) => {
+      if (e.code === "ENOENT") throw new UserError(`no such tasks folder: ${tasksDir}`);
+      throw e;
+    });
+    if (tasks.length === 0) throw new UserError(`no tasks in ${tasksDir}: each task is a folder with a task.yaml`);
+
+    const head = await headCommit(root);
+    if (!head) throw new UserError("bench needs a commit to test; make one first");
+    console.log(`Bench tests the last commit (HEAD ${head.slice(0, 7)}); uncommitted changes are not included.`);
+    if (cleanNeeded && !(await isClean(root))) {
+      throw new UserError("the working tree has uncommitted changes; commit or stash them, or set git.require_clean to false in the configs");
+    }
+
+    const bad = [...names.map((n) => `config ${n}`), ...tasks.map((t) => `task ${t.name}`)].filter((l) => badName(l.slice(l.indexOf(" ") + 1)));
+    if (bad.length) throw new UserError(`these names may not contain "/", "\\" or "..": ${bad.map((b) => JSON.stringify(b)).join(", ")}`);
+
+    await ensureExcludes(root);
+    const id = newRunId();
+    const release = await acquireLock(root, id);
+    // a second Ctrl-C exits without running finally blocks, and the lock must not outlive the process
+    heldLock = join(root, DIR, "lock");
+    if (!exitHooked) {
+      exitHooked = true;
+      process.on("exit", dropLock);
+    }
+    try {
+      await sweepBenchWorktrees(root);
+      const benchDir = join(root, DIR, "bench", id);
+      await mkdir(benchDir, { recursive: true });
+      const results: BenchResult[] = [];
+      const save = async (finished: boolean) => {
+        await writeAtomic(join(benchDir, "results.json"), JSON.stringify({ id, head, configs: names, repeat: opts.repeat, finished, summary: summarize(results), results }, null, 2) + "\n");
+        await writeAtomic(join(benchDir, "report.md"), renderReport(summarize(results), results));
+      };
+      await save(false);
+      const aborted = await withInterrupt(async (signal) => {
+        for (const task of tasks) {
+          for (const file of files) {
+            for (let repeat = 1; repeat <= opts.repeat; repeat++) {
+              if (signal.aborted) return true;
+              const agents = deps.agentsFor?.();
+              const r = await runOne(root, benchDir, file, task, repeat, { signal, ...(agents ? { agents } : {}) });
+              if (signal.aborted) return true; // cut short: not a result
+              results.push(r);
+              console.log(`${r.config} / ${r.task} / ${repeat}: ${r.passed ? "passed" : "failed"}`);
+              await save(false);
+            }
+          }
+        }
+        return false;
+      });
+      await save(!aborted);
+      console.log(renderReport(summarize(results), results));
+      console.log(`Saved to ${join(DIR, "bench", id)}/ (results.json, report.md)`);
+      if (aborted) console.error("Interrupted: results so far are saved.");
+      return aborted ? 1 : 0;
+    } finally {
+      heldLock = null;
+      await release();
+    }
+  });
+}

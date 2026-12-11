@@ -1,0 +1,223 @@
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { execa } from "execa";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { FakeAgent, type FakeStep } from "../../src/agents/fake.js";
+import { benchCommand } from "../../src/commands/bench.js";
+import { addWorktree, ensureExcludes, removeLiveWorktreesSync, sweepBenchWorktrees } from "../../src/git/git.js";
+import { makeRepo } from "../helpers/repo.js";
+
+const cli = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
+const PLAN = "## Goal\nWrite it.\n\n## Files\n- `out.txt`\n\n## Steps\n1. Write out.txt\n\n## Acceptance checks\n- `true`\n\n## Difficulty\neasy\n";
+const ACCEPT = JSON.stringify({ verdict: "accept", summary: "s", findings: [] });
+
+let repo: Awaited<ReturnType<typeof makeRepo>>;
+let root: string;
+let tasksDir: string;
+let out: string[];
+const git = async (...a: string[]) => (await execa("git", a, { cwd: root })).stdout;
+const agentsFor = (impl: FakeStep[] = [{ write: { "out.txt": "hi" } }]) => () => ({
+  planner: new FakeAgent([{ output: PLAN }]),
+  implementer: new FakeAgent(impl),
+  reviewer: new FakeAgent([{ output: ACCEPT }]),
+  escalation: null,
+});
+const writeCfg = async (name: string, extra = "") => {
+  const p = join(root, name);
+  await writeFile(p, [
+    "version: 1", "roles:", "  planner: { agent: claude-code }", "  implementer: { agent: codex }",
+    "  reviewer: { agent: claude-code }", "  escalation: none", "loop: { max_fix_rounds: 1, difficulty_gate: true, verify_findings: false }", extra, "",
+  ].join("\n"));
+  return p;
+};
+const addTask = async (name: string, check: string) => {
+  await mkdir(join(tasksDir, name), { recursive: true });
+  await writeFile(join(tasksDir, name, "task.yaml"), `prompt: write out.txt\ncheck: ${JSON.stringify(check)}\ntimeout_s: 30\n`);
+};
+
+beforeEach(async () => {
+  repo = await makeRepo();
+  root = repo.root;
+  tasksDir = join(root, "tasks");
+  out = [];
+  vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => void out.push(a.join(" ")));
+  vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => void out.push(a.join(" ")));
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await repo.cleanup();
+});
+
+const commitAll = async () => {
+  await git("add", "-A");
+  await git("commit", "-q", "-m", "setup");
+};
+const benchIds = async () => (existsSync(join(root, ".pairloop", "bench")) ? await readdir(join(root, ".pairloop", "bench")) : []);
+
+describe("bench command", () => {
+  it("bench: the lock-file exit listener is added once per process, not per bench", async () => {
+    await addTask("a", "true");
+    const cfg = await writeCfg("c.yaml");
+    await commitAll();
+    vi.resetModules();
+    const fresh = await import("../../src/commands/bench.js");
+    const hooked = () => process.listeners("exit").filter((f) => f === fresh.dropLock).length;
+    expect(hooked()).toBe(0);
+    expect(await fresh.benchCommand(root, tasksDir, { config: [cfg], repeat: 1 }, { agentsFor: agentsFor() })).toBe(0);
+    expect(hooked()).toBe(1);
+    expect(await fresh.benchCommand(root, tasksDir, { config: [cfg], repeat: 1 }, { agentsFor: agentsFor() })).toBe(0);
+    expect(hooked()).toBe(1);
+    process.off("exit", fresh.dropLock);
+    // the one listener removes a lock only while a bench holds it
+    expect(existsSync(join(root, ".pairloop", "lock"))).toBe(false);
+  });
+
+  it("bench: refuses without --config", async () => {
+    await addTask("a", "true");
+    await commitAll();
+    expect(await benchCommand(root, tasksDir, { config: [], repeat: 1 })).toBe(1);
+    expect(out.join("\n")).toMatch(/--config/);
+    expect(await benchIds()).toEqual([]);
+  });
+
+  it("bench: refuses two configs with the same name", async () => {
+    await addTask("a", "true");
+    await mkdir(join(root, "x"));
+    const one = await writeCfg("same.yaml");
+    await writeFile(join(root, "x", "same.yml"), await readFile(one, "utf8"));
+    await commitAll();
+    expect(await benchCommand(root, tasksDir, { config: [one, join(root, "x", "same.yml")], repeat: 1 })).toBe(1);
+    expect(out.join("\n")).toMatch(/same/);
+  });
+
+  it("bench: refuses a dirty tree when require_clean is on, and says which commit it tests otherwise", async () => {
+    await addTask("a", "true");
+    const cfg = await writeCfg("c.yaml");
+    await commitAll();
+    await writeFile(join(root, "dirty.txt"), "x");
+    expect(await benchCommand(root, tasksDir, { config: [cfg], repeat: 1 }, { agentsFor: agentsFor() })).toBe(1);
+    expect(out.join("\n")).toMatch(/uncommitted changes/);
+    expect(await benchIds()).toEqual([]);
+
+    out.length = 0;
+    const loose = await writeCfg("loose.yaml", "git: { require_clean: false }");
+    await git("add", "-A");
+    await git("commit", "-q", "-m", "more");
+    await writeFile(join(root, "dirty.txt"), "y");
+    expect(await benchCommand(root, tasksDir, { config: [loose], repeat: 1 }, { agentsFor: agentsFor() })).toBe(0);
+    const head = (await git("rev-parse", "--short", "HEAD")).trim();
+    expect(out[0]).toBe(`Bench tests the last commit (HEAD ${head}); uncommitted changes are not included.`);
+  });
+
+  it("bench: writes results.json after each run", async () => {
+    await addTask("a", "true");
+    // passes only if the first run's result is already on disk when the second check runs
+    await addTask(
+      "b",
+      `node -e "const fs=require('fs'),p=require('path');const d=p.join('${root}','.pairloop','bench');const id=fs.readdirSync(d)[0];const r=JSON.parse(fs.readFileSync(p.join(d,id,'results.json'),'utf8'));process.exit(r.results.length===1&&r.results[0].task==='a'?0:1)"`,
+    );
+    const cfg = await writeCfg("c.yaml");
+    await commitAll();
+    expect(await benchCommand(root, tasksDir, { config: [cfg], repeat: 1 }, { agentsFor: agentsFor() })).toBe(0);
+    const [id] = await benchIds();
+    const saved = JSON.parse(await readFile(join(root, ".pairloop", "bench", id!, "results.json"), "utf8"));
+    expect(saved.results.map((r: { task: string; passed: boolean }) => [r.task, r.passed])).toEqual([["a", true], ["b", true]]);
+    const report = await readFile(join(root, ".pairloop", "bench", id!, "report.md"), "utf8");
+    expect(report).toMatch(/\| c \| 2\/2 \| 100% \|/);
+    expect(out.join("\n")).toMatch(/\| c \| 2\/2 \|/);
+    expect(await git("status", "--porcelain")).toBe("");
+    expect(existsSync(join(root, ".pairloop", "lock"))).toBe(false);
+  });
+
+  it("bench: ensureExcludes keeps .pairloop/bench/ out of git status", async () => {
+    await ensureExcludes(root);
+    await ensureExcludes(root);
+    await mkdir(join(root, ".pairloop", "bench", "x"), { recursive: true });
+    await writeFile(join(root, ".pairloop", "bench", "x", "results.json"), "{}");
+    expect(await git("status", "--porcelain")).toBe("");
+    const text = await readFile(join(root, ".git", "info", "exclude"), "utf8");
+    expect(text.split("\n").filter((l) => l === ".pairloop/bench/")).toHaveLength(1);
+  });
+
+  it("bench: a bad config name is refused up front, before any run or lock", async () => {
+    await addTask("a", "true");
+    const good = await writeCfg("good.yaml");
+    const bad = await writeCfg("a..b.yaml");
+    await commitAll();
+    expect(await benchCommand(root, tasksDir, { config: [good, bad], repeat: 1 }, { agentsFor: agentsFor() })).toBe(1);
+    expect(out.join("\n")).toMatch(/config a\.\.b/);
+    expect(await benchIds()).toEqual([]);
+    expect(existsSync(join(root, ".pairloop", "lock"))).toBe(false);
+  });
+
+  it("bench: the exit-time cleanup removes a live worktree, and a start-up sweep removes a leftover one", async () => {
+    const wt1 = join(root, ".pairloop", "bench", "old", "wt-1");
+    const wt2 = join(root, ".pairloop", "bench", "old", "wt-2");
+    await addWorktree(root, wt1);
+    removeLiveWorktreesSync();
+    expect(existsSync(wt1)).toBe(false);
+    expect((await git("worktree", "list", "--porcelain")).match(/^worktree /gm)).toHaveLength(1);
+    await addWorktree(root, wt2);
+    expect(await sweepBenchWorktrees(root)).toBe(1);
+    expect(existsSync(wt2)).toBe(false);
+    expect((await git("worktree", "list", "--porcelain")).match(/^worktree /gm)).toHaveLength(1);
+  });
+
+  it("bench: holds the repo lock while it runs", async () => {
+    await addTask("a", `node -e "process.exit(require('fs').existsSync('${join(root, ".pairloop", "lock")}')?0:1)"`);
+    const cfg = await writeCfg("c.yaml");
+    await commitAll();
+    expect(await benchCommand(root, tasksDir, { config: [cfg], repeat: 1 }, { agentsFor: agentsFor() })).toBe(0);
+    const [id] = await benchIds();
+    const saved = JSON.parse(await readFile(join(root, ".pairloop", "bench", id!, "results.json"), "utf8"));
+    expect(saved.results[0].passed).toBe(true);
+    expect(existsSync(join(root, ".pairloop", "lock"))).toBe(false);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("bench Ctrl-C (built CLI)", () => {
+  for (const hits of [1, 2]) it(`bench: ${hits === 1 ? "Ctrl-C" : "a double Ctrl-C"} leaves no registered worktree and no lock`, async () => {
+    await addTask("a", "true");
+    const cfg = await writeCfg("c.yaml");
+    await commitAll();
+    const scratch = await mkdtemp(join(tmpdir(), "pairloop-bench-script-"));
+    try {
+      const script = join(scratch, "script.json");
+      await writeFile(script, JSON.stringify({ planner: [{ delayMs: 60_000, output: PLAN }] }));
+      const child = execa("node", [cli, "bench", tasksDir, "--config", cfg], {
+        cwd: root,
+        reject: false,
+        env: { NODE_ENV: "test", PAIRLOOP_FAKE_SCRIPT: script },
+      });
+      // wait until the run is inside its worktree, then interrupt
+      const end = Date.now() + 20_000;
+      while (Date.now() < end) {
+        const wts = (await git("worktree", "list", "--porcelain")).split("\n").filter((l) => l.startsWith("worktree "));
+        if (wts.length === 2 && existsSync(join(root, ".pairloop", "lock"))) {
+          const wt = wts.map((l) => l.slice(9)).find((p) => p.includes("wt-"))!;
+          if (existsSync(join(wt, ".pairloop", "runs"))) break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      child.kill("SIGINT");
+      if (hits === 2) child.kill("SIGINT");
+      const res = await child;
+      expect(res.exitCode).toBe(hits === 1 ? 1 : res.exitCode);
+      if (hits === 2) expect([1, 130]).toContain(res.exitCode);
+      const wts = (await git("worktree", "list", "--porcelain")).split("\n").filter((l) => l.startsWith("worktree "));
+      expect(wts).toHaveLength(1);
+      expect(existsSync(join(root, ".pairloop", "lock"))).toBe(false);
+      const [id] = await benchIds();
+      expect(await readdir(join(root, ".pairloop", "bench", id!))).not.toContain("wt-1");
+      if (hits === 1) {
+        expect(existsSync(join(root, ".pairloop", "bench", id!, "results.json"))).toBe(true);
+        expect(existsSync(join(root, ".pairloop", "bench", id!, "report.md"))).toBe(true);
+      }
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  });
+});

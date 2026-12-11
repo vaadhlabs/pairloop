@@ -1,0 +1,46 @@
+{
+  "name": "@tensorcost/pairloop",
+  "version": "0.1.0",
+  "description": "Plan, build, test, review and fix loop across AI coding tools",
+  "type": "module",
+  "bin": {
+    "pairloop": "dist/cli.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vaadhlabs/pairloop.git"
+  },
+  "bugs": {
+    "url": "https://github.com/vaadhlabs/pairloop/issues"
+  },
+  "homepage": "https://github.com/vaadhlabs/pairloop#readme",
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc && node -e \"require('node:fs').cpSync('ui','dist/ui',{recursive:true})\"",
+    "pretest": "npm run build",
+    "test": "vitest run --maxWorkers=2"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "commander": "^15.1.0",
+    "execa": "^10.2.1",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

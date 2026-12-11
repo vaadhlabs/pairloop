@@ -1,0 +1,9 @@
+version: 1
+roles:
+  planner: { agent: claude-code }
+  implementer: { agent: my-tool }
+  reviewer: { agent: nonesuch }
+agents:
+  my-tool:
+    read_only: ["my-tool", "--ask", "{prompt_file}"]
+    edit: ["my-tool", "--do", "{prompt_file}"]

@@ -1,0 +1,7 @@
+{
+  "name": "pairloop",
+  "version": "0.1.0",
+  "description": "Run the pairloop plan, build, test, review and fix loop from Claude Code",
+  "author": { "name": "pairloop" },
+  "license": "MIT"
+}

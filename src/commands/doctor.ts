@@ -1,0 +1,228 @@
+import { authHeaders } from "../agents/endpoint.js";
+import { runProcess } from "../agents/process.js";
+import { PRESETS, type Preset } from "../agents/presets.js";
+import { join } from "node:path";
+import { loadConfigWithWarnings, loadWorkspaceConfigWithWarnings, memberTests, type Config, type RoleName } from "../config/load.js";
+import { ROLES } from "../config/schema.js";
+import { findOnPath, hideUserinfo, splitUserinfo } from "../detect/detect.js";
+import { helperIgnoredNote, roleHelper } from "../helper/wire.js";
+import { inspectLevel, loadRules, singleRepoSources, type RuleSources } from "../rules/load.js";
+import { personalRulesDir } from "../rules/personal.js";
+import { DIR, NAME } from "../constants.js";
+import { currentBranch, isClean } from "../git/git.js";
+import type { Workspace } from "../workspace/file.js";
+import { keptTreesWarning } from "../worktree/tree.js";
+import { guard } from "./common.js";
+
+/** `warn` marks an ok check that could not verify something; doctor prints it as "warn". */
+export type RoleCheck = {
+  ok: boolean;
+  message: string;
+  warn?: boolean;
+  /** Set when the tool is installed but signed out: its own sign-in command, to run in a terminal. */
+  signIn?: { argv: string[]; command: string };
+};
+
+
+/** Config notes for a role that doctor prints as warn lines. They never fail the check. */
+export function roleNotes(config: Config, role: RoleName): string[] {
+  const rc = config.roles[role];
+  if (rc === "none") return [];
+  const notes: string[] = [];
+  const ignored = helperIgnoredNote(config, role);
+  if (ignored) notes.push(ignored.slice(role.length + 2));
+  if (!rc.agent && rc.endpoint && rc.api_key_env && rc.api !== "anthropic" && splitUserinfo(rc.endpoint).basic) {
+    notes.push(
+      `the key in ${rc.api_key_env} replaces the Basic auth from the endpoint address (api: openai sends one authorization header); use api_key_env or the address, not both`,
+    );
+  }
+  if (!rc.agent) return notes;
+  if (rc.endpoint && splitUserinfo(rc.endpoint).basic) {
+    notes.push(
+      `Basic auth from the endpoint address only applies when ${NAME} calls the endpoint itself; ${rc.agent} gets the address without the user name and password`,
+    );
+  }
+  if (config.agents[rc.agent]) return notes;
+  const preset = PRESETS[rc.agent];
+  if (!preset) return notes;
+  if (rc.model && preset.ignoresModel) notes.push(`${rc.agent} has no model option; the model setting is ignored`);
+  if (preset.mayRefuseEdits && (role === "implementer" || role === "escalation")) {
+    notes.push(`${rc.agent} may refuse edits it can't get approved; check its approval setting (add the flag under extra_args)`);
+  }
+  return notes;
+}
+
+/**
+ * Does the server answer GET <endpoint>/models with the auth headers a run sends? With no credentials to send, a
+ * 401 or 403 still means something is listening; with credentials, it means they were refused.
+ */
+async function probeEndpoint(rc: { endpoint: string; api?: "openai" | "anthropic"; api_key_env?: string | null }): Promise<"answers" | "silent" | number> {
+  try {
+    const { clean, basic } = splitUserinfo(rc.endpoint);
+    const key = rc.api_key_env ? (process.env[rc.api_key_env] ?? "") : "";
+    const res = await fetch(`${clean.replace(/\/+$/, "")}/models`, {
+      headers: authHeaders(rc.api, key, basic),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (res.ok) return "answers";
+    if (res.status === 401 || res.status === 403) return key || basic ? res.status : "answers";
+    return "silent";
+  } catch {
+    return "silent";
+  }
+}
+
+/** Runs the tool's own sign-in check (free, 15 s cap). */
+async function checkSignIn(signIn: NonNullable<Preset["signIn"]>, bin: string): Promise<RoleCheck> {
+  const raw = await runProcess([bin, ...signIn.argv], { cwd: process.cwd(), timeoutMs: 15000 });
+  if (raw.timedOut) return { ok: false, warn: true, message: "the check timed out" };
+  const r = signIn.parse(raw.stdout, raw.exitCode);
+  return r.unknown ? { ok: false, warn: true, message: r.message } : { ok: r.ok, message: r.message };
+}
+
+/** Checks one role the way a run would use it: its program, its endpoint and its key variable. */
+export async function checkRole(config: Config, role: RoleName): Promise<RoleCheck> {
+  const rc = config.roles[role];
+  if (rc === "none") return { ok: true, message: "not used" };
+
+  const good: string[] = [];
+  const bad: string[] = [];
+  let warned = false;
+  let signIn: RoleCheck["signIn"];
+
+  if (rc.agent) {
+    const template = config.agents[rc.agent];
+    const preset = template ? undefined : PRESETS[rc.agent];
+    const bin = template ? template.edit[0] : preset?.bin;
+    if (!bin) {
+      bad.push(`unknown agent "${rc.agent}"`);
+    } else {
+      const found = await findOnPath(bin);
+      if (!found) bad.push(`${rc.agent} not found on PATH`);
+      else if (preset) {
+        good.push(`${rc.agent} found at ${found} (${preset.verified ? "flags checked" : "flags not checked on this machine"})`);
+        if (preset.signIn) {
+          const s = await checkSignIn(preset.signIn, found);
+          if (s.warn) {
+            warned = true;
+            good.pop();
+            good.push(`${rc.agent} found at ${found}; could not check sign-in (${s.message})`);
+          } else if (s.ok) good.push("signed in");
+          else {
+            bad.push(s.message);
+            signIn = { argv: [found, ...preset.signIn.login], command: [preset.bin, ...preset.signIn.login].join(" ") };
+          }
+        }
+      } else good.push(`${rc.agent} found at ${found}`);
+    }
+  }
+
+  if (rc.endpoint) {
+    const shown = hideUserinfo(rc.endpoint);
+    const probe = await probeEndpoint({ ...rc, endpoint: rc.endpoint });
+    if (probe === "answers") good.push(`${shown} answers`);
+    else if (probe === "silent") bad.push(`no answer from ${shown}`);
+    else if (probe === 403) {
+      warned = true;
+      good.push(`${shown} answers, but the key may lack permission to list models (HTTP 403)`);
+    } else bad.push(`${shown} refused the credentials (HTTP ${probe})`);
+  }
+
+  if (rc.api_key_env) {
+    if (process.env[rc.api_key_env]) good.push(`${rc.api_key_env} is set`);
+    else bad.push(`${rc.api_key_env} is not set`);
+  }
+
+  const helper = helperIgnoredNote(config, role) ? undefined : roleHelper(config, role);
+  if (helper) {
+    const shown = hideUserinfo(helper.endpoint);
+    const probe = await probeEndpoint(helper);
+    if (probe === "answers") good.push(`helper ${shown} answers`);
+    else if (probe === "silent") bad.push(`no answer from helper ${shown}`);
+    else if (probe === 403) {
+      warned = true;
+      good.push(`helper ${shown} answers, but the key may lack permission to list models (HTTP 403)`);
+    } else bad.push(`helper ${shown} refused the credentials (HTTP ${probe})`);
+    if (helper.api_key_env) {
+      if (process.env[helper.api_key_env]) good.push(`${helper.api_key_env} is set`);
+      else bad.push(`${helper.api_key_env} is not set`);
+    }
+  }
+
+  if (bad.length) return { ok: false, message: bad.join("; "), ...(signIn ? { signIn } : {}) };
+  return warned ? { ok: true, warn: true, message: good.join("; ") } : { ok: true, message: good.join("; ") };
+}
+
+/**
+ * `doctor`, or `doctor --workspace`: the roles once (from the workspace's config in a workspace), the rule levels,
+ * then for a workspace each member's path, branch, whether it is clean, its test command, and the skipped folders.
+ */
+export async function doctorCommand(root: string, ws?: Workspace): Promise<number> {
+  return guard(async () => {
+    const { config, warnings } = ws ? await loadWorkspaceConfigWithWarnings(ws) : await loadConfigWithWarnings(root);
+    for (const w of warnings) console.log(`warn config: ${w}`);
+    let failed = false;
+    const personal = personalRulesDir();
+    const mine = await inspectLevel(personal);
+    if (mine.hasText) console.log(`ok   rules: personal rules from ${personal}`);
+    for (const n of mine.notes) console.log(`warn rules: ${n}`);
+    const sources: RuleSources = ws
+      ? { personal, workspace: join(ws.stateDir, "rules"), workspaceWithin: ws.stateDir, repos: ws.members.map((m) => ({ name: m.name, dir: join(m.repo, DIR, "rules"), within: m.repo })) }
+      : singleRepoSources(root);
+    if (ws) {
+      for (const n of (await inspectLevel(sources.workspace!, ws.stateDir)).notes) console.log(`warn rules: ${n}`);
+      for (const r of sources.repos) for (const n of (await inspectLevel(r.dir, r.within)).notes) console.log(`warn rules: ${n}`);
+    }
+    for (const role of ROLES) {
+      const r = await checkRole(config, role);
+      if (!r.ok) failed = true;
+      console.log(`${!r.ok ? "FAIL" : r.warn ? "warn" : "ok  "} ${role}: ${r.message}`);
+      for (const note of roleNotes(config, role)) console.log(`warn ${role}: ${note}`);
+      if (config.roles[role] !== "none") {
+        const rules = await loadRules(sources, role, config.rules.max_tokens);
+        if (rules.warning) console.log(`warn ${role}: ${rules.warning}`);
+      }
+    }
+    if (ws) {
+      await memberLines(ws, config);
+      const unchecked = uncheckedOutsideRepo(config);
+      if (unchecked.length) {
+        const have = unchecked.length === 1 ? "hasn't" : "haven't";
+        console.log(`warn workspace: ${unchecked.join(", ")} ${have} been checked running in a folder that isn't a git repo, which a workspace run's working folder is; if a step fails to start, read the tool's own error`);
+      }
+      return failed ? 1 : 0;
+    }
+    const kept = await keptTreesWarning(root, config.tests.command);
+    if (kept) console.log(`warn tests: ${kept}`);
+    return failed ? 1 : 0;
+  });
+}
+
+/**
+ * The presets the roles use that haven't been checked running in a folder that isn't a git repo, in role order. A
+ * custom agent of the same name is the user's own and isn't counted.
+ */
+export function uncheckedOutsideRepo(config: Config): string[] {
+  const names = new Set<string>();
+  for (const role of ROLES) {
+    const rc = config.roles[role];
+    if (rc === "none" || !rc.agent || config.agents[rc.agent]) continue;
+    const preset = PRESETS[rc.agent];
+    if (preset && !preset.checkedOutsideRepo) names.add(rc.agent);
+  }
+  return [...names];
+}
+
+/** One line per member (path, branch, clean or changed), one per member's test command, then the skipped folders. */
+async function memberLines(ws: Workspace, config: Config): Promise<void> {
+  for (const m of ws.members) {
+    const ref = await currentBranch(m.repo);
+    const branch = ref ? ref.replace(/^refs\/heads\//, "") : "(detached)";
+    // a changed member is fine: a run starts from its HEAD plus those changes
+    console.log(`ok   member ${m.name}: ${m.repo}, branch ${branch}, ${(await isClean(m.repo)) ? "clean" : "changed"}`);
+    const t = await memberTests(ws, config, m.name);
+    if (t.command) console.log(`ok   tests ${m.name}: ${t.command}`);
+    else console.log(`warn tests ${m.name}: none${t.note ? ` (${t.note})` : ""}`);
+  }
+  for (const n of ws.notes) console.log(`warn workspace: ${n}`);
+}

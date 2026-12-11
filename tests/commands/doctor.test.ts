@@ -1,0 +1,366 @@
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, type IncomingHttpHeaders } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Config } from "../../src/config/load.js";
+import { checkRole, doctorCommand, roleNotes } from "../../src/commands/doctor.js";
+import { EndpointAgent } from "../../src/agents/endpoint.js";
+import { makeRepo } from "../helpers/repo.js";
+import { writeConfig } from "./helpers.js";
+
+let dir: string;
+let repo: Awaited<ReturnType<typeof makeRepo>>;
+beforeEach(async () => {
+  repo = await makeRepo(); // before PATH is replaced: it needs git
+  dir = await mkdtemp(join(tmpdir(), "pairloop-bin-"));
+  vi.stubEnv("PATH", dir);
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  await repo.cleanup();
+  await rm(dir, { recursive: true, force: true });
+});
+
+const SIGNED_IN = `{"loggedIn": true, "authMethod": "claude.ai"}`;
+const SIGNED_OUT = `{"loggedIn": false, "authMethod": "none", "apiProvider": "firstParty"}`;
+const fakeBin = async (name: string, authOut: string = name === "claude" ? SIGNED_IN : "") => {
+  const f = join(dir, process.platform === "win32" ? `${name}.cmd` : name);
+  await writeFile(f, `#!/bin/sh\necho '${authOut}'\n`);
+  await chmod(f, 0o755);
+  return f;
+};
+const cfg = (planner: Record<string, unknown>): Config =>
+  ({ roles: { planner, implementer: planner, reviewer: planner, escalation: "none" }, agents: {} }) as unknown as Config;
+
+describe("doctor", () => {
+  it("doctor: missing bin reported and exit 1", async () => {
+    const r = await checkRole(cfg({ agent: "aider" }), "planner");
+    expect(r).toEqual({ ok: false, message: "aider not found on PATH" });
+
+    await writeConfig(repo.root);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    expect(await doctorCommand(repo.root)).toBe(1);
+    expect(log.mock.calls.flat().join("\n")).toMatch(/claude-code not found on PATH/);
+  });
+
+  it("doctor: unverified preset warns", async () => {
+    const bin = await fakeBin("aider");
+    const r = await checkRole(cfg({ agent: "aider" }), "planner");
+    expect(r.ok).toBe(true);
+    expect(r.message).toBe(`aider found at ${bin} (flags not checked on this machine)`);
+  });
+
+  it("doctor: a verified preset says its flags were checked", async () => {
+    const bin = await fakeBin("claude");
+    expect(await checkRole(cfg({ agent: "claude-code" }), "planner")).toEqual({
+      ok: true,
+      message: `claude-code found at ${bin} (flags checked); signed in`,
+    });
+  });
+
+  it("doctor: logged-out claude is reported with the login command", async () => {
+    const bin = await fakeBin("claude", SIGNED_OUT);
+    const r = await checkRole(cfg({ agent: "claude-code" }), "planner");
+    expect(r).toEqual({ ok: false, message: "claude is not signed in; run: claude auth login", signIn: { argv: [bin, "auth", "login"], command: "claude auth login" } });
+  });
+
+  it("doctor: logged-in claude is ok", async () => {
+    await fakeBin("claude", SIGNED_IN);
+    expect((await checkRole(cfg({ agent: "claude-code" }), "planner")).ok).toBe(true);
+  });
+
+  it("doctor: a claude whose sign-in check errors or prints nothing warns, not FAIL", async () => {
+    for (const body of ["echo 'unknown command auth' >&2\nexit 2", "exit 0"]) {
+      const f = join(dir, process.platform === "win32" ? "claude.cmd" : "claude");
+      await writeFile(f, `#!/bin/sh\n${body}\n`);
+      await chmod(f, 0o755);
+      const r = await checkRole(cfg({ agent: "claude-code" }), "planner");
+      expect(r.ok).toBe(true);
+      expect(r.warn).toBe(true);
+      expect(r.message).toContain("could not check sign-in");
+      expect(r.message).not.toContain("auth login");
+    }
+    await writeConfig(repo.root);
+    await fakeBin("codex");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    expect(await doctorCommand(repo.root)).toBe(0);
+    expect(log.mock.calls.flat().join("\n")).toMatch(/^warn planner: claude-code found at \S+; could not check sign-in \(.+\)$/m);
+  });
+
+  it("doctor: says where personal rules come from and warns about skipped files; silent with none", async () => {
+    await writeConfig(repo.root);
+    await fakeBin("codex");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await doctorCommand(repo.root);
+    expect(log.mock.calls.flat().join("\n")).not.toContain("rules:");
+    log.mockClear();
+    const rules = join(process.env.PAIRLOOP_CONFIG_DIR!, "rules");
+    await mkdir(join(rules, "planner.md"), { recursive: true });
+    await writeFile(join(rules, "shared.md"), "mine");
+    try {
+      await doctorCommand(repo.root);
+      const out = log.mock.calls.flat().join("\n");
+      expect(out).toContain(`ok   rules: personal rules from ${rules}`);
+      expect(out).toContain(`warn rules: skipped ${join(rules, "planner.md")}: not a file`);
+    } finally {
+      await rm(rules, { recursive: true, force: true });
+    }
+  });
+
+  it("doctor: empty cursor-agent status output warns", async () => {
+    await fakeBin("cursor-agent", "");
+    const r = await checkRole(cfg({ agent: "cursor-agent" }), "planner");
+    expect(r.ok).toBe(true);
+    expect(r.warn).toBe(true);
+    expect(r.message).toContain("could not check sign-in");
+  });
+
+  it("doctor: signed-out cursor-agent is reported with the login command", async () => {
+    const bin = await fakeBin("cursor-agent", "Not logged in");
+    expect(await checkRole(cfg({ agent: "cursor-agent" }), "planner")).toEqual({
+      ok: false,
+      message: "cursor-agent is not signed in; run: cursor-agent login",
+      signIn: { argv: [bin, "login"], command: "cursor-agent login" },
+    });
+    await fakeBin("cursor-agent", "Logged in as someone");
+    expect((await checkRole(cfg({ agent: "cursor-agent" }), "planner")).ok).toBe(true);
+  });
+
+  it("doctor: a missing key variable and a silent endpoint are reported", async () => {
+    vi.stubEnv("PAIRLOOP_TEST_KEY", "");
+    const r = await checkRole(
+      cfg({ endpoint: "http://127.0.0.1:1/v1", model: "m", api_key_env: "PAIRLOOP_TEST_KEY" }),
+      "planner",
+    );
+    expect(r.ok).toBe(false);
+    expect(r.message).toContain("no answer from http://127.0.0.1:1/v1");
+    expect(r.message).toContain("PAIRLOOP_TEST_KEY is not set");
+  });
+
+  it("doctor: an escalation role set to none is fine", async () => {
+    expect(await checkRole(cfg({ agent: "aider" }), "escalation")).toEqual({ ok: true, message: "not used" });
+  });
+
+  it("doctor: prints the rules budget warning", async () => {
+    await fakeBin("claude");
+    await fakeBin("codex");
+    await writeConfig(repo.root, "rules: { max_tokens: 1 }");
+    await mkdir(join(repo.root, ".pairloop", "rules"), { recursive: true });
+    await writeFile(join(repo.root, ".pairloop", "rules", "shared.md"), "x".repeat(100));
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    expect(await doctorCommand(repo.root)).toBe(0);
+    expect(log.mock.calls.flat().join("\n")).toMatch(/over the 1 limit/);
+  });
+
+  it("doctor: agy warns that a role's model is ignored", async () => {
+    await fakeBin("claude");
+    await fakeBin("agy");
+    await mkdir(join(repo.root, ".pairloop"), { recursive: true });
+    await writeFile(
+      join(repo.root, ".pairloop", "config.yaml"),
+      [
+        "version: 1",
+        "roles:",
+        "  planner: { agent: claude-code }",
+        "  implementer: { agent: agy, model: gemini-x }",
+        "  reviewer: { agent: claude-code }",
+        "  escalation: none",
+        "tests: { command: null }",
+        "",
+      ].join("\n"),
+    );
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    expect(await doctorCommand(repo.root)).toBe(0);
+    expect(log.mock.calls.flat()).toContain("warn implementer: agy has no model option; the model setting is ignored");
+  });
+
+  it("doctor: agy on an edit role warns about approval, and only on edit roles", () => {
+    const agy = (role: Record<string, unknown>) => cfg(role);
+    expect(roleNotes(agy({ agent: "agy" }), "implementer")).toEqual([
+      "agy may refuse edits it can't get approved; check its approval setting (add the flag under extra_args)",
+    ]);
+    expect(roleNotes(agy({ agent: "agy" }), "planner")).toEqual([]);
+    expect(roleNotes(agy({ agent: "codex", model: "m" }), "implementer")).toEqual([]);
+    expect(roleNotes(agy({ agent: "agy", model: "m" }), "reviewer")).toEqual([
+      "agy has no model option; the model setting is ignored",
+    ]);
+  });
+
+  it("doctor: prints a warning for each unknown config key", async () => {
+    await fakeBin("claude");
+    await fakeBin("codex");
+    await writeConfig(repo.root, "colour: blue");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    expect(await doctorCommand(repo.root)).toBe(0);
+    expect(log.mock.calls.flat()).toContain("warn config: .pairloop/config.yaml: unknown key colour is ignored");
+  });
+
+  it("doctor: an endpoint's user and password are never printed", async () => {
+    const r = await checkRole(cfg({ endpoint: "http://alice:s3cret@127.0.0.1:1/v1", model: "m" }), "planner");
+    expect(r.ok).toBe(false);
+    expect(r.message).toBe("no answer from http://***@127.0.0.1:1/v1");
+  });
+
+  it("doctor: a raw @ in the password is hidden whole", async () => {
+    const r = await checkRole(cfg({ endpoint: "http://alice:p@ss-word@127.0.0.1:1/v1", model: "m" }), "planner");
+    expect(r.message).toBe("no answer from http://***@127.0.0.1:1/v1");
+  });
+
+  it("doctor: the endpoint probe sends the same auth headers a run sends, and a refusal of them fails", async () => {
+    const seen: { url: string; headers: IncomingHttpHeaders }[] = [];
+    let status = 200;
+    const server = createServer((req, res) => {
+      seen.push({ url: req.url ?? "", headers: req.headers });
+      req.resume();
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [], choices: [{ message: { content: "ok" } }], content: [{ type: "text", text: "ok" }] }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    vi.stubEnv("PAIRLOOP_TEST_KEY", "sk-test");
+    const auth = (h: IncomingHttpHeaders) => ({ authorization: h.authorization, "x-api-key": h["x-api-key"], "anthropic-version": h["anthropic-version"] });
+    const promptDir = await mkdtemp(join(tmpdir(), "pairloop-doc-"));
+    await writeFile(join(promptDir, "p.md"), "P");
+    try {
+      for (const api of ["openai", "anthropic"] as const) {
+        const rc = { endpoint: `http://alice:s3cret@127.0.0.1:${port}/v1`, model: "m", api_key_env: "PAIRLOOP_TEST_KEY", api };
+        seen.length = 0;
+        status = 200;
+        expect((await checkRole(cfg(rc), "planner")).ok, api).toBe(true);
+        await new EndpointAgent(rc).run({ role: "reviewer", mode: "read_only", cwd: promptDir, runDir: promptDir, promptFile: join(promptDir, "p.md"), timeoutMs: 5000 });
+        expect(seen.map((x) => x.url)).toEqual(["/v1/models", api === "openai" ? "/v1/chat/completions" : "/v1/messages"]);
+        expect(auth(seen[0]!.headers), api).toEqual(auth(seen[1]!.headers));
+        status = 401;
+        const refused = await checkRole(cfg(rc), "planner");
+        expect(refused.ok, api).toBe(false);
+        expect(refused.message).toContain(`http://***@127.0.0.1:${port}/v1 refused the credentials (HTTP 401)`);
+      }
+    } finally {
+      await new Promise((r) => server.close(r));
+      await rm(promptDir, { recursive: true, force: true });
+    }
+  });
+
+  it("doctor: 403 from /models is a warning, 401 with credentials is a failure", async () => {
+    let status = 403;
+    const server = createServer((req, res) => {
+      req.resume();
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end("{}");
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    vi.stubEnv("PAIRLOOP_TEST_KEY", "sk-test");
+    try {
+      const rc = { endpoint: `http://127.0.0.1:${port}/v1`, model: "m", api_key_env: "PAIRLOOP_TEST_KEY" };
+      const warn = await checkRole(cfg(rc), "planner");
+      expect(warn.ok).toBe(true);
+      expect(warn.warn).toBe(true);
+      expect(warn.message).toContain("the key may lack permission to list models");
+      status = 401;
+      const bad = await checkRole(cfg(rc), "planner");
+      expect(bad.ok).toBe(false);
+      expect(bad.message).toContain("refused the credentials (HTTP 401)");
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  });
+
+  it("doctor: an endpoint with both a key and a user:pass@ address warns that api openai sends only the key", () => {
+    const both = cfg({ endpoint: "http://alice:s3cret@127.0.0.1:1/v1", model: "m", api_key_env: "K" });
+    expect(roleNotes(both, "planner")).toEqual([
+      "the key in K replaces the Basic auth from the endpoint address (api: openai sends one authorization header); use api_key_env or the address, not both",
+    ]);
+    expect(roleNotes(cfg({ endpoint: "http://alice:s3cret@127.0.0.1:1/v1", model: "m", api_key_env: "K", api: "anthropic" }), "planner")).toEqual([]);
+    expect(roleNotes(cfg({ endpoint: "http://127.0.0.1:1/v1", model: "m", api_key_env: "K" }), "planner")).toEqual([]);
+  });
+
+  it("doctor: an agent given a user:pass@ endpoint is warned that Basic auth applies only to endpoint roles", () => {
+    const note = "Basic auth from the endpoint address only applies when pairloop calls the endpoint itself; aider gets the address without the user name and password";
+    expect(roleNotes(cfg({ agent: "aider", endpoint: "http://alice:s3cret@127.0.0.1:1/v1" }), "implementer")).toEqual([note]);
+    expect(roleNotes(cfg({ agent: "aider", endpoint: "http://127.0.0.1:1/v1" }), "implementer")).toEqual([]);
+    const tpl = { ...cfg({ agent: "mine", endpoint: "http://alice:s3cret@127.0.0.1:1/v1" }), agents: { mine: { read_only: ["mine"], edit: ["mine", "{endpoint}"] } } } as unknown as Config;
+    expect(roleNotes(tpl, "implementer")).toEqual([note.replace("aider", "mine")]);
+  });
+
+  it("doctor: helper on cursor-agent warns it will be ignored", async () => {
+    const c = {
+      roles: {
+        planner: { agent: "claude-code" },
+        implementer: { agent: "cursor-agent", helper: { endpoint: "http://127.0.0.1:1/v1", model: "q" } },
+        reviewer: { agent: "claude-code" },
+        escalation: "none",
+      },
+      agents: {},
+    } as unknown as Config;
+    expect(roleNotes(c, "implementer")).toContain("cursor-agent can't use a helper yet; it will be ignored");
+    const ok = { ...c, roles: { ...c.roles, implementer: { agent: "claude-code", helper: { endpoint: "http://127.0.0.1:1/v1", model: "q" } } } } as unknown as Config;
+    expect(roleNotes(ok, "implementer").join("\n")).not.toMatch(/helper/);
+  });
+
+  it("doctor: helper endpoint that doesn't answer fails", async () => {
+    await fakeBin("claude");
+    const c = cfg({ agent: "claude-code" });
+    (c.roles as unknown as Record<string, unknown>).implementer = {
+      agent: "claude-code",
+      helper: { endpoint: "http://127.0.0.1:1/v1", model: "q" },
+    };
+    const r = await checkRole(c, "implementer");
+    expect(r.ok).toBe(false);
+    expect(r.message).toMatch(/no answer from helper http:\/\/127\.0\.0\.1:1\/v1/);
+  });
+
+  it("doctor: helper endpoint that answers passes", async () => {
+    await fakeBin("claude");
+    const server = createServer((req, res) => {
+      req.resume();
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const c = cfg({ agent: "claude-code" });
+      (c.roles as unknown as Record<string, unknown>).implementer = {
+        agent: "claude-code",
+        helper: { endpoint: `http://127.0.0.1:${port}/v1`, model: "q" },
+      };
+      const r = await checkRole(c, "implementer");
+      expect(r).toMatchObject({ ok: true });
+      expect(r.message).toContain(`helper http://127.0.0.1:${port}/v1 answers`);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  });
+
+  it("doctor: an ignored helper is not probed, so a dead endpoint only warns", async () => {
+    await fakeBin("cursor-agent", "Logged in as someone");
+    const c = cfg({ agent: "cursor-agent" });
+    (c.roles as unknown as Record<string, unknown>).implementer = {
+      agent: "cursor-agent",
+      helper: { endpoint: "http://127.0.0.1:1/v1", model: "q", api_key_env: "HELPER_NOT_SET" },
+    };
+    const r = await checkRole(c, "implementer");
+    expect(r.ok).toBe(true);
+    expect(r.message).not.toMatch(/helper|HELPER_NOT_SET/);
+    expect(roleNotes(c, "implementer").join("\n")).toMatch(/can't use a helper yet/);
+  });
+
+  it("doctor: kept worktrees and a tests.command give one warn line pointing at the exclude", async () => {
+    await writeConfig(repo.root);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await mkdir(join(repo.root, ".pairloop", "worktrees", "20261211-000000-aaaa"), { recursive: true });
+    await mkdir(join(repo.root, ".pairloop", "worktrees", "20261211-000001-bbbb"), { recursive: true });
+    await doctorCommand(repo.root);
+    expect(log.mock.calls.flat().join("\n")).not.toContain("kept worktree"); // no tests.command, nothing to say
+    const file = join(repo.root, ".pairloop", "config.yaml");
+    await writeFile(file, (await readFile(file, "utf8")).replace("tests: { command: null }", 'tests: { command: "npx vitest run" }'));
+    log.mockClear();
+    await doctorCommand(repo.root);
+    const lines = log.mock.calls.flat().filter((l) => String(l).includes("kept worktree"));
+    expect(lines).toEqual(["warn tests: 2 kept worktrees under .pairloop/worktrees; if your test runner scans dot-folders, exclude .pairloop (docs/worktrees.md)"]);
+  });
+});

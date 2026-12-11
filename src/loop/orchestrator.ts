@@ -1,0 +1,685 @@
+import { createHash } from "node:crypto";
+import { rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { helperIgnoredNote } from "../helper/wire.js";
+import { resolveAgent } from "../agents/registry.js";
+import type { Agent, AgentResult } from "../agents/types.js";
+import { loadConfigWithWarnings, loadWorkspaceConfigWithWarnings, memberTests } from "../config/load.js";
+import { ROLES, type Config, type RoleName } from "../config/schema.js";
+import { DIR, NAME } from "../constants.js";
+import { assertTopLevel, headCommit, isClean, isRepo, snapshot, snapshotRef, sweepTempIndexes } from "../git/git.js";
+import { inspectLevel } from "../rules/load.js";
+import { personalRulesDir } from "../rules/personal.js";
+import { clearActiveRun, setActiveRun, updateActiveStatus } from "../run/active.js";
+import { RunRefused } from "../run/refused.js";
+import { diffMembers, labelRefs, restoreMembers, runMembers, snapshotMembers, strayEntries, type RunMember } from "../run/members.js";
+import { RUN_ID, acquireLock, acquireLockIn, createRun, lockFile, lockFileIn, newRunId, readStatus, runDirIn, writeStatus, type RoundRecord, type Status, type Step } from "../run/store.js";
+import { startWorkspaceRun, treeGoneMessage, unusedRunId } from "../run/workspace-run.js";
+import { runBuild, runEscalation, runFix } from "../steps/build.js";
+import { PlanError, runPlanner, type Plan, type StepContext } from "../steps/plan.js";
+import { ReviewError, runReviewer, type Review } from "../steps/review.js";
+import { agentFailure } from "../steps/output.js";
+import { stuckSignals } from "../steps/stuck.js";
+import { runTests } from "../steps/tests.js";
+import { loadPlan, readReview, readReviewIfAny, testResult } from "./files.js";
+import { bestRoundMessage, patchFiles, summaryLines, workspaceLines, worktreeLines, writeResultPatches } from "./finish.js";
+import { Aborted, assertMembersUnmoved, headState, readOnly, requireGreenTests, Stop, unverifiedOf, verifyOrRestore, type TreeOpts } from "./guard.js";
+import { createRunTree, keepRunTree, keptTreesWarning, removeRunTree } from "../worktree/tree.js";
+import type { Workspace } from "../workspace/file.js";
+import { workspaceArg } from "../util/shell.js";
+
+export { RunRefused };
+
+export type LoopOptions = {
+  signal?: AbortSignal;
+  /** Replaces registry resolution per role; tests pass FakeAgents here. */
+  agents?: Partial<Record<RoleName, Agent | null>>;
+  log?: (m: string) => void;
+  /**
+   * Work in a worktree of HEAD plus the user's current changes (`.pairloop/worktrees/<id>`) and hand back
+   * result.patch, leaving the project's tree alone. Left out: the config's worktree.default.
+   */
+  worktree?: boolean;
+  /** The new run's id, when the caller needs it before the run starts (the queue worker); a fresh one otherwise. */
+  runId?: string;
+  /**
+   * Called once the new run holds its lock, before its worktree or run folder exists; a throw ends the run
+   * there. The queue worker records the run id on its item here.
+   */
+  onStart?: () => Promise<void>;
+  /**
+   * Work across this workspace's member repos: one worktree each, in `<stateDir>/worktrees/<id>/`, with the run
+   * folder and locks in the state folder. The workspace's config applies; `root` is not used.
+   */
+  workspace?: Workspace;
+};
+export type LoopResult = { runId: string; exitCode: 0 | 1 | 3; status: Status };
+
+type Run = {
+  /** Where the agents work: the project, the run's worktree, or the folder holding a workspace run's member worktrees. */
+  root: string;
+  /** The project: config, rules, the run folder and the locks live here. The workspace folder for a workspace run. */
+  project: string;
+  /** The repos the run works in; every snapshot, diff, restore and patch goes through them. */
+  members: RunMember[];
+  worktree: boolean;
+  dir: string;
+  config: Config;
+  agents: Record<RoleName, Agent | null>;
+  status: Status;
+  signal?: AbortSignal;
+  log(m: string): void;
+  ctx: StepContext;
+};
+
+const EDIT_STEPS: Step[] = ["build", "fix", "escalate"];
+
+function resolveAgents(config: Config, override: LoopOptions["agents"] = {}): Record<RoleName, Agent | null> {
+  const out = {} as Record<RoleName, Agent | null>;
+  for (const r of ROLES) out[r] = r in override ? (override[r] ?? null) : resolveAgent(config, r);
+  return out;
+}
+
+/** Each member's test command by name, for a workspace run; empty for a single-repo run. */
+type MemberCommands = Record<string, string | null>;
+
+/** A run works in `status.worktree` when it has one, otherwise in the project itself. */
+function makeRun(project: string, dir: string, config: Config, agents: Run["agents"], status: Status, opts: LoopOptions, tests: MemberCommands = {}): Run {
+  const log = opts.log ?? (() => {});
+  const root = status.worktree ?? project;
+  const links = status.links ?? [];
+  const worktree = status.worktree !== undefined;
+  const members = runMembers(status, project, root);
+  const ws = opts.workspace;
+  const ctx: StepContext = {
+    root, members, runDir: dir, config, status, agents, log,
+    ...(ws ? { workspace: { file: ws.file, stateDir: ws.stateDir, tests } } : worktree ? { project, links } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  };
+  return { root, project, members, worktree, dir, config, agents, status, log, ctx, ...(opts.signal ? { signal: opts.signal } : {}) };
+}
+
+const treeOpts = (run: Run): TreeOpts => ({ worktree: run.worktree });
+
+async function prepare(root: string, opts: LoopOptions): Promise<{ config: Config; agents: Run["agents"]; tests: MemberCommands }> {
+  const ws = opts.workspace;
+  if (!ws) {
+    if (!(await isRepo(root))) throw new RunRefused(`${root} is not inside a git repository`);
+    await assertTopLevel(root);
+  }
+  for (const n of ws?.notes ?? []) opts.log?.(`warning: ${n}`);
+  const { config, warnings } = ws ? await loadWorkspaceConfigWithWarnings(ws) : await loadConfigWithWarnings(root);
+  for (const w of warnings) opts.log?.(`warning: ${w}`);
+  for (const role of ROLES) {
+    const note = helperIgnoredNote(config, role);
+    if (note) opts.log?.(`warning: ${note}`);
+  }
+  const personal = personalRulesDir();
+  const mine = await inspectLevel(personal);
+  for (const n of mine.notes) opts.log?.(`warning: ${n}`);
+  if (mine.hasText) opts.log?.(`using your rules from ${personal}`);
+  const tests: MemberCommands = {};
+  if (ws) {
+    // a workspace's own rule files are read like personal ones: a bad one is skipped, said once here
+    const shared = await inspectLevel(join(ws.stateDir, "rules"), ws.stateDir);
+    for (const n of shared.notes) opts.log?.(`warning: ${n}`);
+    for (const m of ws.members) {
+      // a member's rules too, and only from files inside the member repo
+      const own = await inspectLevel(join(m.repo, DIR, "rules"), m.repo);
+      for (const n of own.notes) opts.log?.(`warning: ${n}`);
+      const t = await memberTests(ws, config, m.name);
+      tests[m.name] = t.command;
+      if (t.note) opts.log?.(`[test] ${t.note}`);
+    }
+  }
+  return { config, agents: resolveAgents(config, opts.agents), tests };
+}
+
+export async function runLoop(root: string, prompt: string, opts: LoopOptions = {}): Promise<LoopResult> {
+  if (opts.runId !== undefined && !RUN_ID.test(opts.runId)) throw new RunRefused(`not a run id: ${opts.runId}`);
+  const { config, agents, tests } = await prepare(root, opts);
+  const id = opts.runId ?? newRunId();
+  if (opts.workspace) return runInWorkspace(opts.workspace, prompt, id, config, agents, opts, tests);
+  if (opts.worktree ?? config.worktree.default) return runInWorktree(root, prompt, id, config, agents, opts);
+  const release = await acquireLock(root, id);
+  try {
+    await opts.onStart?.();
+    await warnKeptTrees(root, config, opts.log);
+    await sweepTempIndexes(root);
+    if (config.git.require_clean && !(await isClean(root))) {
+      throw new RunRefused("the working tree has uncommitted changes; commit or stash them, or set git.require_clean to false");
+    }
+    // snapshot first: if it fails there is no run folder without a status.json to explain it
+    const start = await snapshot(root, id, "start");
+    const { dir } = await createRun(root, prompt, id);
+    const now = new Date().toISOString();
+    const status: Status = {
+      id, prompt, state: "running", step: "plan", round: 0, replans: 0, verdicts: [],
+      snapshots: { start }, started_at: now, updated_at: now, base_ref: (await headCommit(root)) ?? "",
+      head: await headState(root), label: "start", rounds: [],
+    };
+    await writeStatus(dir, status);
+    setActiveRun({ root, dir, status });
+    return await drive(makeRun(root, dir, config, agents, status, opts));
+  } finally {
+    clearActiveRun(id);
+    await release();
+  }
+}
+
+/**
+ * A run in its own worktree. The lock comes first, so a refusal (parallel.max reached) costs nothing; then the
+ * worktree, its start snapshot and the run folder in the project. The project's tree, index and HEAD are only
+ * read, so require_clean doesn't apply. Whatever the outcome once the run exists, result.patch is written.
+ */
+async function runInWorktree(project: string, prompt: string, id: string, config: Config, agents: Run["agents"], opts: LoopOptions): Promise<LoopResult> {
+  const release = await acquireLock(project, id, { worktree: true, max: config.parallel.max });
+  let run: Run | undefined;
+  try {
+    await opts.onStart?.();
+    const tree = await createRunTree(project, id, config.worktree, { setupTimeoutS: config.tests.timeout_s, ...(opts.signal ? { signal: opts.signal } : {}) });
+    opts.log?.(`[worktree] ${tree.path}: the run starts from HEAD plus your current changes; your own tree is left alone`);
+    for (const note of tree.notes) opts.log?.(`[worktree] ${note}`);
+    let status: Status;
+    let dir: string;
+    try {
+      await sweepTempIndexes(tree.path);
+      const start = await snapshot(tree.path, id, "start", tree.links);
+      ({ dir } = await createRun(project, prompt, id));
+      const now = new Date().toISOString();
+      status = {
+        id, prompt, state: "running", step: "plan", round: 0, replans: 0, verdicts: [],
+        snapshots: { start }, started_at: now, updated_at: now, base_ref: (await headCommit(tree.path)) ?? "",
+        head: await headState(tree.path), label: "start", rounds: [], worktree: tree.path, links: tree.links,
+      };
+      await writeStatus(dir, status);
+    } catch (e) {
+      // no run to discard it through: the worktree goes too
+      await removeRunTree(project, id).catch(() => {});
+      throw e;
+    }
+    keepRunTree(project, id);
+    setActiveRun({ root: project, dir, status, lock: lockFile(project, id, true) });
+    run = makeRun(project, dir, config, agents, status, opts);
+    return await drive(run);
+  } finally {
+    // the run's final status is saved; a hard exit while the patch is written must not turn it into interrupted
+    clearActiveRun(id);
+    if (run) await handBack(run);
+    await release();
+  }
+}
+
+/**
+ * A workspace run: like a worktree run, with one worktree per member in `<stateDir>/worktrees/<id>/` (the agents'
+ * working folder, holding nothing else), the lock in `<stateDir>/locks/` counted against the workspace's
+ * parallel.max, and the run folder in `<stateDir>/runs/`. A member's own lock and tree are never touched.
+ */
+async function runInWorkspace(
+  ws: Workspace,
+  prompt: string,
+  drawn: string,
+  config: Config,
+  agents: Run["agents"],
+  opts: LoopOptions,
+  tests: MemberCommands,
+): Promise<LoopResult> {
+  if (opts.worktree === false) throw new RunRefused("a workspace run always works in worktrees of its members; leave out --no-worktree");
+  const id = await unusedRunId(ws, drawn, opts.runId !== undefined);
+  const release = await acquireLockIn(ws.stateDir, id, { worktree: true, max: config.parallel.max });
+  let run: Run | undefined;
+  try {
+    await opts.onStart?.();
+    const { dir, status } = await startWorkspaceRun(ws, prompt, id, config, opts);
+    setActiveRun({ root: ws.folder, dir, status, lock: lockFileIn(ws.stateDir, id, true) });
+    run = makeRun(ws.folder, dir, config, agents, status, opts, tests);
+    return await drive(run);
+  } finally {
+    clearActiveRun(id);
+    if (run) await handBack(run);
+    await release();
+  }
+}
+
+export async function resumeLoop(root: string, runId: string, opts: LoopOptions = {}): Promise<LoopResult> {
+  if (!RUN_ID.test(runId)) throw new RunRefused(`no run named ${runId}`);
+  const { config, agents, tests } = await prepare(root, opts);
+  const ws = opts.workspace;
+  const state = ws ? ws.stateDir : join(root, DIR);
+  const project = ws ? ws.folder : root;
+  const dir = runDirIn(state, runId);
+  const load = () =>
+    readStatus(dir).catch((e: NodeJS.ErrnoException) => {
+      throw e.code === "ENOENT" ? new RunRefused(`no run named ${runId}`) : e;
+    });
+  // which lock the run takes depends on where it works
+  const first = await load();
+  if (ws && first.workspace !== ws.file) throw new RunRefused(`run ${runId} is not a run of ${ws.file}`);
+  // tests and trees are found by member name; a renamed or removed member would be skipped without a word
+  if (ws && first.members) {
+    for (const m of first.members) {
+      const now = ws.members.find((w) => w.name === m.name);
+      if (!now || now.repo !== m.repo) {
+        throw new RunRefused(`run ${runId} can't be resumed: ${m.name} is no longer a member of ${ws.file} (or points at another repo); put it back, or discard the run`);
+      }
+    }
+  }
+  const inWorktree = first.worktree !== undefined;
+  const release = await acquireLockIn(state, runId, inWorktree ? { worktree: true, max: config.parallel.max } : undefined);
+  let run: Run | undefined;
+  try {
+    const status = await load();
+    if (status.state === "accepted" || status.state === "applied" || status.state === "discarded") {
+      throw new RunRefused(`run ${runId} was ${status.state}; there is nothing to resume`);
+    }
+    if ((status.worktree !== undefined) !== inWorktree) throw new RunRefused(`run ${runId} changed while starting; try again`);
+    const gone = await treeGoneMessage(status);
+    if (gone) throw new RunRefused(gone);
+    // a patch on disk always matches the worktree: this one goes now, and the end of the run writes it again
+    if (status.worktree !== undefined) for (const f of patchFiles(status)) await rm(join(dir, f), { force: true });
+    const work = status.worktree ?? root;
+    if (!inWorktree) await warnKeptTrees(root, config, opts.log);
+    status.state = "running";
+    delete status.reason;
+    // the human may have committed while the run was stopped; only moves from here on are the agents'
+    if (status.members) {
+      for (const m of status.members) {
+        await sweepTempIndexes(m.worktree);
+        m.head = await headState(m.worktree);
+      }
+    } else {
+      await sweepTempIndexes(work);
+      status.head = await headState(work);
+    }
+    setActiveRun({ root: project, dir, status, lock: lockFileIn(state, runId, inWorktree) });
+    run = makeRun(project, dir, config, agents, status, opts, tests);
+    if (EDIT_STEPS.includes(status.step)) await restartEditStep(run);
+    await save(run);
+    return await drive(run);
+  } finally {
+    clearActiveRun(runId);
+    if (run?.worktree) await handBack(run);
+    await release();
+  }
+}
+
+/** In the project's own tree, tests.command may also collect the tests in kept worktrees; say so once. */
+async function warnKeptTrees(root: string, config: Config, log: LoopOptions["log"]): Promise<void> {
+  const w = await keptTreesWarning(root, config.tests.command);
+  if (w) log?.(`warning: ${w}`);
+}
+
+/**
+ * Ends every worktree run, whatever its outcome: result.patch in the run folder holds the binary diff from the
+ * start snapshot to the worktree as it is now (empty when nothing changed), then the lines that say where the
+ * work is and how to take it or drop it. A workspace run writes result-<member>.patch for each member that
+ * changed instead. Never throws, so the run's own result or error is what the caller sees; a patch that couldn't
+ * be written is removed rather than left stale.
+ */
+async function handBack(run: Run): Promise<void> {
+  const say = (line: string) => {
+    try {
+      run.log(line);
+    } catch {
+      /* nowhere to report it */
+    }
+  };
+  const written = await writeResultPatches(run.dir, run.status, run.members, say);
+  const lines = run.status.members ? workspaceLines(run.status, written) : worktreeLines(run.status, written[0]?.file ?? null);
+  for (const line of lines) say(line);
+}
+
+/** An edit step that was cut short starts again from the tree it began with; the half-done tree is kept. */
+async function restartEditStep(run: Run): Promise<void> {
+  const { status } = run;
+  const label = status.label ?? "start";
+  if ((await diffAt(run, label)) === "") return;
+  const kept = await keepTree(run, "before-resume");
+  await restoreMembers(run.members, refs(run, label));
+  run.log(`[resume] ${status.step} starts again from ${label}; the tree it left is kept: ${NAME} restore ${status.id} ${kept}${workspaceArg(status.workspace)}`);
+}
+
+/**
+ * The label of a snapshot holding the current tree, before pairloop overwrites it. That is the current label when
+ * the tree still matches it; otherwise (a human edited it, or a step was cut short) a new snapshot under an
+ * unused `<base>`, `<base>-2`, … label, so an earlier one is never overwritten.
+ */
+async function keepTree(run: Run, base: string): Promise<string> {
+  const { status } = run;
+  const label = status.label ?? "start";
+  if ((await diffAt(run, label)) === "") return label;
+  let kept = base;
+  for (let i = 2; status.snapshots[kept]; i++) kept = `${base}-${i}`;
+  status.snapshots[kept] = await snap(run, kept);
+  return kept;
+}
+
+// ---- driver -------------------------------------------------------------------------------------
+
+async function drive(run: Run): Promise<LoopResult> {
+  const { status } = run;
+  for (;;) {
+    if (run.signal?.aborted) return end(run, "interrupted", 1);
+    if (status.step === "done") return end(run, "accepted", 0);
+    const before = structuredClone(status);
+    updateActiveStatus(before);
+    try {
+      const next = await runStep(run);
+      if (run.signal?.aborted) throw new Aborted();
+      status.step = next;
+      await save(run);
+    } catch (e) {
+      if (run.signal?.aborted || e instanceof Aborted) {
+        reset(status, before);
+        return end(run, "interrupted", 1);
+      }
+      if (e instanceof Stop) {
+        if (e.resumeAt) status.step = e.resumeAt;
+        return end(run, "stopped", 3, e.message);
+      }
+      reset(status, before);
+      return end(run, "error", 1, e instanceof Error ? e.message : String(e));
+    }
+  }
+}
+
+async function runStep(run: Run): Promise<Step> {
+  switch (run.status.step) {
+    case "plan":
+      return planStep(run);
+    case "gate":
+      return gateStep(run);
+    case "build":
+      return buildStep(run);
+    case "test":
+      return testStep(run);
+    case "review":
+      return reviewStep(run, false);
+    case "fix":
+      return fixStep(run);
+    case "escalate":
+      return escalateStep(run);
+    case "final_review":
+      return reviewStep(run, true);
+    case "done":
+      return "done";
+  }
+}
+
+async function end(run: Run, state: Status["state"], exitCode: LoopResult["exitCode"], reason?: string): Promise<LoopResult> {
+  const { status } = run;
+  status.state = state;
+  if (reason) status.reason = reason;
+  else delete status.reason;
+  await save(run);
+  if (state === "interrupted") {
+    run.log(`Interrupted during ${status.step}; ${NAME} resume ${status.id}${workspaceArg(status.workspace)} continues from there.`);
+  } else if (state === "error") {
+    run.log(`Error during ${status.step}: ${reason}`);
+  } else {
+    const best = bestRoundMessage(status);
+    if (best) run.log(best);
+    const last = status.last_review_round ? await readReview(run.dir, status.last_review_round) : null;
+    for (const line of await summaryLines(run.dir, status, last)) run.log(line);
+  }
+  return { runId: status.id, exitCode, status };
+}
+
+// ---- steps --------------------------------------------------------------------------------------
+
+async function planStep(run: Run): Promise<Step> {
+  const { status } = run;
+  let feedback: string | undefined;
+  if (status.replans > 0) {
+    // a replan starts from the starting tree; the tree it replaces stays in a snapshot
+    if (status.label !== "start" && (await diffAt(run, "start")) !== "") {
+      const kept = await keepTree(run, "before-replan");
+      await restoreMembers(run.members, refs(run, "start"));
+      run.log(`[replan] back to the starting tree; the earlier attempt is kept: ${NAME} restore ${status.id} ${kept}${workspaceArg(status.workspace)}`);
+    }
+    status.label = "start";
+    if (status.last_review_round) feedback = issues(await readReview(run.dir, status.last_review_round));
+  }
+  run.log(`[plan] ${agentName(run, "planner")}`);
+  let plan: Plan;
+  try {
+    plan = await readOnly(run.members, run.status.id, "planner", () => runPlanner(run.ctx, feedback ? { feedback } : {}), heads(run), treeOpts(run));
+  } catch (e) {
+    if (e instanceof PlanError && !run.signal?.aborted) throw new Stop(e.message);
+    throw e;
+  }
+  // the planner may have answered on stdout only; later steps read the plan from this file
+  await writeFile(join(run.dir, "plan.md"), plan.raw);
+  return "gate";
+}
+
+async function gateStep(run: Run): Promise<Step> {
+  const plan = await loadPlan(run.dir);
+  if (!run.config.loop.difficulty_gate || plan.difficulty !== "hard") return "build";
+  if (!run.agents.escalation) throw new Stop("the plan rates this task hard and no escalation agent is configured (loop.difficulty_gate)");
+  run.log("[gate] the plan rates this task hard; it goes straight to escalation");
+  return "escalate";
+}
+
+async function buildStep(run: Run): Promise<Step> {
+  const { status } = run;
+  run.log(`[build] ${agentName(run, "implementer")}`);
+  const res = await runBuild(run.ctx, await loadPlan(run.dir));
+  await warnStrays(run);
+  await checkAgent(run, "implementer", res);
+  if (await unchanged(run)) return escalate(run, "stuck: no change", "build");
+  await newRound(run, status.round === 0 ? "build" : `build-${status.round + 1}`);
+  return "test";
+}
+
+async function fixStep(run: Run): Promise<Step> {
+  const n = lastReviewRound(run);
+  run.log(`[fix] ${agentName(run, "implementer")}`);
+  const res = await runFix(run.ctx, await loadPlan(run.dir), await readReview(run.dir, n), n);
+  await warnStrays(run);
+  await checkAgent(run, "implementer", res);
+  if (await unchanged(run)) return escalate(run, "stuck: no change", "fix");
+  await newRound(run, `fix-${n}`);
+  return "test";
+}
+
+async function escalateStep(run: Run): Promise<Step> {
+  const { status } = run;
+  const review = status.last_review_round ? await readReview(run.dir, status.last_review_round) : null;
+  const diff = await diffAt(run, "start");
+  run.log(`[escalate] ${agentName(run, "escalation")}`);
+  const res = await runEscalation(run.ctx, await loadPlan(run.dir), review, diff);
+  await warnStrays(run);
+  await checkAgent(run, "escalation", res);
+  await newRound(run, "escalate");
+  return "test";
+}
+
+async function testStep(run: Run): Promise<Step> {
+  const ws = run.ctx.workspace;
+  run.log(`[test] ${ws ? run.members.map((m) => `${m.name}: ${ws.tests[m.name] ?? "no test command"}`).join("; ") : (run.config.tests.command ?? "no test command")}`);
+  const t = await runTests(run.ctx, run.status.round);
+  if (run.signal?.aborted) throw new Aborted();
+  current(run).tests = {
+    ran: t.ran, exitCode: t.exitCode, passed: t.passed, failed: t.failed, timedOut: t.timedOut,
+    ...(t.members ? { members: t.members.map(({ outputTail: _tail, ...counts }) => counts) } : {}),
+  };
+  return run.status.label === "escalate" ? "final_review" : "review";
+}
+
+async function reviewStep(run: Run, final: boolean): Promise<Step> {
+  const { status } = run;
+  const rec = current(run);
+  const plan = await loadPlan(run.dir);
+  const diff = await diffAt(run, "start");
+  const tests = await testResult(run.dir, rec);
+  const previous = await previousReview(run);
+
+  run.log(`[${final ? "final review" : "review"}] ${agentName(run, "reviewer")}`);
+  let review: Review;
+  try {
+    review = await readOnly(run.members, run.status.id, "reviewer", () => runReviewer(run.ctx, status.round, { plan, diff, tests, ...(previous ? { previous } : {}) }), heads(run), treeOpts(run));
+  } catch (e) {
+    if (e instanceof ReviewError && !run.signal?.aborted) throw new Stop(e.message);
+    throw e;
+  }
+  if (run.signal?.aborted) throw new Aborted();
+  review = await verifyOrRestore(run.ctx, review, status.round);
+  review = await requireGreenTests(run.ctx, review, tests, status.round);
+  const unverified = unverifiedOf(review);
+  if (unverified.length) status.unverified = unverified;
+  else delete status.unverified;
+
+  rec.diff_sha = createHash("sha256").update(diff).digest("hex");
+  status.last_review_round = status.round;
+  status.verdicts.push(review.verdict);
+  return final ? decideFinal(review) : decide(run, review);
+}
+
+// ---- decisions ----------------------------------------------------------------------------------
+
+const hasMustFix = (r: Review) => r.findings.some((f) => f.severity === "must_fix");
+
+async function decide(run: Run, review: Review): Promise<Step> {
+  const { status } = run;
+  switch (review.verdict) {
+    case "accept":
+      return "done";
+    case "fix": {
+      // verification can leave nothing to fix even when the reviewer asked for a fix
+      if (!hasMustFix(review)) return "done";
+      const signals = await stuck(run, review);
+      if (signals.length) return escalate(run, `stuck: ${signals.join(", ")}`, "test");
+      if (fixesUsed(run) < run.config.loop.max_fix_rounds) return "fix";
+      return escalate(run, "no fix rounds left", "test");
+    }
+    case "escalate":
+      return escalate(run, "the reviewer asked for escalation", "test");
+    case "replan":
+      if (status.replans < 1) {
+        status.replans++;
+        run.log(`[replan] ${issues(review) || review.summary}`);
+        return "plan";
+      }
+      throw new Stop(`the reviewer asked to replan a second time: ${issues(review) || review.summary}`, "test");
+    case "ask_human":
+      throw new Stop(`the reviewer asks for a human: ${review.summary}`, "test");
+  }
+}
+
+/** Same acceptance rule as a normal round; anything else after escalation is for the human. */
+function decideFinal(review: Review): Step {
+  if (review.verdict === "accept" || (review.verdict === "fix" && !hasMustFix(review))) return "done";
+  throw new Stop(`escalated, and the final review still says ${review.verdict}: ${review.summary}`, "test");
+}
+
+function escalate(run: Run, why: string, resumeAt: Step): Step {
+  if (!run.agents.escalation) throw new Stop(`${why}; no escalation agent is configured`, resumeAt);
+  run.log(`[escalate] ${why}`);
+  return "escalate";
+}
+
+/** Stuck signals against the previous round under the same plan. */
+async function stuck(run: Run, review: Review): Promise<string[]> {
+  if (fixesUsed(run) === 0) return [];
+  const cur = current(run);
+  const prev = (run.status.rounds ?? []).find((r) => r.round === run.status.round - 1);
+  if (!prev?.diff_sha || !cur.diff_sha) return [];
+  return stuckSignals(
+    { diff: prev.diff_sha, tests: await testResult(run.dir, prev), review: await readReview(run.dir, prev.round) },
+    { diff: cur.diff_sha, tests: await testResult(run.dir, cur), review },
+  );
+}
+
+// ---- helpers ------------------------------------------------------------------------------------
+
+async function save(run: Run): Promise<void> {
+  run.status.updated_at = new Date().toISOString();
+  await writeStatus(run.dir, run.status);
+}
+
+function reset(status: Status, before: Status): void {
+  for (const k of Object.keys(status)) delete (status as Record<string, unknown>)[k];
+  Object.assign(status, before);
+}
+
+/** The snapshot of `label` in each member, by name. */
+const refs = (run: Run, label: string) => labelRefs(run.status, label);
+
+/** What changed in every member since the snapshot `label`, as the reviewer reads it. */
+const diffAt = (run: Run, label: string) => diffMembers(run.members, refs(run, label));
+
+/** Snapshots every member under `label`; returns the ref name status.snapshots keeps (the same in every member repo). */
+async function snap(run: Run, label: string): Promise<string> {
+  const shas = await snapshotMembers(run.members, run.status.id, label);
+  for (const m of run.status.members ?? []) m.snapshots[label] = shas[m.name]!;
+  return snapshotRef(run.status.id, label);
+}
+
+/** HEAD and branch each member's tree must keep, in member order. */
+function heads(run: Run): Array<Status["head"]> {
+  return run.status.members ? run.status.members.map((m) => m.head) : [run.status.head];
+}
+
+function agentName(run: Run, role: RoleName): string {
+  return run.agents[role]?.name ?? "none";
+}
+
+function current(run: Run): RoundRecord {
+  const rec = (run.status.rounds ?? []).find((r) => r.round === run.status.round);
+  if (!rec) throw new Error(`run ${run.status.id} has no record of round ${run.status.round}`);
+  return rec;
+}
+
+function lastReviewRound(run: Run): number {
+  const n = run.status.last_review_round;
+  if (!n) throw new Error(`run ${run.status.id} has no review to fix`);
+  return n;
+}
+
+/** Fix rounds used under the current plan: rounds since its build. */
+function fixesUsed(run: Run): number {
+  const build = [...(run.status.rounds ?? [])].reverse().find((r) => r.label.startsWith("build"));
+  return build ? run.status.round - build.round : 0;
+}
+
+async function newRound(run: Run, label: string): Promise<void> {
+  const { status } = run;
+  status.snapshots[label] = await snap(run, label);
+  status.round++;
+  (status.rounds ??= []).push({ round: status.round, label });
+  status.label = label;
+}
+
+/**
+ * In a workspace run, says once per edit step what an agent left at the top of the working folder, outside every
+ * member: no snapshot or patch carries it, so it is lost when the run ends. The reviewer is told too.
+ */
+async function warnStrays(run: Run): Promise<void> {
+  if (!run.ctx.workspace) return;
+  const strays = await strayEntries(run.root, run.members);
+  if (strays.length) run.log(`warning: ${strays.join(", ")} at the top of ${run.root} ${strays.length > 1 ? "are" : "is"} in no repo, so no patch carries ${strays.length > 1 ? "them" : "it"}`);
+}
+
+async function unchanged(run: Run): Promise<boolean> {
+  return (await diffAt(run, run.status.label ?? "start")) === "";
+}
+
+/** A failed agent ends the run in error (exit 1); `resume` runs the step again. */
+async function checkAgent(run: Run, role: RoleName, res: AgentResult): Promise<void> {
+  if (run.signal?.aborted) throw new Aborted();
+  await assertMembersUnmoved(run.members, heads(run), role, treeOpts(run));
+  if (!res.ok) throw agentFailure(role, res);
+}
+
+/** The review before this round, when this round answers it: a fix or the escalation. */
+async function previousReview(run: Run): Promise<Review | undefined> {
+  const { status } = run;
+  const n = status.round - 1;
+  if (n < 1 || !(fixesUsed(run) > 0 || status.label === "escalate")) return undefined;
+  return readReviewIfAny(run.dir, n);
+}
+
+function issues(r: Review): string {
+  return [...r.prompt_issues.map((i) => `- Prompt: ${i}`), ...r.plan_issues.map((i) => `- Plan: ${i}`)].join("\n");
+}

@@ -1,0 +1,404 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { execa } from "execa";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { EndpointAgent } from "../../src/agents/endpoint.js";
+import type { AgentTask } from "../../src/agents/types.js";
+
+type Seen = { url: string; headers: IncomingMessage["headers"]; body: any };
+const servers: Server[] = [];
+const dirs: string[] = [];
+afterEach(async () => {
+  delete process.env.PAIRLOOP_TEST_KEY;
+  for (const s of servers.splice(0)) await new Promise((r) => s.close(r));
+  for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true });
+});
+
+async function stub(reply: (seen: Seen) => { status?: number; body: unknown } | "hang") {
+  const seen: Seen[] = [];
+  const server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      const s: Seen = { url: req.url ?? "", headers: req.headers, body: raw ? JSON.parse(raw) : null };
+      seen.push(s);
+      const out = reply(s);
+      if (out === "hang") return;
+      res.writeHead(out.status ?? 200, { "content-type": "application/json" });
+      res.end(typeof out.body === "string" ? out.body : JSON.stringify(out.body));
+    });
+  });
+  servers.push(server);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  return { seen, base: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1` };
+}
+
+async function task(over: Partial<AgentTask> = {}, prompt = "PROMPT"): Promise<AgentTask> {
+  const dir = await mkdtemp(join(tmpdir(), "pairloop-ep-"));
+  dirs.push(dir);
+  const promptFile = join(dir, "prompt.md");
+  await writeFile(promptFile, prompt);
+  return { role: "reviewer", mode: "read_only", cwd: dir, runDir: dir, promptFile, systemText: "SYS", timeoutMs: 30_000, outputFile: join(dir, "out.md"), ...over };
+}
+
+async function gitTask(over: Partial<AgentTask> = {}, prompt = "PROMPT"): Promise<AgentTask> {
+  const t = await task(over, prompt);
+  await execa("git", ["init", "-q"], { cwd: t.cwd });
+  return t;
+}
+
+const openai = (text: string) => ({ body: { choices: [{ message: { content: text } }] } });
+
+describe("endpoint agent", () => {
+  it("endpoint: openai request shape and reply to outputFile", async () => {
+    const s = await stub(() => openai("the reply"));
+    const t = await task();
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m1" }).run(t);
+    expect(r.ok).toBe(true);
+    expect(r.stdout).toBe("the reply");
+    expect(r.exitCode).toBeNull();
+    expect(await readFile(t.outputFile!, "utf8")).toBe("the reply");
+    expect(s.seen[0]!.url).toBe("/v1/chat/completions");
+    expect(s.seen[0]!.headers.authorization).toBeUndefined();
+    expect(s.seen[0]!.body).toEqual({ model: "m1", messages: [{ role: "system", content: "SYS" }, { role: "user", content: "PROMPT" }] });
+  });
+
+  it("endpoint: omits the system message when systemText is empty", async () => {
+    const s = await stub(() => openai("x"));
+    await new EndpointAgent({ endpoint: s.base, model: "m1" }).run(await task({ systemText: "" }));
+    expect(s.seen[0]!.body.messages).toEqual([{ role: "user", content: "PROMPT" }]);
+  });
+
+  it("endpoint: anthropic request shape", async () => {
+    process.env.PAIRLOOP_TEST_KEY = "sk-secret-123";
+    const s = await stub(() => ({ body: { content: [{ type: "text", text: "a" }, { type: "tool_use" }, { type: "text", text: "b" }] } }));
+    const t = await task();
+    const r = await new EndpointAgent({ endpoint: s.base, model: "claude-x", api: "anthropic", api_key_env: "PAIRLOOP_TEST_KEY" }).run(t);
+    expect(r.ok).toBe(true);
+    expect(r.stdout).toBe("ab");
+    const seen = s.seen[0]!;
+    expect(seen.url).toBe("/v1/messages");
+    expect(seen.headers["x-api-key"]).toBe("sk-secret-123");
+    expect(seen.headers["anthropic-version"]).toBe("2023-06-01");
+    expect(seen.body).toEqual({ model: "claude-x", max_tokens: 16000, system: "SYS", messages: [{ role: "user", content: "PROMPT" }] });
+  });
+
+  it("endpoint: key read from env and never in output or log", async () => {
+    process.env.PAIRLOOP_TEST_KEY = "sk-secret-456";
+    const s = await stub(() => openai("fine"));
+    const t = await task();
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m", api_key_env: "PAIRLOOP_TEST_KEY" }).run(t);
+    expect(s.seen[0]!.headers.authorization).toBe("Bearer sk-secret-456");
+    expect(JSON.stringify(r)).not.toContain("sk-secret-456");
+
+    const bad = await stub(() => ({ status: 401, body: "nope" }));
+    const r2 = await new EndpointAgent({ endpoint: bad.base, model: "m", api_key_env: "PAIRLOOP_TEST_KEY" }).run(await task());
+    expect(r2.ok).toBe(false);
+    expect(JSON.stringify(r2)).not.toContain("sk-secret-456");
+
+    delete process.env.PAIRLOOP_TEST_KEY;
+    const r3 = await new EndpointAgent({ endpoint: s.base, model: "m", api_key_env: "PAIRLOOP_TEST_KEY" }).run(await task());
+    expect(r3.ok).toBe(false);
+    expect(r3.error).toBe("environment variable PAIRLOOP_TEST_KEY is not set");
+  });
+
+  it("endpoint: edit mode applies blocks and lists rejected paths", async () => {
+    const reply = "=== FILE: a.txt ===\nnew a\n=== END FILE ===\n=== FILE: evil.txt ===\nx\n=== END FILE ===";
+    const s = await stub(() => openai(reply));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["a.txt", "sub/b.txt"] });
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    expect(r.ok).toBe(true);
+    expect(await readFile(join(t.cwd, "a.txt"), "utf8")).toBe("new a\n");
+    expect(r.error).toContain("evil.txt");
+    const user = s.seen[0]!.body.messages[1].content as string;
+    expect(user).toContain("PROMPT");
+    expect(user).toContain("=== FILE: <path> ===");
+    expect(user).toContain("=== END FILE ===");
+    expect(user).toContain("a.txt\nsub/b.txt");
+  });
+
+  it("endpoint: edit with no blocks is not ok", async () => {
+    const s = await stub(() => openai("I did nothing"));
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(await gitTask({ mode: "edit", allowedPaths: ["a.txt"] }));
+    expect(r.ok).toBe(false);
+  });
+
+  it("endpoint: edit with no allowed paths fails before any request", async () => {
+    const s = await stub(() => openai("x"));
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(await task({ mode: "edit" }));
+    expect(r.ok).toBe(false);
+    expect(r.error).toBe("no allowed paths for edit");
+    expect(s.seen).toHaveLength(0);
+  });
+
+  it("endpoint: HTTP 500 gives ok false with status in error", async () => {
+    const s = await stub(() => ({ status: 500, body: "boom" }));
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(await task());
+    expect(r.ok).toBe(false);
+    expect(r.error).toBe("HTTP 500: boom");
+  });
+
+  it("endpoint: timeout and abort", async () => {
+    const s = await stub(() => "hang");
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(await task({ timeoutMs: 100 }));
+    expect(r.ok).toBe(false);
+    expect(r.timedOut).toBe(true);
+    expect(r.error).toBe("timed out after 100 ms");
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 50);
+    const r2 = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(await task({ signal: ac.signal }));
+    expect(r2.ok).toBe(false);
+    expect(r2.timedOut).toBe(false);
+    expect(r2.error).toBe("aborted");
+  });
+
+  it("endpoint: edit prompt carries the current text of each allowed file and marks new ones", async () => {
+    const s = await stub(() => openai("=== FILE: a.txt ===\nnew a\n=== END FILE ==="));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["a.txt", "sub/new.txt"] });
+    await writeFile(join(t.cwd, "a.txt"), "OLD CONTENT OF A\n");
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    expect(r.ok).toBe(true);
+    const user = s.seen[0]!.body.messages[1].content as string;
+    expect(user).toContain("OLD CONTENT OF A");
+    expect(user).toMatch(/sub\/new\.txt\s*\(new file/);
+  });
+
+  it("endpoint: a file over the cap is not sent and a block for it is refused", async () => {
+    const s = await stub(() => openai("=== FILE: big.txt ===\nshort\n=== END FILE ==="));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["big.txt"] });
+    await writeFile(join(t.cwd, "big.txt"), "y".repeat(200_001));
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain("big.txt");
+    const user = s.seen[0]!.body.messages[1].content as string;
+    expect(user).not.toContain("y".repeat(1000));
+    expect(user).toMatch(/big\.txt\s*\(200,001 characters; over the 200,000-character limit/);
+    expect((await readFile(join(t.cwd, "big.txt"), "utf8")).length).toBe(200_001);
+  });
+
+  it("endpoint: a planner gets the project's file list, capped", async () => {
+    const s = await stub(() => openai("plan"));
+    const t = await task({ role: "planner", timeoutMs: 60_000 });
+    await execa("git", ["init", "-q"], { cwd: t.cwd });
+    await mkdir(join(t.cwd, "src"));
+    for (let i = 0; i < 2005; i++) await writeFile(join(t.cwd, "src", `f${i}.ts`), "");
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    expect(r.ok, r.error).toBe(true);
+    const user = s.seen[0]!.body.messages[1].content as string;
+    expect(user).not.toContain("File list unavailable");
+    expect(user).toContain("src/f0.ts");
+    expect(user).toContain("showing 2,000 of");
+    // prompt.md (the task's own file) sorts first and takes one of the 2,000 slots.
+    expect(user.split("\n").filter((l) => l.startsWith("src/f") || l === "prompt.md").length).toBe(2000);
+  }, 60_000);
+
+  it("endpoint: a planner outside a git repo is told the file list is unavailable, and why", async () => {
+    const s = await stub(() => openai("plan"));
+    const t = await task({ role: "planner" });
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    expect(r.ok, r.error).toBe(true);
+    const user = s.seen[0]!.body.messages[1].content as string;
+    expect(user).toMatch(/^PROMPT\n\n---\nFile list unavailable: .*not a git repository/s);
+  });
+
+  it("endpoint: a reviewer gets no file list", async () => {
+    const s = await stub(() => openai("ok"));
+    const t = await task();
+    await execa("git", ["init", "-q"], { cwd: t.cwd });
+    await writeFile(join(t.cwd, "visible.ts"), "");
+    await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    expect(s.seen[0]!.body.messages[1].content).toBe("PROMPT");
+  });
+
+  it("endpoint: an error body that echoes the key is redacted", async () => {
+    process.env.PAIRLOOP_TEST_KEY = "sk-echoed-789";
+    const s = await stub(() => ({ status: 401, body: "bad key sk-echoed-789 for this org" }));
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m", api_key_env: "PAIRLOOP_TEST_KEY" }).run(await task());
+    expect(r.ok).toBe(false);
+    expect(JSON.stringify(r)).not.toContain("sk-echoed-789");
+    expect(r.error).toBe("HTTP 401: bad key [redacted] for this org");
+    expect(r.stderr).toBe("bad key [redacted] for this org");
+  });
+
+  it("editor prompt: ignored path is never shown", async () => {
+    const s = await stub(() => openai("=== FILE: .env ===\nTOKEN=changed\n=== END FILE ==="));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["src/a.ts", ".env"] });
+    await writeFile(join(t.cwd, ".gitignore"), ".env\n");
+    await writeFile(join(t.cwd, ".env"), "TOKEN=hunter2-super-secret\n");
+    await mkdir(join(t.cwd, "src"));
+    await writeFile(join(t.cwd, "src/a.ts"), "export const a = 1;\n");
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    const body = JSON.stringify(s.seen[0]!.body);
+    expect(body).not.toContain("hunter2");
+    const user = s.seen[0]!.body.messages[1].content as string;
+    expect(user).toMatch(/\.env\s*\(not shown: ignored by git\)/);
+    expect(user).toContain("export const a = 1;");
+    expect(user).not.toMatch(/Only these paths may be written:[\s\S]*\.env/);
+    expect(r.ok).toBe(false);
+    expect(await readFile(join(t.cwd, ".env"), "utf8")).toBe("TOKEN=hunter2-super-secret\n");
+  });
+
+  it("editor prompt: an ignored file that git tracks (force-added) is shown and writable", async () => {
+    const s = await stub(() => openai("=== FILE: build/keep.txt ===\nnew\n=== END FILE ==="));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["build/keep.txt"] });
+    await writeFile(join(t.cwd, ".gitignore"), "build/\n");
+    await mkdir(join(t.cwd, "build"));
+    await writeFile(join(t.cwd, "build/keep.txt"), "tracked on purpose\n");
+    await execa("git", ["add", "-f", "build/keep.txt"], { cwd: t.cwd });
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    const user = s.seen[0]!.body.messages[1].content as string;
+    expect(user).toContain("tracked on purpose");
+    expect(user).not.toMatch(/build\/keep\.txt\s*\(not shown/);
+    expect(r.ok).toBe(true);
+    expect(await readFile(join(t.cwd, "build/keep.txt"), "utf8")).toBe("new\n");
+  });
+
+  it("editor prompt: a tracked symlink to an ignored file is refused, and its target never shown", async () => {
+    const s = await stub(() => openai("=== FILE: env-link ===\nTOKEN=changed\n=== END FILE ==="));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["env-link"] });
+    await writeFile(join(t.cwd, ".gitignore"), ".env\n");
+    await writeFile(join(t.cwd, ".env"), "TOKEN=hunter2-super-secret\n");
+    await symlink(".env", join(t.cwd, "env-link"));
+    await execa("git", ["add", "env-link", ".gitignore"], { cwd: t.cwd });
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    expect(JSON.stringify(s.seen[0]!.body)).not.toContain("hunter2");
+    const user = s.seen[0]!.body.messages[1].content as string;
+    expect(user).toMatch(/env-link\s*\(not shown: /);
+    expect(r.ok).toBe(false);
+    expect(await readFile(join(t.cwd, ".env"), "utf8")).toBe("TOKEN=hunter2-super-secret\n");
+  });
+
+  it("editor: ignored path is not writable, even when it doesn't exist yet", async () => {
+    const reply = "=== FILE: secrets/new.txt ===\nx\n=== END FILE ===\n=== FILE: ok.txt ===\ny\n=== END FILE ===";
+    const s = await stub(() => openai(reply));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["secrets/new.txt", "ok.txt"] });
+    await writeFile(join(t.cwd, ".gitignore"), "secrets/\n");
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    expect(r.ok).toBe(true);
+    expect(r.error).toContain("secrets/new.txt (ignored by git)");
+    await expect(readFile(join(t.cwd, "secrets/new.txt"), "utf8")).rejects.toThrow();
+    expect(await readFile(join(t.cwd, "ok.txt"), "utf8")).toBe("y\n");
+  });
+
+  it("editor prompt: total size capped at 400000 characters", async () => {
+    const s = await stub(() => openai("=== FILE: f3.txt ===\nx\n=== END FILE ==="));
+    const names = ["f1.txt", "f2.txt", "f3.txt"];
+    const t = await gitTask({ mode: "edit", allowedPaths: names });
+    for (const n of names) await writeFile(join(t.cwd, n), "z".repeat(199_000));
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    const user = s.seen[0]!.body.messages[1].content as string;
+    expect(user.length).toBeLessThanOrEqual(400_000);
+    expect(user).toMatch(/### f3\.txt\n\(not shown: over the size limit/);
+    expect(user).not.toMatch(/Only these paths may be written:[\s\S]*f3\.txt/);
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain("f3.txt (over the size limit)");
+  });
+
+  it("editor prompt: the base prompt counts toward the 400000 cap", async () => {
+    const s = await stub(() => openai("nothing"));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["a.txt", "b.txt"] }, "P".repeat(5_000));
+    await writeFile(join(t.cwd, "a.txt"), "z".repeat(199_000));
+    await writeFile(join(t.cwd, "b.txt"), "z".repeat(199_000));
+    await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    const user = s.seen[0]!.body.messages[1].content as string;
+    expect(user.length).toBeLessThanOrEqual(400_000);
+    expect(user).toMatch(/### b\.txt\n\(not shown: over the size limit/);
+  });
+
+  it("editor: a new path under an ignored directory is refused whatever its case", async () => {
+    const s = await stub(() => openai("=== FILE: Secrets/new.txt ===\nx\n=== END FILE ==="));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["Secrets/new.txt", "ok.txt"] });
+    await writeFile(join(t.cwd, ".gitignore"), "secrets/\n");
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    const user = s.seen[0]!.body.messages[1].content as string;
+    expect(user).toMatch(/Secrets\/new\.txt\s*\(not shown: ignored by git\)/);
+    expect(r.ok).toBe(false);
+    await expect(readFile(join(t.cwd, "Secrets/new.txt"), "utf8")).rejects.toThrow();
+    await expect(readFile(join(t.cwd, "secrets/new.txt"), "utf8")).rejects.toThrow();
+  });
+
+  it("editor: a new path under a symlinked directory is refused alone, not the whole edit", async () => {
+    const reply = "=== FILE: link/new ===\nx\n=== END FILE ===\n=== FILE: ok.txt ===\ny\n=== END FILE ===";
+    const s = await stub(() => openai(reply));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["link/new", "ok.txt"] });
+    await mkdir(join(t.cwd, "secrets"));
+    await symlink("secrets", join(t.cwd, "link"));
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    expect(r.ok).toBe(true);
+    expect(r.error).toContain("link/new (under a symlinked directory)");
+    const user = s.seen[0]!.body.messages[1].content as string;
+    expect(user).toMatch(/link\/new\s*\(not shown: under a symlinked directory\)/);
+    await expect(readFile(join(t.cwd, "secrets/new"), "utf8")).rejects.toThrow();
+    expect(await readFile(join(t.cwd, "ok.txt"), "utf8")).toBe("y\n");
+  });
+
+  it("editor prompt: refused paths are not listed as writable", async () => {
+    const s = await stub(() => openai("nothing"));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["big.txt", "ok.txt", "../out.txt", ".git/config"] });
+    await writeFile(join(t.cwd, "big.txt"), "y".repeat(200_001));
+    await writeFile(join(t.cwd, "ok.txt"), "fine\n");
+    await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    const user = s.seen[0]!.body.messages[1].content as string;
+    const list = user.split("Only these paths may be written:\n")[1]!.split("\n\nAnything outside")[0]!;
+    expect(list).toBe("ok.txt");
+  });
+  it("editor prompt: notes after the last admitted file never push the prompt past the cap", async () => {
+    const s = await stub(() => openai("nothing"));
+    const refused = Array.from({ length: 60 }, (_, i) => `refused/${"d".repeat(40)}-${i}/new.txt`);
+    const newOnes = Array.from({ length: 30 }, (_, i) => `fresh/${"n".repeat(40)}-${i}.txt`);
+    const t = await gitTask({ mode: "edit", allowedPaths: ["a.txt", "b.txt", ...refused, ...newOnes] });
+    await writeFile(join(t.cwd, ".gitignore"), "refused/\n");
+    await writeFile(join(t.cwd, "a.txt"), "z".repeat(199_000));
+    // leaves room for almost nothing after it
+    await writeFile(join(t.cwd, "b.txt"), "z".repeat(199_000 - 1_500));
+    await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    const user = s.seen[0]!.body.messages[1].content as string;
+    expect(user.length).toBeLessThanOrEqual(400_000);
+    expect(user).toContain("### a.txt");
+    expect(user).toMatch(/\(not shown: ignored by git\)/);
+  });
+
+  it("endpoint: user:pass@ URL sends Basic auth and the password never appears in results or errors", async () => {
+    const s = await stub(() => openai("ok"));
+    const url = s.base.replace("http://", "http://alice:p%40ss-w0rd@");
+    const r = await new EndpointAgent({ endpoint: url, model: "m" }).run(await task());
+    expect(r.ok).toBe(true);
+    expect(s.seen[0]!.headers.authorization).toBe(`Basic ${Buffer.from("alice:p@ss-w0rd").toString("base64")}`);
+    expect(s.seen[0]!.url).toBe("/v1/chat/completions");
+
+    const echo = await stub((seen) => ({ status: 401, body: `denied for ${seen.headers.authorization} p@ss-w0rd` }));
+    const bad = await new EndpointAgent({ endpoint: echo.base.replace("http://", "http://alice:p%40ss-w0rd@"), model: "m" }).run(await task());
+    expect(bad.ok).toBe(false);
+    const everything = JSON.stringify(bad);
+    expect(everything).not.toContain("p@ss-w0rd");
+    expect(everything).not.toContain("p%40ss-w0rd");
+    expect(everything).not.toContain(Buffer.from("alice:p@ss-w0rd").toString("base64"));
+
+    const down = await new EndpointAgent({ endpoint: "http://alice:p%40ss-w0rd@127.0.0.1:1/v1", model: "m" }).run(await task());
+    expect(down.ok).toBe(false);
+    expect(JSON.stringify(down)).not.toContain("p%40ss-w0rd");
+    expect(JSON.stringify(down)).not.toContain("p@ss-w0rd");
+  });
+
+  it("endpoint: a raw @ in the password goes to the right host as Basic auth and no part of it leaks", async () => {
+    const token = Buffer.from("alice:p@ss-word").toString("base64");
+    const s = await stub((seen) => ({ status: 500, body: `no luck for ${seen.headers.authorization} p@ss-word, ss-word, please` }));
+    const r = await new EndpointAgent({ endpoint: s.base.replace("http://", "http://alice:p@ss-word@"), model: "m" }).run(await task());
+    expect(s.seen).toHaveLength(1);
+    expect(s.seen[0]!.headers.authorization).toBe(`Basic ${token}`);
+    expect(r.ok).toBe(false);
+    const everything = JSON.stringify(r);
+    for (const part of ["p@ss-word", "ss-word", token]) expect(everything).not.toContain(part);
+    // the one-letter piece before the @ is not hidden on its own: "please" stays readable
+    expect(r.error).toBe("HTTP 500: no luck for Basic [redacted] [redacted], [redacted], please");
+    // a short password is still hidden whole
+    const short = await stub(() => ({ status: 500, body: "pw wrong: pw" }));
+    const r2 = await new EndpointAgent({ endpoint: short.base.replace("http://", "http://u:pw@"), model: "m" }).run(await task());
+    expect(r2.error).toBe("HTTP 500: [redacted] wrong: [redacted]");
+  });
+
+});

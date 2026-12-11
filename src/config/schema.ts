@@ -1,0 +1,132 @@
+import { z } from "zod";
+import { PRESETS, PRESET_NAMES } from "../agents/presets.js";
+
+export type RoleName = "planner" | "implementer" | "reviewer" | "escalation";
+
+/** Every role, in loop order. */
+export const ROLES: readonly RoleName[] = Object.freeze(["planner", "implementer", "reviewer", "escalation"]);
+
+const freeze = <T extends object>(o: T): Readonly<T> => Object.freeze(o);
+
+export const DEFAULTS = freeze({
+  loop: freeze({ max_fix_rounds: 2, difficulty_gate: true, max_must_fix: 5, verify_findings: true }),
+  tests: freeze({ command: null as string | null, timeout_s: 900 }),
+  verify: freeze({ allow: freeze(["npm test", "npx vitest", "pytest", "go test", "cargo test"]) }),
+  git: freeze({ require_clean: true }),
+  rules: freeze({ max_tokens: 1500 }),
+  role: freeze({ timeout_s: 1800 }),
+  worktree: freeze({ default: false, setup: null as string | null }),
+  parallel: freeze({ max: 2 }),
+});
+
+// Fresh copy per parse so a loaded config can never mutate DEFAULTS or another config.
+const freshAllow = () => [...DEFAULTS.verify.allow];
+
+const helperSchema = z.object({
+  endpoint: z.string().min(1),
+  model: z.string().min(1),
+  api: z.enum(["openai", "anthropic"]).optional(),
+  api_key_env: z.string().nullable().optional(),
+});
+
+const roleSchema = z
+  .object({
+    agent: z.string().optional(),
+    endpoint: z.string().optional(),
+    model: z.string().optional(),
+    api_key_env: z.string().nullable().optional(),
+    api: z.enum(["openai", "anthropic"]).optional(),
+    timeout_s: z.number().positive().default(DEFAULTS.role.timeout_s),
+    extra_args: z.array(z.string()).optional(),
+    helper: helperSchema.optional(),
+  })
+  .superRefine((r, ctx) => {
+    if (!r.agent && !r.endpoint) {
+      ctx.addIssue({ code: "custom", path: ["agent"], message: "required when endpoint is missing" });
+    }
+    if (!r.agent && r.endpoint && !r.model) {
+      ctx.addIssue({ code: "custom", path: ["model"], message: "required when endpoint is set without agent" });
+    }
+  });
+
+export type RoleConfig = z.output<typeof roleSchema>;
+
+const commandAgentSchema = z.object({
+  read_only: z.array(z.string()).min(1),
+  edit: z.array(z.string()).min(1),
+});
+
+const memberWorktreeSchema = z.object({
+  link: z.array(z.string()).optional(),
+  setup: z.string().nullable().optional(),
+});
+
+const configSchema = z
+  .object({
+    version: z.literal(1),
+    roles: z.object({
+      planner: roleSchema,
+      implementer: roleSchema,
+      reviewer: roleSchema,
+      escalation: z.union([z.literal("none"), roleSchema]).default("none"),
+    }),
+    loop: z
+      .object({
+        max_fix_rounds: z.number().int().min(0).max(5).default(DEFAULTS.loop.max_fix_rounds),
+        difficulty_gate: z.boolean().default(DEFAULTS.loop.difficulty_gate),
+        max_must_fix: z.number().int().min(1).default(DEFAULTS.loop.max_must_fix),
+        verify_findings: z.boolean().default(DEFAULTS.loop.verify_findings),
+      })
+      .default(() => ({ ...DEFAULTS.loop })),
+    tests: z
+      .object({
+        command: z.string().nullable().default(DEFAULTS.tests.command),
+        timeout_s: z.number().positive().default(DEFAULTS.tests.timeout_s),
+        // Workspace runs only: a member's test command by member name; null turns that member's tests off.
+        members: z.record(z.string(), z.string().nullable()).default(() => ({})),
+      })
+      .default(() => ({ ...DEFAULTS.tests, members: {} })),
+    verify: z.object({ allow: z.array(z.string()).default(freshAllow) }).default(() => ({ allow: freshAllow() })),
+    git: z.object({ require_clean: z.boolean().default(DEFAULTS.git.require_clean) }).default(() => ({ ...DEFAULTS.git })),
+    rules: z.object({ max_tokens: z.number().int().positive().default(DEFAULTS.rules.max_tokens) }).default(() => ({ ...DEFAULTS.rules })),
+    worktree: z
+      .object({
+        default: z.boolean().default(DEFAULTS.worktree.default),
+        setup: z.string().nullable().default(DEFAULTS.worktree.setup),
+        link: z.array(z.string()).default(() => []),
+        // Workspace runs only: link and setup per member name; what a member leaves out comes from the values above.
+        members: z.record(z.string(), memberWorktreeSchema).default(() => ({})),
+      })
+      .default(() => ({ ...DEFAULTS.worktree, link: [] as string[], members: {} })),
+    parallel: z.object({ max: z.number().int().min(1).max(8).default(DEFAULTS.parallel.max) }).default(() => ({ ...DEFAULTS.parallel })),
+    agents: z.record(z.string(), commandAgentSchema).default(() => ({})),
+  })
+  .superRefine((cfg, ctx) => {
+    const known = [...PRESET_NAMES, ...Object.keys(cfg.agents)];
+    for (const [name, role] of Object.entries(cfg.roles)) {
+      if (role !== "none" && role.helper && name !== "implementer" && name !== "escalation") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["roles", name, "helper"],
+          message: "a helper is only allowed on the implementer and escalation roles",
+        });
+      }
+      if (role !== "none" && (name === "planner" || name === "reviewer") && role.agent && !(role.agent in cfg.agents) && PRESETS[role.agent]?.readOnly === false) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["roles", name, "agent"],
+          message: `${role.agent} can't run read-only; pick another agent for this role`,
+        });
+        continue;
+      }
+      if (role === "none" || !role.agent || known.includes(role.agent)) continue;
+      ctx.addIssue({
+        code: "custom",
+        path: ["roles", name, "agent"],
+        message: `unknown agent "${role.agent}" (known: ${known.join(", ")})`,
+      });
+    }
+  });
+
+export { configSchema };
+export type Config = z.output<typeof configSchema>;

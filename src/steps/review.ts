@@ -1,0 +1,359 @@
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { z } from "zod";
+import type { AgentResult } from "../agents/types.js";
+import { DEFAULTS } from "../config/schema.js";
+import { NAME } from "../constants.js";
+import { loadRules } from "../rules/load.js";
+import { strayEntries } from "../run/members.js";
+import { appendLog } from "../run/store.js";
+import { checkRulesText } from "./verify.js";
+import { agentFailure, saveOutput } from "./output.js";
+import { prepareOutput, ruleSources, workspaceText, type Plan, type StepContext } from "./plan.js";
+import { groupedTail, TAIL_LINES, type TestResult } from "./tests.js";
+
+export type Finding = {
+  id: string;
+  severity: "must_fix" | "should_fix" | "optional";
+  title: string;
+  where: string;
+  problem: string;
+  why: string;
+  fix: string;
+  check?: string;
+  unverified?: boolean;
+  verify_note?: string;
+};
+
+export type Review = {
+  verdict: "accept" | "fix" | "escalate" | "replan" | "ask_human";
+  summary: string;
+  prompt_issues: string[];
+  plan_issues: string[];
+  findings: Finding[];
+  previous: Array<{ id: string; status: "fixed" | "partly_fixed" | "not_fixed" | "worse" }>;
+};
+
+export class ReviewError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ReviewError";
+  }
+}
+
+const findingSchema = z.object({
+  id: z.string().min(1),
+  severity: z.enum(["must_fix", "should_fix", "optional"]),
+  title: z.string(),
+  where: z.string(),
+  problem: z.string(),
+  why: z.string(),
+  fix: z.string(),
+  check: z.string().optional(),
+  unverified: z.boolean().optional(),
+  verify_note: z.string().optional(),
+});
+
+const reviewSchema = z.object({
+  verdict: z.enum(["accept", "fix", "escalate", "replan", "ask_human"]),
+  summary: z.string(),
+  prompt_issues: z.array(z.string()).default([]),
+  plan_issues: z.array(z.string()).default([]),
+  findings: z.array(findingSchema),
+  previous: z.array(z.object({ id: z.string(), status: z.enum(["fixed", "partly_fixed", "not_fixed", "worse"]) })).default([]),
+});
+
+function tryJson(s: string): unknown {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Raw JSON, else the first ```json block, else the span from the first { to the last }. */
+function extractJson(text: string): unknown {
+  const raw = tryJson(text.trim());
+  if (raw !== undefined) return raw;
+  const fenced = /```json[^\n]*\n([\s\S]*?)```/i.exec(text)?.[1];
+  if (fenced !== undefined) {
+    const v = tryJson(fenced.trim());
+    if (v !== undefined) return v;
+  }
+  const a = text.indexOf("{");
+  const b = text.lastIndexOf("}");
+  if (a >= 0 && b > a) {
+    const v = tryJson(text.slice(a, b + 1));
+    if (v !== undefined) return v;
+  }
+  throw new ReviewError("the reviewer output is not valid JSON");
+}
+
+export function parseReview(text: string): Review {
+  const json = extractJson(text);
+  const r = reviewSchema.safeParse(json);
+  if (!r.success) {
+    const why = r.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; ");
+    throw new ReviewError(`the reviewer JSON does not match the schema: ${why}`);
+  }
+  return r.data as Review;
+}
+
+const DIFF_CAP = 4000;
+const SCHEMA_EXAMPLE = {
+  verdict: "fix",
+  summary: "one sentence",
+  prompt_issues: ["string"],
+  plan_issues: ["string"],
+  findings: [
+    {
+      id: "R<round>.1",
+      severity: "must_fix | should_fix | optional",
+      title: "short title",
+      where: "src/file.ts:12 functionName()",
+      problem: "what is wrong",
+      why: "what a user would hit",
+      fix: "what to change",
+      check: "a shell command that fails today",
+    },
+  ],
+  previous: [{ id: "R<round-1>.1", status: "fixed | partly_fixed | not_fixed | worse" }],
+};
+
+const MAX_LINE_CHARS = 2000;
+const MAX_DIFF_CHARS = 400_000;
+
+export function capDiff(diff: string): string {
+  const lines = diff.split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+  const total = lines.length;
+  const kept: string[] = [];
+  let chars = 0;
+  for (const l of lines.slice(0, DIFF_CAP)) {
+    const line = l.length > MAX_LINE_CHARS ? `${l.slice(0, MAX_LINE_CHARS)} [line cut]` : l;
+    if (chars + line.length + 1 > MAX_DIFF_CHARS) break;
+    kept.push(line);
+    chars += line.length + 1;
+  }
+  if (kept.length === total) return kept.join("\n");
+  return `${kept.join("\n")}\n[diff cut at ${kept.length} of ${total} lines]`;
+}
+
+function capTail(tail: string, max = MAX_DIFF_CHARS): string {
+  const lines = tail.split("\n").map((l) => (l.length > MAX_LINE_CHARS ? `${l.slice(0, MAX_LINE_CHARS)} [line cut]` : l));
+  const joined = lines.join("\n");
+  return joined.length > max ? `[tail cut]\n${joined.slice(-max)}` : joined;
+}
+
+function testSection(t: TestResult, workspace: boolean): string {
+  if (!t.ran) return workspace ? "Tests were not run (no member has a test command)." : "Tests were not run (no test command is configured).";
+  const counts = `ran: true, passed: ${t.passed ?? "unknown"}, failed: ${t.failed ?? "unknown"}, exit code: ${t.exitCode ?? "none"}, timed out: ${t.timedOut}`;
+  if (workspace && t.members) {
+    // the totals add up every member's; each member's own line and output follow under its name
+    const each = t.members.map((m) => `- ${m.name}: \`${m.command}\`, passed: ${m.passed ?? "unknown"}, failed: ${m.failed ?? "unknown"}, exit code: ${m.exitCode ?? "none"}, timed out: ${m.timedOut}`);
+    // each member gets an equal share of the one tail budget, so a long one can't push another out
+    const share = Math.floor(MAX_DIFF_CHARS / t.members.length);
+    const tails = groupedTail(t.members.map((m) => ({ name: m.name, outputTail: capTail(m.outputTail, share) })));
+    return (
+      `${counts}\n\n${each.join("\n")}\n\n` +
+      `Last ${TAIL_LINES} lines of each member's output, each cut to its last ${share.toLocaleString("en-US")} characters at most:\n\n\`\`\`\n${tails}\n\`\`\``
+    );
+  }
+  return `${counts}\n\nLast ${TAIL_LINES} lines:\n\n\`\`\`\n${capTail(t.outputTail)}\n\`\`\``;
+}
+
+/** What the reviewer is told about files at the top of a workspace run's working folder, outside every repo. */
+function straySection(strays: string[]): string {
+  return (
+    "## Files outside every repo\n\n" +
+    `These sit at the top of the working folder, outside every repo: ${strays.map((x) => `\`${x}\``).join(", ")}. ` +
+    "They are not part of any repo, so no patch carries them and they are lost when the run ends. If the change needs them, they belong inside a repo's folder."
+  );
+}
+
+function buildPrompt(
+  ctx: StepContext,
+  round: number,
+  input: { plan: Plan; diff: string; tests: TestResult; previous?: Review },
+  outputFile?: string,
+  strays: string[] = [],
+): string {
+  const ws = workspaceText(ctx);
+  const parts = [
+    "You are the reviewer. Judge the prompt, the plan and the code, and return only JSON in the schema below.",
+    `Finding ids must be R${round}.<n>, counting from 1, so this round's ids read R${round}.1, R${round}.2 and so on (R<round>.<n>).`,
+    ...(ws
+      ? [`${ws} A finding's \`where\` starts with the repo's folder name too, and its \`check\` runs in that repo: write the check without a \`<repo>: \` prefix. Only ${NAME}'s own "Tests fail" finding writes its check with that prefix, one line per failing repo, the way acceptance checks are written.`]
+      : []),
+    `## User prompt\n\n${ctx.status.prompt}`,
+    `## Plan\n\n${input.plan.raw}`,
+    `## Diff\n\n\`\`\`diff\n${capDiff(input.diff)}\n\`\`\``,
+    `## Test result\n\n${testSection(input.tests, !!ctx.workspace)}`,
+    ...(strays.length ? [straySection(strays)] : []),
+  ];
+  if (input.previous) {
+    parts.push(
+      `## Previous findings\n\n\`\`\`json\n${JSON.stringify(input.previous, null, 2)}\n\`\`\`\n\n` +
+        "Fill `previous` with a status (fixed, partly_fixed, not_fixed or worse) for each previous finding id.",
+    );
+  }
+  const example = JSON.parse(JSON.stringify(SCHEMA_EXAMPLE).replaceAll("R<round>", `R${round}`).replaceAll("R<round-1>", `R${round - 1}`)) as unknown;
+  const answer = outputFile
+    ? `Write one JSON object, nothing else, to ${outputFile}.`
+    : "Reply with only the JSON object, nothing else.";
+  parts.push(`## Output\n\n${answer} Example shape:\n\n\`\`\`json\n${JSON.stringify(example, null, 2)}\n\`\`\``);
+  parts.push(checkRulesText(ctx.config.verify.allow));
+  return parts.join("\n\n") + "\n";
+}
+
+export async function runReviewer(
+  ctx: StepContext,
+  round: number,
+  input: { plan: Plan; diff: string; tests: TestResult; previous?: Review },
+): Promise<Review> {
+  const agent = ctx.agents.reviewer;
+  if (!agent) throw new ReviewError("no reviewer agent is configured");
+  const rc = ctx.config.roles.reviewer;
+
+  const rules = await loadRules(ruleSources(ctx), "reviewer", ctx.config.rules.max_tokens);
+  if (rules.warning) ctx.log(rules.warning);
+
+  const promptFile = join(ctx.runDir, `review-prompt-${round}.md`);
+  const outputFile = join(ctx.runDir, `findings-${round}.json`);
+  // in a workspace run, anything an agent left at the top of the working folder is in no repo; the reviewer hears of it
+  const strays = ctx.workspace ? await strayEntries(ctx.root, ctx.members) : [];
+  const base = buildPrompt(ctx, round, input, agent.writesOutput?.("read_only") ? outputFile : undefined, strays);
+
+  let review: Review | undefined;
+  let error: string | undefined;
+  for (let attempt = 0; attempt < 2 && !review; attempt++) {
+    const text = error ? `${base}\nYour last answer was rejected: ${error}\nFix that and write the whole JSON object again.\n` : base;
+    await writeFile(promptFile, text);
+    await prepareOutput(outputFile);
+
+    const started = new Date();
+    const res: AgentResult = await agent.run({
+      role: "reviewer",
+      mode: "read_only",
+      cwd: ctx.root,
+      runDir: ctx.runDir,
+      promptFile,
+      systemText: rules.text,
+      outputFile,
+      ...(rc.model ? { model: rc.model } : {}),
+      timeoutMs: (rc.timeout_s ?? DEFAULTS.role.timeout_s) * 1000,
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+      ...(ctx.workspace ? { members: ctx.members } : {}),
+    });
+    await appendLog(ctx.runDir, {
+      role: "reviewer",
+      agent: agent.name,
+      step: "review",
+      started: started.toISOString(),
+      ended: new Date().toISOString(),
+      exit: res.exitCode,
+      cost_usd: res.costUsd ?? null,
+    });
+    await saveOutput(ctx.runDir, "review", round, res);
+    if (!res.ok) throw agentFailure("reviewer", res);
+
+    let out: string;
+    try {
+      out = await readFile(outputFile, "utf8");
+    } catch {
+      out = res.output ?? "";
+    }
+    try {
+      review = parseReview(out);
+    } catch (e) {
+      if (!(e instanceof ReviewError)) throw e;
+      error = e.message;
+    }
+  }
+
+  const final: Review = review ?? {
+    verdict: "ask_human",
+    summary: "reviewer output unreadable",
+    prompt_issues: [],
+    plan_issues: [],
+    findings: [],
+    previous: [],
+  };
+  if (final.verdict === "fix" && (final.prompt_issues.length > 0 || final.plan_issues.length > 0)) final.verdict = "replan";
+
+  await writeFile(outputFile, JSON.stringify(final, null, 2) + "\n");
+  await writeFile(join(ctx.runDir, `round-${round}.md`), renderRound(final, round));
+  return final;
+}
+
+const SECTIONS: Array<[Finding["severity"], string]> = [
+  ["must_fix", "Must fix"],
+  ["should_fix", "Should fix"],
+  ["optional", "Optional"],
+];
+
+/** One line: whitespace collapsed. */
+function oneLine(s: string): string {
+  return s.replace(/\s+/g, " ").trim();
+}
+
+function cell(s: string): string {
+  return oneLine(s).replaceAll("|", "\\|");
+}
+
+/** A one-line paragraph or bullet text that cannot start a heading, quote, list, fence or ordered item. */
+function plain(s: string): string {
+  return oneLine(s).replace(/^(?:([#>*+~`-])|(\d+)([.)]))/, (_m, c: string | undefined, d: string | undefined, dot: string | undefined) =>
+    c ? `\\${c}` : `${d}\\${dot}`,
+  );
+}
+
+const FENCE_LINE = /^\s*(?:`{3,}|~{3,})/m;
+
+/**
+ * A bullet whose text is kept verbatim. One plain line stays inline. Anything longer goes in a block
+ * under the bullet; when it holds a fence line the block is wrapped in a backtick fence longer than any
+ * backtick run inside, so fences in the text stay balanced and cannot escape. Otherwise it is an indented block.
+ */
+function field(label: string, text: string): string {
+  const t = text.replace(/\r\n?/g, "\n").replace(/\s+$/, "");
+  if (!t.includes("\n") && !FENCE_LINE.test(t)) return `- ${label} ${plain(t)}`;
+  const lines = t.split("\n");
+  if (!FENCE_LINE.test(t)) return [`- ${label}`, "", ...lines.map((l) => (l ? `      ${l}` : ""))].join("\n");
+  const longest = Math.max(0, ...(t.match(/`+/g) ?? []).map((r) => r.length));
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return [`- ${label}`, "", `  ${fence}`, ...lines.map((l) => `  ${l}`), `  ${fence}`].join("\n");
+}
+
+function noteFor(f: Finding): string {
+  if (f.unverified) return ` (unverified${f.verify_note ? `: ${oneLine(f.verify_note)}` : ""})`;
+  return f.verify_note ? ` (${oneLine(f.verify_note)})` : "";
+}
+
+export function renderFinding(f: Finding): string {
+  return [
+    `### ${oneLine(f.id)} ${oneLine(f.title)}${noteFor(f)}`,
+    "",
+    `- Where: ${plain(f.where)}`,
+    field("Problem:", f.problem),
+    field("Why it matters:", f.why),
+    field("Fix:", f.fix),
+    ...(f.check ? [field("Check:", f.check)] : []),
+  ].join("\n");
+}
+
+export function renderRound(r: Review, round: number): string {
+  const out: string[] = [`# Review round ${round}`, plain(r.summary)];
+  if (r.previous.length > 0) {
+    out.push(["## Previous round", "", "| ID | Status |", "| --- | --- |", ...r.previous.map((p) => `| ${cell(p.id)} | ${cell(p.status)} |`)].join("\n"));
+  }
+  for (const [sev, title] of SECTIONS) {
+    const list = r.findings.filter((f) => f.severity === sev);
+    if (list.length === 0 && sev !== "must_fix") continue;
+    out.push(`## ${title}`);
+    out.push(list.length === 0 ? "None." : list.map(renderFinding).join("\n\n"));
+  }
+  if (r.prompt_issues.length > 0) out.push(["## Prompt issues", "", ...r.prompt_issues.map((s) => `- ${plain(s)}`)].join("\n"));
+  if (r.plan_issues.length > 0) out.push(["## Plan issues", "", ...r.plan_issues.map((s) => `- ${plain(s)}`)].join("\n"));
+  return out.join("\n\n") + "\n";
+}

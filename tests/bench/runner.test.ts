@@ -1,0 +1,157 @@
+import { existsSync } from "node:fs";
+import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { execa } from "execa";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { FakeAgent, type FakeStep } from "../../src/agents/fake.js";
+import type { AgentTask } from "../../src/agents/types.js";
+import { runOne } from "../../src/bench/runner.js";
+import type { BenchTask } from "../../src/bench/tasks.js";
+import { makeRepo } from "../helpers/repo.js";
+
+const PLAN = "## Goal\nWrite it.\n\n## Files\n- `out.txt`\n\n## Steps\n1. Write out.txt\n\n## Acceptance checks\n- `true`\n\n## Difficulty\neasy\n";
+const review = (verdict: string): FakeStep => ({ output: JSON.stringify({ verdict, summary: "s", findings: [] }) });
+
+let repo: Awaited<ReturnType<typeof makeRepo>>;
+let root: string;
+let benchDir: string;
+let cfg: string;
+const git = async (...a: string[]) => (await execa("git", a, { cwd: root })).stdout;
+const snap = async () => [
+  await git("status", "--porcelain"), await git("rev-parse", "HEAD"),
+  await git("for-each-ref", "refs/heads", "refs/tags"), await git("diff", "--cached"),
+];
+const agents = (impl: FakeStep[], verdict = "accept") => ({
+  planner: new FakeAgent([{ output: PLAN }]),
+  implementer: new FakeAgent(impl),
+  reviewer: new FakeAgent([review(verdict)]),
+  escalation: null,
+});
+const task = (check: string, extra: Partial<BenchTask> = {}): BenchTask => ({ name: "t1", dir: root, prompt: "write out.txt", check, timeout_s: 30, ...extra });
+
+beforeEach(async () => {
+  repo = await makeRepo();
+  root = repo.root;
+  benchDir = join(root, ".pairloop", "bench", "b1");
+  cfg = join(root, "cfg-a.yaml");
+  await writeFile(cfg, [
+    "version: 1", "roles:", "  planner: { agent: claude-code }", "  implementer: { agent: codex }",
+    "  reviewer: { agent: claude-code }", "  escalation: none",
+    "loop: { max_fix_rounds: 1, difficulty_gate: true, verify_findings: false }", "",
+  ].join("\n"));
+  await git("add", "-A");
+  await git("commit", "-q", "-m", "cfg");
+});
+afterEach(() => repo.cleanup());
+
+/** An implementer that, like a run with helper mode, leaves helper entries in the run's log. */
+class HelperLoggingAgent extends FakeAgent {
+  override async run(task: AgentTask) {
+    const line = (o: object) => JSON.stringify(o) + "\n";
+    await appendFile(join(task.runDir, "log.jsonl"), line({ role: "helper", agent: "m", step: "build", exit: 0, note: "read_file" }) + line({ role: "helper", agent: "m", step: "build", exit: 1, note: "ask" }));
+    return super.run(task);
+  }
+}
+
+/** Logs helper entries, then breaks the run folder so the loop can no longer record its own failure and runLoop itself rejects. */
+class ThrowingAgent extends FakeAgent {
+  override async run(task: AgentTask): Promise<never> {
+    await appendFile(join(task.runDir, "log.jsonl"), JSON.stringify({ role: "helper", agent: "m", step: "build", exit: 0, cost_usd: 0.25 }) + "\n");
+    await rm(join(task.runDir, "status.json"), { force: true });
+    await mkdir(join(task.runDir, "status.json"));
+    await writeFile(join(task.runDir, "status.json", "x"), "x");
+    throw new Error("planner died");
+  }
+}
+
+describe("bench runner", () => {
+  it("runner: helper calls and cost are read from the log when the loop throws", async () => {
+    const r = await runOne(root, benchDir, cfg, task("true"), 1, {
+      agents: { ...agents([]), planner: new ThrowingAgent([]), implementer: new FakeAgent([]) },
+    });
+    expect(r.error).toBeDefined();
+    expect(r.helperCalls).toBe(1);
+    expect(r.costUsd).toBeCloseTo(0.25);
+  });
+
+  it("runner: helper entries in the run's log are counted", async () => {
+    const r = await runOne(root, benchDir, cfg, task("test -f out.txt"), 1, {
+      agents: { ...agents([]), implementer: new HelperLoggingAgent([{ write: { "out.txt": "hi" } }]) },
+    });
+    expect(r.helperCalls).toBe(2);
+    const none = await runOne(root, benchDir, cfg, task("test -f out.txt"), 2, { agents: agents([{ write: { "out.txt": "hi" } }]) });
+    expect(none.helperCalls).toBe(0);
+  });
+
+  it("runner: a run folder that was already in HEAD is not mistaken for the loop's when it throws early", async () => {
+    const old = join(root, ".pairloop", "runs", "old-run");
+    await mkdir(old, { recursive: true });
+    await writeFile(join(old, "log.jsonl"), JSON.stringify({ role: "helper", cost_usd: 9 }) + "\n");
+    await git("add", "-f", ".pairloop/runs/old-run/log.jsonl");
+    await writeFile(cfg, "version: [unclosed\n");
+    await git("add", "-A");
+    await git("commit", "-q", "-m", "seed");
+    const r = await runOne(root, benchDir, cfg, task("true"), 1, { agents: agents([]) });
+    expect(r.error).toBeDefined();
+    expect(r.helperCalls).toBe(0);
+    expect(r.costUsd).toBeNull();
+  });
+
+  it("runner: check runs inside the worktree, not the user's tree", async () => {
+    const r = await runOne(root, benchDir, cfg, task("pwd > where.txt && cat where.txt && test -f out.txt"), 1, {
+      agents: agents([{ write: { "out.txt": "hi" } }]),
+    });
+    expect(r).toMatchObject({ config: "cfg-a", task: "t1", repeat: 1, exitCode: 0, passed: true, rounds: 1 });
+    expect(r.error).toBeUndefined();
+    expect(existsSync(join(root, "where.txt"))).toBe(false);
+    expect(existsSync(join(root, "out.txt"))).toBe(false);
+    expect(existsSync(join(benchDir, "wt-1"))).toBe(false);
+    // the run folder survives the worktree
+    expect(existsSync(join(benchDir, "runs", "cfg-a", "t1", "1", "status.json"))).toBe(true);
+    expect(r.runId).not.toBe("");
+  });
+
+  it("runner: the check's cwd is under the bench worktree path", async () => {
+    const r = await runOne(root, benchDir, cfg, task("pwd > $PWD/../cwd.txt; test -f out.txt"), 1, { agents: agents([{ write: { "out.txt": "hi" } }]) });
+    expect(r.passed).toBe(true);
+    const where = (await readFile(join(benchDir, "cwd.txt"), "utf8")).trim();
+    expect(where).toMatch(/\.pairloop[\\/]bench[\\/]b1[\\/]wt-\d+$/);
+  });
+
+  it("runner: user tree, index and HEAD unchanged after a bench run", async () => {
+    await mkdir(join(root, ".pairloop", "rules"), { recursive: true });
+    await writeFile(join(root, ".pairloop", "rules", "x.md"), "rule");
+    const before = await snap();
+    await runOne(root, benchDir, cfg, task("test -f out.txt"), 1, { agents: agents([{ write: { "out.txt": "hi" } }]) });
+    expect(await snap()).toEqual(before);
+    expect(await git("worktree", "list")).not.toContain("wt-");
+  });
+
+  it("runner: passed reflects the check exit code, not the loop's verdict", async () => {
+    const accepted = await runOne(root, benchDir, cfg, task("test -f never.txt"), 1, { agents: agents([{ write: { "out.txt": "hi" } }]) });
+    expect(accepted).toMatchObject({ exitCode: 0, passed: false });
+    const stopped = await runOne(root, benchDir, cfg, task("test -f out.txt"), 2, {
+      agents: { planner: new FakeAgent([{ output: PLAN }]), implementer: new FakeAgent([{ write: { "out.txt": "hi" } }]), reviewer: new FakeAgent([{ exitCode: 1 }, { exitCode: 1 }, { exitCode: 1 }]), escalation: null },
+    });
+    expect(stopped.exitCode).not.toBe(0);
+    expect(stopped.passed).toBe(true);
+  });
+
+  it("runner: a timed-out check does not pass", async () => {
+    const r = await runOne(root, benchDir, cfg, task("sleep 5", { timeout_s: 0.3 }), 1, { agents: agents([{ write: { "out.txt": "hi" } }]) });
+    expect(r.passed).toBe(false);
+    expect(r.error).toMatch(/timed out/);
+  });
+
+  it("runner: run folders do not collide and odd names are refused", async () => {
+    const mk = async (name: string) => { const f = join(root, `${name}.yaml`); await writeFile(f, await readFile(cfg, "utf8")); return f; };
+    const a = await runOne(root, benchDir, await mk("a"), task("true", { name: "b-c" }), 1, { agents: agents([{ write: { "out.txt": "1" } }]) });
+    const b = await runOne(root, benchDir, await mk("a-b"), task("true", { name: "c" }), 1, { agents: agents([{ write: { "out.txt": "1" } }]) });
+    expect(existsSync(join(benchDir, "runs", "a", "b-c", "1", "status.json"))).toBe(true);
+    expect(existsSync(join(benchDir, "runs", "a-b", "c", "1", "status.json"))).toBe(true);
+    expect(a.runId).not.toBe(b.runId);
+    for (const name of ["x/y", "x\\y", ".."]) {
+      await expect(runOne(root, benchDir, cfg, task("true", { name }), 1, {})).rejects.toThrow(/may not contain/);
+    }
+  });
+});

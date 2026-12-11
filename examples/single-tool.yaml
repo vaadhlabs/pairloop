@@ -1,0 +1,9 @@
+# One tool in every role. The smallest setup that works.
+version: 1
+roles:
+  planner: { agent: claude-code }
+  implementer: { agent: claude-code }
+  reviewer: { agent: claude-code }
+  escalation: none
+tests:
+  command: "npm test"

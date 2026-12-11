@@ -1,0 +1,44 @@
+import type { RoleName } from "../config/schema.js";
+
+export type AgentTask = {
+  role: RoleName;
+  mode: "read_only" | "edit";
+  cwd: string;
+  runDir: string;
+  promptFile: string;
+  systemText: string;
+  outputFile?: string;
+  model?: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  allowedPaths?: string[];
+  /** An MCP config file the agent should load (helper mode). Ignored by agents that can't take one. */
+  mcpConfigPath?: string;
+  /**
+   * Set on every task of a workspace run: its members. `cwd` holds one tree per member, named after it, and is not a
+   * repo itself. Paths the agent is given or writes start with the member's name, and only files visible in a member
+   * may be read or written.
+   */
+  members?: ReadonlyArray<{ name: string; tree: string; links?: readonly string[] }>;
+  /** Set by the command agent for a workspace run: the Read rules for the folders the agent may read (claude-code passes them as --allowedTools). */
+  readRoots?: { rules: string[] };
+};
+
+export type AgentResult = {
+  ok: boolean;
+  exitCode: number | null;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+  output?: string;
+  costUsd?: number | null;
+  durationMs: number;
+  error?: string;
+};
+
+export interface Agent {
+  name: string;
+  run(task: AgentTask): Promise<AgentResult>;
+  /** True when the agent is handed the output file's path and writes its answer there itself. */
+  writesOutput?(mode: AgentTask["mode"]): boolean;
+}

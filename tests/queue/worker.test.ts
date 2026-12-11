@@ -1,0 +1,313 @@
+import { existsSync } from "node:fs";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { execa } from "execa";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { FakeAgent } from "../../src/agents/fake.js";
+import { removeLiveWorktreesSync } from "../../src/git/git.js";
+import { addQueued, claimQueued, listQueued, markRunning, removeQueued } from "../../src/queue/store.js";
+import { workQueue } from "../../src/queue/worker.js";
+import { RunRefused } from "../../src/run/refused.js";
+import { createRun, readStatus, writeStatus, type Status } from "../../src/run/store.js";
+import { PLAN, writeConfig } from "../commands/helpers.js";
+import { agents, barrier, deferred } from "./helpers.js";
+import { makeRepo } from "../helpers/repo.js";
+
+let repo: Awaited<ReturnType<typeof makeRepo>>;
+let root: string;
+let logs: string[];
+const log = (m: string) => void logs.push(m);
+
+beforeEach(async () => {
+  repo = await makeRepo();
+  root = repo.root;
+  logs = [];
+  await writeConfig(root);
+});
+
+afterEach(async () => {
+  removeLiveWorktreesSync();
+  // no worker or run lock outlives the worker
+  expect(existsSync(join(root, ".pairloop", "queue", "worker.lock"))).toBe(false);
+  expect(await readdir(join(root, ".pairloop", "locks")).catch(() => [] as string[])).toEqual([]);
+  expect(existsSync(join(root, ".pairloop", "lock"))).toBe(false);
+  await repo.cleanup();
+});
+
+/** Resolves once `test` holds, checking every 20 ms; fails after 15 s. */
+async function until(test: () => boolean): Promise<void> {
+  const end = Date.now() + 15_000;
+  while (!test()) {
+    if (Date.now() > end) throw new Error("condition never held");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+const locks = async () => (await readdir(join(root, ".pairloop", "locks")).catch(() => [] as string[])).filter((n) => !n.includes("."));
+const runIds = async () => (await readdir(join(root, ".pairloop", "runs")).catch(() => [] as string[])).sort();
+const states = async () => Promise.all((await runIds()).map(async (id) => (await readStatus(join(root, ".pairloop", "runs", id))).state));
+const refs = async (id: string) => (await execa("git", ["for-each-ref", "--format=%(refname)", `refs/pairloop/${id}/`], { cwd: root })).stdout.split("\n").filter(Boolean);
+
+describe("queue worker", () => {
+  it("worker: two items with max 2 run at once (both started before either ends) and both finish", async () => {
+    await addQueued(root, "write the first file");
+    await addQueued(root, "write the second file");
+    const both = barrier(2);
+    let ended = 0;
+    let endedBeforeBoth = false;
+    const code = await workQueue(root, {
+      log,
+      agents: agents(async (_t, role) => {
+        if (role === "planner") {
+          if (ended > 0) endedBeforeBoth = true;
+          await both.arrive();
+        }
+        if (role === "reviewer") ended++;
+      }),
+    });
+    expect(both.reached).toBe(true);
+    expect(endedBeforeBoth).toBe(false);
+    expect(code).toBe(0);
+    expect(await states()).toEqual(["accepted", "accepted"]);
+    expect(await listQueued(root)).toEqual([]);
+    expect(logs.join("\n")).toMatch(/Queue done: 2 runs, 2 accepted\./);
+  });
+
+  it("worker: three items with max 2 never run three at once", async () => {
+    for (const p of ["write file one", "write file two", "write file three"]) await addQueued(root, p);
+    let most = 0;
+    const code = await workQueue(root, {
+      log,
+      agents: agents(async () => {
+        most = Math.max(most, (await locks()).length);
+        await new Promise((r) => setTimeout(r, 150));
+        most = Math.max(most, (await locks()).length);
+      }),
+    });
+    expect(code).toBe(0);
+    expect(most).toBe(2);
+    expect(await states()).toEqual(["accepted", "accepted", "accepted"]);
+    expect(await listQueued(root)).toEqual([]);
+  });
+
+  it("worker: separate locks, snapshot refs and logs per run", async () => {
+    await addQueued(root, "write the first file");
+    await addQueued(root, "write the second file");
+    const both = barrier(2);
+    let held: string[] = [];
+    const lockOwners: number[] = [];
+    const code = await workQueue(root, {
+      log,
+      agents: agents(async (_t, role) => {
+        if (role !== "planner") return;
+        await both.arrive();
+        held = await locks();
+        for (const l of held) lockOwners.push((JSON.parse(await readFile(join(root, ".pairloop", "locks", l), "utf8")) as { pid: number }).pid);
+      }),
+    });
+    expect(code).toBe(0);
+    const ids = await runIds();
+    expect(ids).toHaveLength(2);
+    // while both planned, each held its own lock
+    expect([...held].sort()).toEqual(ids);
+    expect(lockOwners.every((p) => p === process.pid)).toBe(true);
+    for (const id of ids) {
+      expect(await refs(id)).toContain(`refs/pairloop/${id}/start`);
+      expect((await readFile(join(root, ".pairloop", "runs", id, "log.jsonl"), "utf8")).trim().split("\n").length).toBeGreaterThanOrEqual(3);
+      expect(await readFile(join(root, ".pairloop", "worktrees", id, "out.txt"), "utf8")).toBe("hello\n");
+      // every line of a run carries its short id
+      const tag = `[${id.slice(-4)}]`;
+      expect(logs.some((l) => l.startsWith(`${tag} started ${id}`))).toBe(true);
+      expect(logs.some((l) => l.startsWith(`${tag} [plan]`) || l.startsWith(`${tag} [worktree]`))).toBe(true);
+    }
+    expect(existsSync(join(root, "out.txt"))).toBe(false);
+  });
+
+  it("worker: a second worker is refused", async () => {
+    await addQueued(root, "write the first file");
+    const entered = deferred();
+    const go = deferred();
+    const first = workQueue(root, {
+      log,
+      agents: agents(async (_t, role) => {
+        if (role !== "planner") return;
+        entered.resolve();
+        await go.promise;
+      }),
+    });
+    await entered.promise;
+    await expect(workQueue(root, { log })).rejects.toBeInstanceOf(RunRefused);
+    await expect(workQueue(root, { log })).rejects.toThrow(/another queue worker/);
+    go.resolve();
+    expect(await first).toBe(0);
+  });
+
+  it("worker: abort ends running runs interrupted, releases locks, keeps worktrees, leaves waiting items queued", async () => {
+    for (const p of ["write file one", "write file two", "write file three"]) await addQueued(root, p);
+    const third = (await listQueued(root))[2]!;
+    const ac = new AbortController();
+    const both = barrier(2);
+    const code = await workQueue(root, {
+      log,
+      signal: ac.signal,
+      agents: agents(
+        async (_t, role) => {
+          if (role !== "planner") return;
+          await both.arrive();
+          ac.abort();
+        },
+        { output: PLAN, delayMs: 60_000 },
+      ),
+    });
+    expect(code).toBe(1);
+    const ids = await runIds();
+    expect(ids).toHaveLength(2);
+    expect(await states()).toEqual(["interrupted", "interrupted"]);
+    for (const id of ids) expect(existsSync(join(root, ".pairloop", "worktrees", id))).toBe(true);
+    expect(await locks()).toEqual([]);
+    const left = await listQueued(root);
+    expect(left.map((i) => [i.id, i.state])).toEqual([[third.id, "waiting"]]);
+    expect(logs.join("\n")).toMatch(/Queue stopped: 2 runs, 2 interrupted; 1 item still waiting\./);
+  });
+
+  it("worker: a failed run doesn't stop the others", async () => {
+    await addQueued(root, "explode during planning please");
+    await addQueued(root, "write the second file");
+    await addQueued(root, "write the third file");
+    const code = await workQueue(root, {
+      log,
+      agents: agents((_t, role, prompt) => {
+        if (role === "planner" && prompt.includes("explode")) throw new Error("boom");
+      }),
+    });
+    expect(code).toBe(1);
+    expect((await states()).sort()).toEqual(["accepted", "accepted", "error"]);
+    expect(await listQueued(root)).toEqual([]);
+  });
+
+  it("worker: a stopped run makes the exit code 3", async () => {
+    await addQueued(root, "write the first file");
+    const ask = JSON.stringify({ verdict: "ask_human", summary: "needs a decision", findings: [] });
+    const a = agents();
+    a.reviewer = { name: "fake", run: (task) => new FakeAgent([{ output: ask }]).run(task) };
+    expect(await workQueue(root, { log, agents: a })).toBe(3);
+    expect(await states()).toEqual(["stopped"]);
+  });
+
+  it("worker: a bad file in the queue is skipped with one note; the good items run", async () => {
+    await addQueued(root, "write the first file");
+    await writeFile(join(root, ".pairloop", "queue", "20261211-000000-0bad.json"), "{not json");
+    await addQueued(root, "write the second file");
+    const skipped: string[] = [];
+    expect((await listQueued(root, { onSkip: (n) => skipped.push(n) })).map((i) => i.prompt)).toEqual(["write the first file", "write the second file"]);
+    expect(skipped).toEqual(["20261211-000000-0bad.json"]);
+    expect(await workQueue(root, { log, agents: agents() })).toBe(0);
+    expect(await states()).toEqual(["accepted", "accepted"]);
+    expect(logs.filter((l) => l.startsWith("queue: skipped .pairloop/queue/20261211-000000-0bad.json:"))).toHaveLength(1);
+    // the bad file is left for the user to look at
+    expect(existsSync(join(root, ".pairloop", "queue", "20261211-000000-0bad.json"))).toBe(true);
+  });
+
+  it("worker: while it waits for a slot the items stay waiting and removable; abort then ends it with nothing started", async () => {
+    await writeConfig(root, "parallel: { max: 1 }");
+    await mkdir(join(root, ".pairloop", "locks"), { recursive: true });
+    const other = join(root, ".pairloop", "locks", "20261211-000000-ffff");
+    await writeFile(other, JSON.stringify({ pid: process.pid, runId: "20261211-000000-ffff" }));
+    const a = await addQueued(root, "write the first file");
+    const b = await addQueued(root, "write the second file");
+    const ac = new AbortController();
+    const work = workQueue(root, { log, signal: ac.signal, agents: agents() });
+    await until(() => logs.some((l) => l === "queue: waiting for a free slot: 1 other worktree run is running (parallel.max is 1): 20261211-000000-ffff"));
+    expect((await listQueued(root)).map((i) => [i.id, i.state])).toEqual([
+      [a.id, "waiting"],
+      [b.id, "waiting"],
+    ]);
+    expect(await removeQueued(root, a.id)).toBe(true);
+    ac.abort();
+    expect(await work).toBe(1);
+    expect(await runIds()).toEqual([]);
+    expect((await listQueued(root)).map((i) => [i.id, i.state])).toEqual([[b.id, "waiting"]]);
+    expect(logs.at(-1)).toBe("Queue stopped before any run began; 1 item still waiting.");
+    await rm(other);
+  });
+
+  it("worker: an item whose setup fails goes back to waiting and this worker skips it", async () => {
+    await writeConfig(root, 'worktree: { setup: "node -e \\"process.exit(3)\\"" }');
+    const item = await addQueued(root, "write the first file");
+    expect(await workQueue(root, { log, agents: agents() })).toBe(1);
+    expect((await listQueued(root)).map((i) => [i.id, i.state, i.run_id])).toEqual([[item.id, "waiting", undefined]]);
+    expect(await runIds()).toEqual([]);
+    expect(await readdir(join(root, ".pairloop", "worktrees")).catch(() => [])).toEqual([]);
+    const text = logs.join("\n");
+    expect(text).toMatch(new RegExp(`could not start: worktree.setup exited with 3; ${item.id} stays in the queue`));
+    expect(text).toMatch(/Queue done: 1 run, 1 not started; 1 item still waiting\./);
+  });
+
+  it("worker: an empty queue exits 0 at once", async () => {
+    expect(await workQueue(root, { log })).toBe(0);
+    expect(logs).toContain("The queue is empty.");
+  });
+
+  it("worker: another process's worktree runs filling parallel.max make an item wait, then it runs", async () => {
+    // a live worktree run from elsewhere (this pid is alive): with max 2 there is room for one of ours
+    await mkdir(join(root, ".pairloop", "locks"), { recursive: true });
+    const other = join(root, ".pairloop", "locks", "20261211-000000-ffff");
+    await writeFile(other, JSON.stringify({ pid: process.pid, runId: "20261211-000000-ffff" }));
+    await addQueued(root, "write the first file");
+    await addQueued(root, "write the second file");
+    const waited = new Promise<void>((resolve) => {
+      const t = setInterval(() => {
+        if (logs.some((l) => /waiting for a free slot: \d other worktree runs? (is|are) running \(parallel\.max is 2\): .*20261211-000000-ffff/.test(l))) {
+          clearInterval(t);
+          resolve();
+        }
+      }, 20);
+    });
+    const work = workQueue(root, { log, agents: agents() });
+    await waited;
+    await rm(other);
+    expect(await work).toBe(0);
+    expect(await states()).toEqual(["accepted", "accepted"]);
+  }, 20_000);
+
+  it("worker: items left running by a dead worker: a recorded run leaves the queue, an unstarted one waits again", async () => {
+    // no live lock and no run folder: claimed, then the worker died before the run began
+    const unstarted = await addQueued(root, "write the first file");
+    await claimQueued(root, unstarted);
+    await markRunning(root, unstarted, "20261211-000000-aaaa");
+    // a recorded run: resumable, so the prompt must not run twice
+    const ran = await addQueued(root, "write the second file");
+    await claimQueued(root, ran);
+    await markRunning(root, ran, "20261211-000000-bbbb");
+    const { dir } = await createRun(root, ran.prompt, "20261211-000000-bbbb");
+    const status: Status = {
+      id: "20261211-000000-bbbb", prompt: ran.prompt, state: "running", step: "plan", round: 0, replans: 0, verdicts: [],
+      snapshots: {}, started_at: "2026-12-11T00:00:00Z", updated_at: "2026-12-11T00:00:00Z", base_ref: "",
+    };
+    await writeStatus(dir, status);
+
+    const code = await workQueue(root, { log, agents: agents() });
+    expect(code).toBe(0);
+    expect(await listQueued(root)).toEqual([]);
+    const text = logs.join("\n");
+    expect(text).toMatch(new RegExp(`${ran.id} ran as 20261211-000000-bbbb.*pairloop resume 20261211-000000-bbbb`));
+    expect(text).toMatch(new RegExp(`${unstarted.id} was claimed by a worker that stopped before its run began; it waits again`));
+    // the unstarted prompt ran now; the recorded one was left for resume
+    const ids = await runIds();
+    expect(ids).toHaveLength(2);
+    expect((await readStatus(join(root, ".pairloop", "runs", "20261211-000000-bbbb"))).state).toBe("running");
+  });
+
+  it("worker: an item still running under a live lock is left alone", async () => {
+    const item = await addQueued(root, "write the first file");
+    await claimQueued(root, item);
+    await markRunning(root, item, "20261211-000000-cccc");
+    await mkdir(join(root, ".pairloop", "locks"), { recursive: true });
+    const lock = join(root, ".pairloop", "locks", "20261211-000000-cccc");
+    await writeFile(lock, JSON.stringify({ pid: process.pid, runId: "20261211-000000-cccc" }));
+    expect(await workQueue(root, { log, agents: agents() })).toBe(0);
+    expect((await listQueued(root)).map((i) => [i.id, i.state, i.run_id])).toEqual([[item.id, "running", "20261211-000000-cccc"]]);
+    expect(logs.join("\n")).toMatch(/is still running as 20261211-000000-cccc; left as it is/);
+    await rm(lock);
+  });
+});
