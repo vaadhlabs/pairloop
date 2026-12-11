@@ -121,13 +121,16 @@ A role entry is `{ agent, model?, endpoint?, api_key_env?, timeout_s?, extra_arg
       "check": "npx vitest run src/budget.test.ts -t 'nan spent'"
     }
   ],
+  "notes": [ { "title": "Install dependencies", "detail": "Run pnpm install at the repo root; three packages have no node_modules." } ],
   "previous": [ { "id": "R0.1", "status": "fixed" } ]
 }
 ```
 
 `severity` is `must_fix`, `should_fix` or `optional`. `status` is `fixed`, `partly_fixed`, `not_fixed` or `worse`. Prompt or plan issues with a `fix` verdict are not sent to the implementer; they turn the verdict into `replan` or `ask_human`.
 
-`round-<n>.md` renders this as: summary, previous-round status table, Must fix, Should fix, Optional, each finding with Where / Problem / Why it matters / Fix / Check.
+`notes` (optional) are for the person, not the implementer: problems that were there before the change, or that need something outside the paths the implementer may write (installing packages, other files, the environment). The review prompt lists those paths, says the implementer can't run commands or install packages, and shows the test result from before the change when there is one. Notes never go into a fix or escalation prompt; the run gathers them, once per title, and prints them at its end under `Notes for you:`. When the tests failed before the change (a run started with `--allow-failing-tests`), a must-fix whose check is the test command itself can't show the change broke anything, so it is moved to the notes before checks run and starts no fix round.
+
+`round-<n>.md` renders this as: summary, previous-round status table, Must fix, Should fix, Optional, each finding with Where / Problem / Why it matters / Fix / Check, then prompt and plan issues and the notes for you.
 
 ## Rules
 

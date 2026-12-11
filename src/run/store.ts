@@ -45,6 +45,8 @@ export type Status = {
    * from before 0.1.2, or when there was nothing to run.
    */
   baseline?: TestCounts;
+  /** What the reviews left for the person rather than the implementer, by title; printed at the end of the run. */
+  notes?: Array<{ title: string; detail: string }>;
   /** A new run that hasn't checked its tests on the unchanged tree yet; its next step does that first. */
   baseline_due?: true;
   /** The run carries on when the tests fail before any change (--allow-failing-tests); the tests then never gate. */

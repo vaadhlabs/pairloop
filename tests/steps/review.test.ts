@@ -191,6 +191,44 @@ describe("review", () => {
     expect(p).toContain("[diff cut at 4000 of 4500 lines]");
   });
 
+  it("review: the prompt says what the implementer may write and can't do, and that the rest goes in notes", async () => {
+    const files = { ...plan, files: ["src/a.ts", "README.md"] };
+    await runReviewer(ctx(new FakeAgent([{ output: JSON.stringify(review({ verdict: "accept", findings: [] })) }])), 1, { plan: files, diff: "", tests });
+    const said = await readFile(join(runDir, "review-prompt-1.md"), "utf8");
+    expect(said).toContain("## What the implementer can change\n\nThe implementer may write only these paths, and can't run commands or install packages:\n\n- `src/a.ts`\n- `README.md`");
+    expect(said).toContain(
+      "Problems that were there before the change, or that need something outside those paths (installing packages, editing files the implementer may not write, the environment), go under `notes` for the person, never in `findings` as must-fix.",
+    );
+    expect(said).toContain('"notes": [\n    {\n      "title": "short title",');
+    // without a check before the change there is nothing to say about one
+    expect(said).not.toContain("## Tests before the change");
+    expect(said).not.toContain("already failed before the change");
+  });
+
+  it("review: with tests that failed before the change, the reviewer sees both outputs and is told what that means", async () => {
+    const baseline: TestResult = { ran: true, exitCode: 1, passed: null, failed: null, timedOut: false, outputTail: "sh: vitest: command not found" };
+    const red = { ...tests, exitCode: 1, outputTail: "AFTER-TAIL" };
+    await runReviewer(ctx(new FakeAgent([{ output: JSON.stringify(review({ verdict: "accept", findings: [] })) }])), 1, { plan, diff: "", tests: red, baseline });
+    const said = await readFile(join(runDir, "review-prompt-1.md"), "utf8");
+    const after = said.indexOf("AFTER-TAIL");
+    const before = said.indexOf("## Tests before the change\n\nran: true, passed: unknown, failed: unknown, exit code: 1, timed out: false");
+    expect(after).toBeGreaterThan(0);
+    expect(before).toBeGreaterThan(after);
+    expect(said.indexOf("sh: vitest: command not found")).toBeGreaterThan(before);
+    expect(said).toContain("The tests already failed before the change (above), so failing tests alone don't show the change broke something");
+    expect(said).toContain("needs a `check` that runs that test alone, not the whole test command.");
+  });
+
+  it("review: notes are kept, rendered last for the person, and an old findings file without them still reads", async () => {
+    const notes = [{ title: "Install dependencies", detail: "Run pnpm install at the repo root." }];
+    const r = await runReviewer(ctx(new FakeAgent([{ output: JSON.stringify(review({ notes })) }])), 1, { plan, diff: "", tests });
+    expect(r.notes).toEqual(notes);
+    const md = await readFile(join(runDir, "round-1.md"), "utf8");
+    expect(md.trimEnd().endsWith("## Notes for you\n\n- Install dependencies: Run pnpm install at the repo root.")).toBe(true);
+    expect(parseReview(JSON.stringify({ verdict: "accept", summary: "ok", findings: [] })).notes).toEqual([]);
+    expect(renderRound({ ...review(), notes: undefined } as unknown as Review, 1)).not.toContain("Notes for you");
+  });
+
   it("review: the prompt asks for only the JSON as the reply, with no output-file talk", async () => {
     await runReviewer(ctx(new FakeAgent([{ output: JSON.stringify(review({ verdict: "accept", findings: [] })) }])), 1, { plan, diff: "", tests });
     const said = await readFile(join(runDir, "review-prompt-1.md"), "utf8");

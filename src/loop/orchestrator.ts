@@ -17,11 +17,11 @@ import { RUN_ID, acquireLock, acquireLockIn, createRun, lockFile, lockFileIn, ne
 import { startWorkspaceRun, treeGoneMessage, unusedRunId } from "../run/workspace-run.js";
 import { runBuild, runEscalation, runFix } from "../steps/build.js";
 import { PlanError, runPlanner, type Plan, type StepContext } from "../steps/plan.js";
-import { ReviewError, runReviewer, type Review } from "../steps/review.js";
+import { noteText, ReviewError, runReviewer, type Review } from "../steps/review.js";
 import { AgentFailure, agentFailure } from "../steps/output.js";
 import { stuckSignals } from "../steps/stuck.js";
 import { runTests } from "../steps/tests.js";
-import { baselineFailure, runBaseline, testCounts, testsFailed } from "../steps/baseline.js";
+import { baselineFailure, runBaseline, testCounts, testsFailed, testsFailedBeforeNotes } from "../steps/baseline.js";
 import { loadPlan, readReview, readReviewIfAny, testResult } from "./files.js";
 import { bestRoundMessage, filesChangedText, nextLines, patchFiles, summaryLines, workspaceLines, worktreeLines, writeResultPatches } from "./finish.js";
 import { Aborted, assertMembersUnmoved, headState, readOnly, requireGreenTests, Stop, unverifiedOf, verifyOrRestore, type TreeOpts } from "./guard.js";
@@ -464,6 +464,7 @@ async function end(run: Run, state: Status["state"], exitCode: LoopResult["exitC
     const last = status.last_review_round ? await readReview(run.dir, status.last_review_round) : null;
     for (const line of await summaryLines(run.dir, status, last)) run.log(line);
   }
+  if (status.notes?.length) for (const line of ["Notes for you:", ...status.notes.map((n) => `- ${noteText(n)}`)]) run.log(line);
   for (const line of files) run.log(line);
   // a worktree run's next step comes last, after handBack says where its work is
   if (!run.worktree) for (const line of nextLines(status)) run.log(line);
@@ -580,17 +581,22 @@ async function reviewStep(run: Run, final: boolean): Promise<Step> {
   const plan = await loadPlan(run.dir);
   const diff = await diffAt(run, "start");
   const tests = await testResult(run.dir, rec);
+  const baseline = status.baseline ? await testResult(run.dir, { round: 0, label: "baseline", tests: status.baseline }) : undefined;
   const previous = await previousReview(run);
 
   run.log(`[${final ? "final review" : "review"}] ${agentName(run, "reviewer")}`);
   let review: Review;
   try {
-    review = await readOnly(run.members, run.status.id, "reviewer", () => runReviewer(run.ctx, status.round, { plan, diff, tests, ...(previous ? { previous } : {}) }), heads(run), treeOpts(run));
+    review = await readOnly(run.members, run.status.id, "reviewer", () => runReviewer(run.ctx, status.round, { plan, diff, tests, ...(baseline ? { baseline } : {}), ...(previous ? { previous } : {}) }), heads(run), treeOpts(run));
   } catch (e) {
     if (e instanceof ReviewError && !run.signal?.aborted) throw new Stop(e.message);
     throw e;
   }
   if (run.signal?.aborted) throw new Aborted();
+  // before the checks run: a test-command check can't settle anything when the tests failed before the change
+  const before = await testsFailedBeforeNotes(run.ctx, review, status.round);
+  review = before.review;
+  for (const f of before.moved) run.log(`[${final ? "final review" : "review"}] ${f.id} ${f.title}: the tests already failed before the change, so it goes in the notes for you`);
   review = await verifyOrRestore(run.ctx, review, status.round);
   // tests that failed before the change don't gate a run started with --allow-failing-tests; the reviewer saw both
   if (!(status.allow_failing_tests && status.baseline && testsFailed(status.baseline))) review = await requireGreenTests(run.ctx, review, tests, status.round);
@@ -598,6 +604,10 @@ async function reviewStep(run: Run, final: boolean): Promise<Step> {
   if (unverified.length) status.unverified = unverified;
   else delete status.unverified;
 
+  for (const n of review.notes ?? []) {
+    const notes = (status.notes ??= []);
+    if (!notes.some((x) => x.title === n.title)) notes.push(n);
+  }
   rec.diff_sha = createHash("sha256").update(diff).digest("hex");
   status.last_review_round = status.round;
   status.verdicts.push(review.verdict);

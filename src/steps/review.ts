@@ -25,12 +25,17 @@ export type Finding = {
   verify_note?: string;
 };
 
+/** Something for the person rather than the implementer: it was there before the change, or needs what the implementer can't do. */
+export type Note = { title: string; detail: string };
+
 export type Review = {
   verdict: "accept" | "fix" | "escalate" | "replan" | "ask_human";
   summary: string;
   prompt_issues: string[];
   plan_issues: string[];
   findings: Finding[];
+  /** Never sent to the implementer; printed at the end of the run. Left out by findings files from before 0.1.2. */
+  notes?: Note[];
   previous: Array<{ id: string; status: "fixed" | "partly_fixed" | "not_fixed" | "worse" }>;
 };
 
@@ -60,6 +65,7 @@ const reviewSchema = z.object({
   prompt_issues: z.array(z.string()).default([]),
   plan_issues: z.array(z.string()).default([]),
   findings: z.array(findingSchema),
+  notes: z.array(z.object({ title: z.string(), detail: z.string().default("") })).default([]),
   previous: z.array(z.object({ id: z.string(), status: z.enum(["fixed", "partly_fixed", "not_fixed", "worse"]) })).default([]),
 });
 
@@ -117,6 +123,7 @@ const SCHEMA_EXAMPLE = {
       check: "a shell command that fails today",
     },
   ],
+  notes: [{ title: "short title", detail: "what the person needs to do, and why" }],
   previous: [{ id: "R<round-1>.1", status: "fixed | partly_fixed | not_fixed | worse" }],
 };
 
@@ -171,10 +178,29 @@ function straySection(strays: string[]): string {
   );
 }
 
+/**
+ * What the implementer can and can't do, and where the rest goes: the reviewer must not ask a fix round for
+ * something only the person can change. With a failing baseline, the tests can't settle a must-fix on their own.
+ */
+function reachSection(files: string[], baseline: TestResult | undefined): string {
+  const list = files.length ? files.map((f) => `- \`${f}\``).join("\n") : "- (the plan lists none)";
+  const red = baseline?.ran && (baseline.timedOut || baseline.exitCode !== 0);
+  return [
+    "## What the implementer can change",
+    `The implementer may write only these paths, and can't run commands or install packages:\n\n${list}`,
+    "Problems that were there before the change, or that need something outside those paths (installing packages, editing files the implementer may not write, the environment), go under `notes` for the person, never in `findings` as must-fix.",
+    ...(red
+      ? [
+          "The tests already failed before the change (above), so failing tests alone don't show the change broke something: a failure that is in both outputs goes in `notes`. A must-fix about a test the change broke needs a `check` that runs that test alone, not the whole test command.",
+        ]
+      : []),
+  ].join("\n\n");
+}
+
 function buildPrompt(
   ctx: StepContext,
   round: number,
-  input: { plan: Plan; diff: string; tests: TestResult; previous?: Review },
+  input: { plan: Plan; diff: string; tests: TestResult; baseline?: TestResult; previous?: Review },
   outputFile?: string,
   strays: string[] = [],
 ): string {
@@ -189,6 +215,8 @@ function buildPrompt(
     `## Plan\n\n${input.plan.raw}`,
     `## Diff\n\n\`\`\`diff\n${capDiff(input.diff)}\n\`\`\``,
     `## Test result\n\n${testSection(input.tests, !!ctx.workspace)}`,
+    ...(input.baseline ? [`## Tests before the change\n\n${testSection(input.baseline, !!ctx.workspace)}`] : []),
+    reachSection(input.plan.files, input.baseline),
     ...(strays.length ? [straySection(strays)] : []),
   ];
   if (input.previous) {
@@ -209,7 +237,7 @@ function buildPrompt(
 export async function runReviewer(
   ctx: StepContext,
   round: number,
-  input: { plan: Plan; diff: string; tests: TestResult; previous?: Review },
+  input: { plan: Plan; diff: string; tests: TestResult; baseline?: TestResult; previous?: Review },
 ): Promise<Review> {
   const agent = ctx.agents.reviewer;
   if (!agent) throw new ReviewError("no reviewer agent is configured");
@@ -330,6 +358,15 @@ function noteFor(f: Finding): string {
   return f.verify_note ? ` (${oneLine(f.verify_note)})` : "";
 }
 
+/** The heading of a round's notes for the person in round-<n>.md. */
+export const NOTES_HEADING = "## Notes for you";
+
+/** A note as one line of plain text: its title, then its detail when it has one. */
+export function noteText(n: Note): string {
+  const detail = oneLine(n.detail);
+  return `${oneLine(n.title)}${detail ? `: ${detail}` : ""}`;
+}
+
 export function renderFinding(f: Finding): string {
   return [
     `### ${oneLine(f.id)} ${oneLine(f.title)}${noteFor(f)}`,
@@ -355,5 +392,7 @@ export function renderRound(r: Review, round: number): string {
   }
   if (r.prompt_issues.length > 0) out.push(["## Prompt issues", "", ...r.prompt_issues.map((s) => `- ${plain(s)}`)].join("\n"));
   if (r.plan_issues.length > 0) out.push(["## Plan issues", "", ...r.plan_issues.map((s) => `- ${plain(s)}`)].join("\n"));
+  // always the last section: the escalation prompt cuts it off
+  if (r.notes?.length) out.push([NOTES_HEADING, "", ...r.notes.map((n) => `- ${plain(noteText(n))}`)].join("\n"));
   return out.join("\n\n") + "\n";
 }

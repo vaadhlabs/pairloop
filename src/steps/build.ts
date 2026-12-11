@@ -7,7 +7,7 @@ import { loadRules } from "../rules/load.js";
 import { appendLog, type Step } from "../run/store.js";
 import { findingPath, ruleSources, type Plan, type StepContext } from "./plan.js";
 import { saveOutput } from "./output.js";
-import { capDiff, renderFinding, renderRound, type Finding, type Review } from "./review.js";
+import { capDiff, NOTES_HEADING, renderFinding, renderRound, type Finding, type Review } from "./review.js";
 
 const NO_GIT = "Do not commit, push, or run git commands that change history.";
 
@@ -122,7 +122,8 @@ export async function runEscalation(ctx: StepContext, plan: Plan, review: Review
   if (!agent) {
     return { ok: false, exitCode: null, timedOut: false, stdout: "", stderr: "", durationMs: 0, error: "no escalation agent" };
   }
-  const round = review ? ((await latestRound(ctx.runDir)) ?? renderRound(review, 1)) : "There is no review yet.";
+  // the notes are the person's, never an implementer's; renderRound puts them last
+  const round = review ? ((await latestRound(ctx.runDir)) ?? renderRound(review, 1)).split(`\n\n${NOTES_HEADING}\n`)[0]! : "There is no review yet.";
   const prompt = [
     "You are the escalation agent. The implementer could not finish this task.",
     `## User prompt\n\n${ctx.status.prompt}`,

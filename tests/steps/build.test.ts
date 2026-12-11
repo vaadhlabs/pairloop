@@ -6,7 +6,7 @@ import type { Agent, AgentTask } from "../../src/agents/types.js";
 import { configSchema } from "../../src/config/schema.js";
 import { runBuild, runEscalation, runFix } from "../../src/steps/build.js";
 import type { Plan, StepContext } from "../../src/steps/plan.js";
-import type { Finding, Review } from "../../src/steps/review.js";
+import { renderRound, type Finding, type Review } from "../../src/steps/review.js";
 import { makeRepo } from "../helpers/repo.js";
 
 let repo: Awaited<ReturnType<typeof makeRepo>>;
@@ -113,6 +113,18 @@ describe("build", () => {
     expect(e.tasks[0]).toMatchObject({ role: "escalation", mode: "edit" });
     expect(await readFile(join(runDir, "escalate-prompt.md"), "utf8")).toBe(p);
     expect(JSON.parse((await readFile(join(runDir, "log.jsonl"), "utf8")).trim()).step).toBe("escalate");
+  });
+
+  it("fix and escalation: the reviewer's notes for the person never reach the implementer", async () => {
+    const noted: Review = { ...review, notes: [{ title: "NOTE-TITLE", detail: "NOTE-DETAIL" }] };
+    const a = new Recorder();
+    await runFix(ctx(a), plan, noted, 1);
+    expect(a.prompts[0]).not.toMatch(/NOTE-TITLE|NOTE-DETAIL|Notes for you/);
+    const e = new Recorder();
+    await writeFile(join(runDir, "round-1.md"), renderRound(noted, 1));
+    await runEscalation(ctx(null, e), plan, noted, "d");
+    expect(e.prompts[0]).toContain("## Latest review\n\n# Review round 1");
+    expect(e.prompts[0]).not.toMatch(/NOTE-TITLE|NOTE-DETAIL|Notes for you/);
   });
 
   it("escalation: no agent fails, null review is allowed", async () => {

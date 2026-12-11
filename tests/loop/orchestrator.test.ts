@@ -804,6 +804,67 @@ describe("loop", () => {
     });
   });
 
+  describe("notes for the person", () => {
+    const note = (title: string, detail = "d") => ({ title, detail });
+
+    it("notes: kept out of the fix prompt, gathered across rounds once each, and printed before the last line", async () => {
+      const r = await run({
+        planner: [{ output: PLAN() }],
+        implementer: [score(2, 1), score(3, 0)],
+        reviewer: [
+          review("fix", [must("R1.1", "one test fails")], { notes: [note("Install dependencies", "Run pnpm install at the repo root.")] }),
+          review("accept", [], { notes: [note("Install dependencies", "said again"), note("CI is red on main")] }),
+        ],
+      });
+      expect(r.exitCode).toBe(0);
+      const fix = await readFile(join(root, ".pairloop", "runs", r.runId, "fix-prompt-1.md"), "utf8");
+      expect(fix).not.toMatch(/Install dependencies|pnpm install/);
+      expect(r.status.notes).toEqual([note("Install dependencies", "Run pnpm install at the repo root."), note("CI is red on main")]);
+      const at = logs.indexOf("Notes for you:");
+      expect(logs.slice(at, at + 3)).toEqual(["Notes for you:", "- Install dependencies: Run pnpm install at the repo root.", "- CI is red on main: d"]);
+      // the line that says what to do next stays last
+      expect(at).toBe(logs.length - 4);
+    });
+
+    it("notes: with tests that failed before the change, a must-fix checked by the test command starts no fix round", async () => {
+      await config({ baseline: true });
+      const r = await runLoop(root, "make the tests pass", {
+        agents: agents({
+          planner: [{ output: PLAN() }],
+          implementer: [score(2, 1)],
+          // the check is the whole test command, which failed before any change
+          reviewer: [review("fix", [{ ...must("R1.1", "`node check.mjs` still fails"), problem: "three packages have no node_modules." }])],
+        }),
+        log: (m) => logs.push(m),
+        allowFailingTests: true,
+      });
+      expect(r.exitCode).toBe(0);
+      expect(r.status).toMatchObject({ state: "accepted", round: 1 });
+      expect((await entries(r.runId)).filter((e) => e.role === "implementer" || e.role === "verify")).toHaveLength(1);
+      expect(logs).toContain("[review] R1.1 `node check.mjs` still fails: the tests already failed before the change, so it goes in the notes for you");
+      expect(logs).toContain("- `node check.mjs` still fails: three packages have no node_modules. The tests already failed before the change, so no fix round was started for this.");
+      const saved = JSON.parse(await readFile(join(root, ".pairloop", "runs", r.runId, "findings-1.json"), "utf8"));
+      expect(saved.findings).toEqual([]);
+      expect(saved.notes).toHaveLength(1);
+    });
+
+    it("notes: a must-fix with its own narrower check still starts a fix round when the tests failed before", async () => {
+      await config({ baseline: true });
+      const r = await runLoop(root, "make the tests pass", {
+        agents: agents({
+          planner: [{ output: PLAN() }],
+          implementer: [score(2, 1), score(3, 0)],
+          reviewer: [review("fix", [{ ...must("R1.1", "score is wrong"), check: "node check.mjs --only-score" }]), review("accept")],
+        }),
+        log: (m) => logs.push(m),
+        allowFailingTests: true,
+      });
+      expect(r.exitCode).toBe(0);
+      expect(r.status.verdicts).toEqual(["fix", "accept"]);
+      expect(r.status.notes).toBeUndefined();
+    });
+  });
+
   it("guard: commit hint on a repo with no commits says git reset --soft is not possible and suggests git update-ref -d HEAD", async () => {
     await expect(assertNoCommit(root, { commit: "", branch: "refs/heads/main" }, "implementer")).rejects.toThrow(
       /git reset --soft is not possible.*git update-ref -d HEAD/,

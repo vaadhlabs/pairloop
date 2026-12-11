@@ -4,8 +4,10 @@ import { NAME } from "../constants.js";
 import type { TestCounts } from "../run/store.js";
 import { shownPath } from "../util/shell.js";
 import { took } from "../util/time.js";
+import { writeFile } from "node:fs/promises";
 import { failureCause } from "./output.js";
 import type { StepContext } from "./plan.js";
+import { renderRound, type Finding, type Review } from "./review.js";
 import { runTests, type TestResult } from "./tests.js";
 
 /** The tests ran and didn't pass: a non-zero exit, or a timeout. */
@@ -97,4 +99,27 @@ export function baselineFailure(ctx: StepContext, t: TestResult): string[] {
     "Fix that first (for example install dependencies), or narrow tests.command to the part you're changing, or run with --allow-failing-tests.",
     ...hints,
   ];
+}
+
+/**
+ * With tests that failed before the change, a must-fix whose check is the test command can't show the change broke
+ * anything, and an implementer can't fix what was already broken: each one becomes a note for the person instead of
+ * starting a fix round. Rewrites the round's files when it moves any. Returns the review and the findings it moved.
+ */
+export async function testsFailedBeforeNotes(ctx: StepContext, review: Review, round: number): Promise<{ review: Review; moved: Finding[] }> {
+  const base = ctx.status.baseline;
+  if (!base || !testsFailed(base)) return { review, moved: [] };
+  const ws = ctx.workspace;
+  const commands = new Set(ws ? ctx.members.flatMap((m) => (ws.tests[m.name] ? [ws.tests[m.name]!, `${m.name}: ${ws.tests[m.name]}`] : [])) : [ctx.config.tests.command ?? ""]);
+  commands.delete("");
+  const moved = review.findings.filter((f) => f.severity === "must_fix" && commands.has((f.check ?? "").trim()));
+  if (!moved.length) return { review, moved };
+  const out: Review = {
+    ...review,
+    findings: review.findings.filter((f) => !moved.includes(f)),
+    notes: [...(review.notes ?? []), ...moved.map((f) => ({ title: f.title, detail: `${f.problem.trim()} The tests already failed before the change, so no fix round was started for this.` }))],
+  };
+  await writeFile(join(ctx.runDir, `findings-${round}.json`), JSON.stringify(out, null, 2) + "\n");
+  await writeFile(join(ctx.runDir, `round-${round}.md`), renderRound(out, round));
+  return { review: out, moved };
 }
