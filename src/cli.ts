@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { Argument, Command, InvalidArgumentError } from "commander";
+import { Argument, Command, InvalidArgumentError, Option } from "commander";
 import { benchCommand } from "./commands/bench.js";
 import { doctorCommand } from "./commands/doctor.js";
 import { helperCommand } from "./commands/helper.js";
@@ -272,6 +272,22 @@ workspace
       process.exitCode = code;
     }),
   );
+
+/**
+ * --here, --worktree and --no-worktree only choose where a run works. On any other command they are refused rather
+ * than ignored: the two worktree flags are taken there (hidden) only so the refusal can say so.
+ */
+const leaves = (c: Command): Command[] => (c.commands.length ? c.commands.flatMap(leaves) : [c]);
+for (const c of leaves(program)) {
+  if (c.name() === "run") continue;
+  c.addOption(new Option("--worktree").hideHelp()).addOption(new Option("--no-worktree").hideHelp());
+}
+program.hook("preAction", (_program, action) => {
+  if (action === program || action.name() === "run") return;
+  if (program.opts<{ here?: boolean }>().here === true || action.opts<{ worktree?: boolean }>().worktree !== undefined) {
+    throw new UserError("--here only applies to runs");
+  }
+});
 
 program.parseAsync(process.argv).catch((err: unknown) => {
   console.error(err instanceof Error ? err.message : String(err));

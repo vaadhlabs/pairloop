@@ -7,7 +7,7 @@ import { RunRefused } from "../loop/orchestrator.js";
 import { LockError, ParallelLimitError, runDirIn } from "../run/store.js";
 import { killAllGroups } from "../agents/groups.js";
 import { abandonActiveRunSync } from "../run/active.js";
-import type { ProgressSink } from "../loop/progress.js";
+import { stderrLine, type ProgressSink } from "../loop/progress.js";
 
 /** A problem the user can fix; the message is all they need. */
 export class UserError extends Error {
@@ -53,9 +53,9 @@ export const runLogPath = (runId: string, ws?: { stateDir: string }): string =>
 /** Prints an error the way the CLI reports it and returns the exit code. `log` is the run's log file (runLogPath), if a run began. */
 export function reportError(err: unknown, log?: string | null): 1 {
   const message = err instanceof Error ? err.message : String(err);
-  console.error(message);
+  stderrLine(message);
   const expected = err instanceof ConfigError || err instanceof LockError || err instanceof ParallelLimitError || err instanceof RunRefused || err instanceof UserError;
-  if (!expected && log) console.error(`see ${log}`);
+  if (!expected && log) stderrLine(`see ${log}`);
   return 1;
 }
 
@@ -91,7 +91,7 @@ export async function withInterrupt<T>(fn: (signal: AbortSignal) => Promise<T>):
       return;
     }
     try {
-      console.error("Stopping after the current step is cut short; press Ctrl-C again to quit at once.");
+      stderrLine("Stopping after the current step is cut short; press Ctrl-C again to quit at once.");
     } catch {
       /* the terminal may be gone (SIGHUP) */
     }

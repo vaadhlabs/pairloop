@@ -189,9 +189,9 @@ describe("editor: EDIT blocks", () => {
       {
         path: "a.ts",
         pairs: [
-          { search: ["x = 1"], replace: ["x = 2"] },
-          { search: ["gone"], replace: [] },
-          { search: ["=== FILE: b.ts ==="], replace: ["=== FILE: c.ts ===", "=== END FILE ==="] },
+          { search: ["x = 1"], replace: ["x = 2"], fence: 7 },
+          { search: ["gone"], replace: [], fence: 7 },
+          { search: ["=== FILE: b.ts ==="], replace: ["=== FILE: c.ts ===", "=== END FILE ==="], fence: 7 },
         ],
       },
     ]);
@@ -310,13 +310,13 @@ describe("editor: fence length", () => {
   it("a longer fence makes 7-character marker lines, block markers and END EDIT plain text inside a pair", () => {
     const inner = "<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\n=== END EDIT ===\n=== FILE: x.ts ===";
     expect(parseBlocks(fenced(8, "a.md", ["intro", `intro\n${inner}`]))).toEqual([
-      { path: "a.md", pairs: [{ search: ["intro"], replace: ["intro", ...inner.split("\n")] }] },
+      { path: "a.md", pairs: [{ search: ["intro"], replace: ["intro", ...inner.split("\n")], fence: 8 }] },
     ]);
   });
 
   it("only a divider and REPLACE of the SEARCH's own length close it; other lengths are text", () => {
     const text = "=== EDIT: a.md ===\n<<<<<<<<< SEARCH\n========\n==========\n=========\n>>>>>>>> REPLACE\n>>>>>>>>> REPLACE\n=== END EDIT ===\n";
-    expect(parseBlocks(text)).toEqual([{ path: "a.md", pairs: [{ search: ["========", "=========="], replace: [">>>>>>>> REPLACE"] }] }]);
+    expect(parseBlocks(text)).toEqual([{ path: "a.md", pairs: [{ search: ["========", "=========="], replace: [">>>>>>>> REPLACE"], fence: 9 }] }]);
   });
 
   it("a REPLACE holding default-length markers is malformed with the default fence, never split, and applies with a longer one", async () => {
@@ -352,6 +352,27 @@ describe("editor: fence length", () => {
     const res = await applyBlocks(r, parseBlocks(fenced(8, "endpoint.ts", [search, replace])), ["endpoint.ts"]);
     expect(res.rejected).toEqual([]);
     expect(await readFile(join(r, "endpoint.ts"), "utf8")).toBe(source.replace(search, replace));
+  });
+
+  it("a pair is refused when the file holds a line matching its own markers: a REPLACE holding them can split into two pairs that both apply", async () => {
+    const r = await root();
+    const doc = "Title\nExample:\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\n";
+    await writeFile(join(r, "help.md"), doc);
+    // meant as one pair (Title -> Title plus a second example), it parses as Title -> Title2 and old -> older
+    const split = parseBlocks(fenced(7, "help.md", ["Title", "Title2\n>>>>>>> REPLACE\n<<<<<<< SEARCH\nold\n=======\nolder"]));
+    expect(split).toMatchObject([{ path: "help.md", pairs: [{ search: ["Title"] }, { search: ["old"] }] }]);
+    expect(split[0]).not.toHaveProperty("malformed");
+    const why = "help.md contains a line that matches this pair's markers; use a longer fence";
+    expect(await applyBlocks(r, split, ["help.md"])).toEqual({
+      written: [],
+      rejected: [{ path: "help.md", reason: why, search: "Title" }, { path: "help.md", reason: why, search: "old" }],
+      failed: [],
+    });
+    expect(await readFile(join(r, "help.md"), "utf8")).toBe(doc);
+    // with a longer fence the same edit is one pair and applies
+    const res = await applyBlocks(r, parseBlocks(fenced(8, "help.md", ["Title", "Title2"])), ["help.md"]);
+    expect(res.rejected).toEqual([]);
+    expect(await readFile(join(r, "help.md"), "utf8")).toBe(doc.replace("Title", "Title2"));
   });
 
   it("an EDIT header inside a FILE block is content", () => {
@@ -399,6 +420,22 @@ describe("editor: matching", () => {
     const res = await applyBlocks(r, parseBlocks(edit("m.txt", ["b\nc", "B\nC\nC2"])), ["m.txt"]);
     expect(res.rejected).toEqual([]);
     expect(await readFile(join(r, "m.txt"), "utf8")).toBe("a\r\nB\nC\r\nC2\r\nd\r\n");
+  });
+
+  it("a CRLF file with no final newline: the last line stays unended, and lines before it take CRLF", async () => {
+    const r = await root();
+    const cases: Array<[string, [string, string], string]> = [
+      ["a\r\nb", ["b", "b\nc"], "a\r\nb\r\nc"],
+      ["a\r\nb\r\nc", ["b\nc", "b"], "a\r\nb"],
+      ["a\r\nb\r\nc", ["c", ""], "a\r\nb"],
+      ["a\r\nb\r\nc", ["b", "b\nb2"], "a\r\nb\r\nb2\r\nc"],
+    ];
+    for (const [before, pair, after] of cases) {
+      await writeFile(join(r, "w.txt"), before);
+      const res = await applyBlocks(r, parseBlocks(edit("w.txt", pair)), ["w.txt"]);
+      expect(res.rejected).toEqual([]);
+      expect(await readFile(join(r, "w.txt"), "utf8"), JSON.stringify([before, pair])).toBe(after);
+    }
   });
 
   it("every failing pair in every block is reported; later blocks for a failed path aren't checked", async () => {

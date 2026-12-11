@@ -5,7 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs
 import { execa } from "execa";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chat, EndpointAgent } from "../../src/agents/endpoint.js";
+import { chat, EndpointAgent, outputLimit } from "../../src/agents/endpoint.js";
 import type { AgentTask } from "../../src/agents/types.js";
 
 type Seen = { url: string; headers: IncomingMessage["headers"]; body: any };
@@ -829,5 +829,16 @@ describe("endpoint chat: token counts for progress", () => {
     expect(r.ok).toBe(true);
     expect(calls).toBe(2);
     expect(seen.at(-1)).toBe(Math.ceil(FIRST.length / 4) + Math.ceil(SECOND.length / 4));
+  });
+});
+
+describe("endpoint: output limit field", () => {
+  it("hosted OpenAI gets max_completion_tokens, which its newer models require; every other OpenAI-style server gets max_tokens", () => {
+    expect(outputLimit("https://api.openai.com/v1", 64)).toEqual({ max_completion_tokens: 64 });
+    expect(outputLimit("https://user:pw@API.OpenAI.com:443/v1/", 64)).toEqual({ max_completion_tokens: 64 });
+    expect(outputLimit("http://127.0.0.1:1234/v1", 64)).toEqual({ max_tokens: 64 });
+    expect(outputLimit("https://openrouter.ai/api/v1", 64)).toEqual({ max_tokens: 64 });
+    expect(outputLimit("https://api.openai.com.evil.example/v1", 64)).toEqual({ max_tokens: 64 });
+    expect(outputLimit("not a url", 64)).toEqual({ max_tokens: 64 });
   });
 });

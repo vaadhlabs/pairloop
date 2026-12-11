@@ -485,16 +485,18 @@ export async function ensureExcludes(root: string): Promise<void> {
 }
 
 /**
- * True when a `.gitignore` in the repo at `root` ignores `file` (a path relative to `root`), the way a line ignoring
- * all of `.pairloop` ignores the config. Only the repo's own .gitignore files count: info/exclude and a global
- * excludes file are the user's, and say nothing about what the team gets.
+ * What in the repo at `root` ignores `file` (a path relative to `root`), the way a line ignoring all of `.pairloop`
+ * ignores the config: one of the repo's `.gitignore` files, its `info/exclude`, or nothing (null). Both keep the
+ * file out of commits; a global excludes file is the user's own choice and is not counted.
  */
-export async function ignoredByGitignore(root: string, file: string): Promise<boolean> {
+export async function ignoreSource(root: string, file: string): Promise<"gitignore" | "exclude" | null> {
   const out = await git(root, ["check-ignore", "-v", "--no-index", "--", file]).catch(() => "");
   const m = /^(.*?):\d+:(.*)\t/.exec(out);
-  if (!m) return false;
+  if (!m) return null;
   const [, source, pattern] = m;
-  return !isAbsolute(source!) && basename(source!) === ".gitignore" && !pattern!.startsWith("!");
+  if (pattern!.startsWith("!")) return null;
+  if (!isAbsolute(source!) && basename(source!) === ".gitignore") return "gitignore";
+  return source!.replace(/\\/g, "/").endsWith("/info/exclude") ? "exclude" : null;
 }
 
 /** realpath of the nearest existing ancestor of `p`, with the missing tail appended. */

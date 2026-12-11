@@ -29,7 +29,7 @@ describe("finish", () => {
 
   it("finish: the next step for each way a run ends", () => {
     const st = (o: Partial<Status>) => ({ id: "r1", state: "accepted", verdicts: [], ...o }) as unknown as Status;
-    expect(nextLines(st({}))).toEqual(["Review the changes with git diff, then commit when you're happy."]);
+    expect(nextLines(st({}))).toEqual(["Review the changes with git status and git diff, then commit when you're happy."]);
     expect(nextLines(st({ worktree: "/p/.pairloop/worktrees/r1" }))).toEqual(["Take the changes: pairloop apply r1 · drop them: pairloop discard r1"]);
     expect(nextLines(st({ worktree: "/w/.pairloop/ws-w/worktrees/r1", workspace: "/w/my w.code-workspace", members: [] }))).toEqual([
       'Take the changes: pairloop apply r1 --workspace "/w/my w.code-workspace" · drop them: pairloop discard r1 --workspace "/w/my w.code-workspace"',
@@ -40,15 +40,19 @@ describe("finish", () => {
     expect(nextLines(st({ state: "stopped", reason: "stuck: no change; no escalation agent is configured", worktree: "/p/wt" }))).toEqual([
       "Needs your decision: stuck: no change; no escalation agent is configured. Then pairloop resume r1 carries on, pairloop restore r1 <round> goes back to a round, or pairloop discard r1 drops it.",
     ]);
-    // an error or an interrupt already says how to resume
-    expect(nextLines(st({ state: "error", reason: "x" }))).toEqual([]);
-    expect(nextLines(st({ state: "interrupted" }))).toEqual([]);
+    // an error or an interrupt: how to resume, in place or in a worktree
+    expect(nextLines(st({ state: "error", reason: "x", step: "build" }))).toEqual(["Fix the cause, then pairloop resume r1 runs build again."]);
+    expect(nextLines(st({ state: "interrupted", step: "tests", worktree: "/p/wt" }))).toEqual(["Interrupted during tests; pairloop resume r1 continues from there."]);
   });
 
   it("finish: a worktree run's lines say where it is; the take-or-drop line is left to nextLines when it has one", () => {
-    const st = (state: string) => ({ id: "r1", state, verdicts: [], worktree: "/p/wt" }) as unknown as Status;
+    const st = (state: string) => ({ id: "r1", state, step: "build", verdicts: [], worktree: "/p/wt" }) as unknown as Status;
     expect(worktreeLines(st("accepted"), "/p/r.patch")).toEqual(["Worktree: /p/wt", "Patch: /p/r.patch"]);
     expect(worktreeLines(st("stopped"), "/p/r.patch")).toEqual(["Worktree: /p/wt", "Patch: /p/r.patch"]);
-    expect(worktreeLines(st("error"), null)).toEqual(["Worktree: /p/wt", "Patch: not written (see above)", "pairloop apply r1 puts it in your working tree; pairloop discard r1 drops it."]);
+    // an error or an interrupt ends on its resume line, so no take-or-drop line competes with it
+    expect(worktreeLines(st("error"), null)).toEqual(["Worktree: /p/wt", "Patch: not written (see above)"]);
+    expect(worktreeLines(st("interrupted"), "/p/r.patch")).toEqual(["Worktree: /p/wt", "Patch: /p/r.patch"]);
+    // a run that ended some other way (it threw before saving an outcome) still says how to take or drop it
+    expect(worktreeLines(st("running"), "/p/r.patch")).toEqual(["Worktree: /p/wt", "Patch: /p/r.patch", "pairloop apply r1 puts it in your working tree; pairloop discard r1 drops it."]);
   });
 });

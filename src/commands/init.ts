@@ -1,12 +1,13 @@
 import { isAllowedCheck } from "../steps/verify.js";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { isAbsolute, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Document, isMap } from "yaml";
 import { DEFAULTS } from "../config/schema.js";
 import { DIR, NAME } from "../constants.js";
 import { refuseOldDir } from "./common.js";
 import { detectAgents, detectEndpoints, endpointBase, probeEndpoint, suggest, type Endpoint } from "../detect/detect.js";
-import { ensureExcludes, ignoredAmong, ignoredByGitignore, isRepo, assertTopLevel, repoTopLevel } from "../git/git.js";
+import { ensureExcludes, ignoredAmong, ignoreSource, isRepo, assertTopLevel, realish, repoTopLevel } from "../git/git.js";
 import type { Workspace } from "../workspace/file.js";
 import { STARTER_RULES, RULE_NAMES } from "../rules/templates.js";
 import { workspaceArg } from "../util/shell.js";
@@ -33,16 +34,128 @@ async function detectTestCommand(root: string): Promise<string | null> {
 /** Dependency folders a worktree run links from the project when they are ignored and present at its top. */
 const DEP_FOLDERS = ["node_modules", ".venv", "venv", "vendor"];
 
-/** The dependency folders at `root` that git ignores, for `worktree.link`: a worktree run's tests need them. */
-async function detectLinks(root: string): Promise<string[]> {
+const isDir = (p: string) => stat(p).then((s) => s.isDirectory(), () => false);
+
+/** The dependency folders at `root` that git ignores and that are there. */
+async function ignoredDepFolders(root: string): Promise<string[]> {
   const present: string[] = [];
-  for (const d of DEP_FOLDERS) if (await stat(join(root, d)).then((s) => s.isDirectory(), () => false)) present.push(d);
+  for (const d of DEP_FOLDERS) if (await isDir(join(root, d))) present.push(d);
   if (!present.length) return [];
   const { ignored } = await ignoredAmong(root, present);
   return present.filter((d) => ignored.has(d));
 }
 
-/** Install commands by lockfile, in the order they are looked for. */
+/** True when `p` is `base` or lies below it. */
+const within = (base: string, p: string) => {
+  const rel = relative(base, p);
+  return !rel.startsWith("..") && !isAbsolute(rel);
+};
+
+/** `root`'s real path, so paths read from links and install records compare with it. */
+const real = (p: string) => realpath(p).catch(() => p);
+
+/**
+ * True when `root` is a JS workspace: its node_modules then holds links back to the project's own packages, and a
+ * worktree that linked it would run the project's original code. Known by package.json `workspaces`,
+ * pnpm-workspace.yaml or lerna.json `packages`, or by a package in node_modules that is a link into the project.
+ */
+async function jsWorkspace(root: string): Promise<boolean> {
+  try {
+    const pkg = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as { workspaces?: unknown };
+    const w = pkg.workspaces;
+    if ((Array.isArray(w) && w.length) || (w && typeof w === "object" && Array.isArray((w as { packages?: unknown }).packages))) return true;
+  } catch {
+    // no usable package.json
+  }
+  if (await exists(join(root, "pnpm-workspace.yaml"))) return true;
+  try {
+    const lerna = JSON.parse(await readFile(join(root, "lerna.json"), "utf8")) as { packages?: unknown; useWorkspaces?: unknown };
+    if (Array.isArray(lerna.packages) || lerna.useWorkspaces === true) return true;
+  } catch {
+    // no usable lerna.json
+  }
+  const top = await real(root);
+  const modules = join(top, "node_modules");
+  const linksInside = async (dir: string, depth: number): Promise<boolean> => {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const e of entries) {
+      const p = join(dir, e.name);
+      if (e.isSymbolicLink()) {
+        const to = await realpath(p).catch(() => null);
+        if (to && within(top, to) && !within(modules, to)) return true;
+      } else if (depth === 0 && e.isDirectory() && e.name.startsWith("@") && (await linksInside(p, 1))) return true;
+    }
+    return false;
+  };
+  return linksInside(modules, 0);
+}
+
+/** The install a JS workspace's worktree runs, from the lockfile there; without one, the workspace's own tool. */
+async function jsInstall(root: string): Promise<string> {
+  if (await exists(join(root, "pnpm-lock.yaml"))) return "pnpm install --frozen-lockfile";
+  if (await exists(join(root, "yarn.lock"))) return "yarn install --frozen-lockfile";
+  if (await exists(join(root, "package-lock.json"))) return "npm ci";
+  return (await exists(join(root, "pnpm-workspace.yaml"))) ? "pnpm install" : "npm install";
+}
+
+/** The site-packages folders of the virtual environment at `venv`. */
+async function sitePackages(venv: string): Promise<string[]> {
+  const found: string[] = [];
+  for (const lib of ["lib", "lib64"]) {
+    for (const py of await readdir(join(venv, lib)).catch(() => [] as string[])) {
+      if (py.startsWith("python") && (await isDir(join(venv, lib, py, "site-packages")))) found.push(join(venv, lib, py, "site-packages"));
+    }
+  }
+  if (await isDir(join(venv, "Lib", "site-packages"))) found.push(join(venv, "Lib", "site-packages"));
+  return found;
+}
+
+/**
+ * True when the virtual environment at `root/venv` holds an editable install of the project: a `.pth` line or an
+ * `__editable__` file naming a folder of the project, or a `direct_url.json` marked editable whose URL is in the
+ * project. A worktree that linked it would import the project's original code.
+ */
+async function editableVenv(root: string, venv: string): Promise<boolean> {
+  const top = await real(root);
+  const env = await real(join(root, venv));
+  const intoProject = async (p: string) => {
+    const at = await realish(p);
+    return within(top, at) && !within(env, at);
+  };
+  for (const site of await sitePackages(join(root, venv))) {
+    for (const name of await readdir(site).catch(() => [] as string[])) {
+      const file = join(site, name);
+      if (name.endsWith(".pth") || name.startsWith("__editable__")) {
+        const text = await readFile(file, "utf8").catch(() => "");
+        if (name.startsWith("__editable__") && (text.includes(top) || text.includes(root))) return true;
+        if (name.endsWith(".pth")) {
+          for (const line of text.split(/\r?\n/).map((l) => l.trim())) {
+            if (line && !line.startsWith("#") && !line.startsWith("import ") && (await intoProject(isAbsolute(line) ? line : join(site, line)))) return true;
+          }
+        }
+      } else if (name.endsWith(".dist-info")) {
+        try {
+          const d = JSON.parse(await readFile(join(file, "direct_url.json"), "utf8")) as { url?: unknown; dir_info?: { editable?: unknown } };
+          if (d.dir_info?.editable === true && typeof d.url === "string" && d.url.startsWith("file:") && (await intoProject(fileURLToPath(d.url)))) return true;
+        } catch {
+          // not installed from a folder
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * What a worktree needs for its tests. `link`: the ignored dependency folders it can share with the project.
+ * `setup`: an install every worktree must run, for a folder that can't be shared (a JS workspace's node_modules,
+ * a virtual environment with an editable install of the project), with `why` saying so for the config's comment.
+ * `suggest`: an install to offer in a comment when everything can be linked. `tests`: the test command to use
+ * instead of the detected one, so tests run in the worktree's own environment.
+ */
+type WorktreePlan = { link: string[]; setup: string | null; why: string[]; suggest: string | null; tests: string | null };
+
+/** Install commands by lockfile, in the order they are looked for, suggested when linking is enough. */
 const SETUPS: ReadonlyArray<[string, string]> = [
   ["package-lock.json", "npm ci"],
   ["pnpm-lock.yaml", "pnpm install --frozen-lockfile"],
@@ -50,10 +163,34 @@ const SETUPS: ReadonlyArray<[string, string]> = [
   ["requirements.txt", "pip install -r requirements.txt"],
 ];
 
-/** A `worktree.setup` for the first lockfile found, suggested in a comment only: setup is slow and linking usually does. */
-async function detectSetup(root: string): Promise<string | null> {
-  for (const [file, cmd] of SETUPS) if (await exists(join(root, file))) return cmd;
-  return null;
+async function worktreePlan(root: string, testCmd: string | null): Promise<WorktreePlan> {
+  const link: string[] = [];
+  const installs: string[] = [];
+  const why: string[] = [];
+  let tests: string | null = null;
+  // one environment is made per worktree, even when the project has both .venv and venv
+  let python = false;
+  for (const d of await ignoredDepFolders(root)) {
+    if (d === "node_modules" && (await jsWorkspace(root))) {
+      installs.push(await jsInstall(root));
+      why.push("node_modules isn't linked: this is a JS workspace, and its node_modules links back to the project's own packages, so a worktree's tests would run your original code");
+    } else if ((d === ".venv" || d === "venv") && !python && (await editableVenv(root, d))) {
+      python = true;
+      const uv = await exists(join(root, "uv.lock"));
+      installs.push(uv ? "uv sync" : `python3 -m venv ${d} && ${d}/bin/pip install -e . pytest`);
+      why.push(`${d} isn't linked: it holds an editable install of this project, so a worktree's tests would import your original code`);
+      if (testCmd === "pytest") tests = uv ? "uv run pytest" : `${d}/bin/python -m pytest`;
+    } else link.push(d);
+  }
+  if (installs.length) return { link, setup: installs.join(" && "), why, suggest: null, tests };
+  let suggest: string | null = null;
+  for (const [file, cmd] of SETUPS) {
+    if (await exists(join(root, file))) {
+      suggest = cmd;
+      break;
+    }
+  }
+  return { link, setup: null, why, suggest, tests };
 }
 
 const strip = (r: Record<string, unknown>) => {
@@ -75,10 +212,10 @@ export function testPrefix(command: string): string {
 async function configText(root: string | null, d: Detectors): Promise<string> {
   const s = suggest(await (d.agents ?? detectAgents)(), await (d.endpoints ?? detectEndpoints)());
   // a workspace has no test command of its own: each member's repo brings its own
-  const testCmd = root === null ? null : await (d.testCommand ?? detectTestCommand)(root);
+  const detected = root === null ? null : await (d.testCommand ?? detectTestCommand)(root);
   // a workspace run always works in worktrees, and links per member, so only a single repo gets this section
-  const links = root === null ? [] : await detectLinks(root);
-  const setup = root === null ? null : await detectSetup(root);
+  const plan = root === null ? null : await worktreePlan(root, detected);
+  const testCmd = plan?.tests ?? detected;
   const roles = s.config.roles;
   const prefix = testCmd ? testPrefix(testCmd) : "";
   // a reviewer's check that reruns the tests must be allowed to run
@@ -95,7 +232,9 @@ async function configText(root: string | null, d: Detectors): Promise<string> {
     },
     tests: { command: testCmd },
     ...(allow ? { verify: { allow } } : {}),
-    ...(root === null ? {} : { worktree: { default: true, ...(links.length ? { link: links } : {}) } }),
+    ...(plan === null
+      ? {}
+      : { worktree: { default: true, ...(plan.link.length ? { link: plan.link } : {}), ...(plan.setup ? { setup: plan.setup } : {}) } }),
   });
   const rolesNode = doc.get("roles", true);
   if (isMap(rolesNode)) {
@@ -106,22 +245,24 @@ async function configText(root: string | null, d: Detectors): Promise<string> {
   }
   const testsNode = doc.get("tests", true);
   if (isMap(testsNode)) {
-    (testsNode.items[0]!.key as { commentBefore?: string }).commentBefore = testCmd
+    (testsNode.items[0]!.key as { commentBefore?: string }).commentBefore = plan?.tests
+      ? ` detected from the project, run with the worktree's own environment`
+      : testCmd
       ? ` detected from the project`
       : root === null
         ? ` each member repo's own tests.command is used; set one here to run the same command in every member`
         : ` no test setup found; set this to the command that runs your tests`;
   }
   const worktreeNode = doc.get("worktree", true);
-  if (isMap(worktreeNode)) {
-    (worktreeNode.items[0]!.key as { commentBefore?: string }).commentBefore =
-      ` runs work in a worktree, so your own files stay free; ${NAME} run --here works in place for one run`;
-    if (links.length) {
-      (worktreeNode.items[1]!.key as { commentBefore?: string }).commentBefore = " ignored folders the tests need, linked into each worktree";
-    }
-    if (setup) {
-      worktreeNode.comment = ` linking is usually enough; to install in each new worktree instead (slower), uncomment:\n setup: ${setup}`;
-    }
+  if (isMap(worktreeNode) && plan) {
+    const note = (key: string, text: string) => {
+      const pair = worktreeNode.items.find((p) => String((p.key as { value?: unknown }).value) === key);
+      if (pair) (pair.key as { commentBefore?: string }).commentBefore = text;
+    };
+    note("default", ` runs work in a worktree, so your own files stay free; ${NAME} run --here works in place for one run`);
+    if (plan.link.length) note("link", " ignored folders the tests need, linked into each worktree");
+    if (plan.setup) note("setup", `${plan.why.map((w) => ` ${w}`).join("\n")}\n so each worktree installs its own`);
+    if (plan.suggest) worktreeNode.comment = ` linking is usually enough; to install in each new worktree instead (slower), uncomment:\n setup: ${plan.suggest}`;
   }
   return String(doc);
 }
@@ -167,7 +308,7 @@ export async function initCommand(root: string, opts: { detectors?: Detectors; e
   await writeStarter(join(root, DIR), DIR, root, opts);
   if (await writeStateIgnore(join(root, DIR))) console.log(`wrote ${DIR}/.gitignore`);
   await ensureExcludes(root);
-  await sharingNote(root, DIR, DIR);
+  await sharingNote(root, DIR);
   console.log(nextLine());
 }
 
@@ -188,7 +329,7 @@ export async function initWorkspaceCommand(ws: Pick<Workspace, "folder" | "stem"
   await writeStarter(ws.stateDir, label, null, opts);
   if (await writeStateIgnore(join(ws.folder, DIR))) console.log(`wrote ${DIR}/.gitignore`);
   const top = await repoTopLevel(ws.folder);
-  if (top !== null) await sharingNote(top, relative(top, ws.stateDir), label);
+  if (top !== null) await sharingNote(top, relative(top, ws.stateDir), `ws-${ws.stem}/`);
   console.log(nextLine(ws.file));
 }
 
@@ -223,17 +364,20 @@ export async function writeStateIgnore(dir: string): Promise<boolean> {
 
 /** Said when a project's .gitignore ignores all of `.pairloop` (as init wrote it before 0.1.2). */
 export const ALL_IGNORED_NOTE = `your .gitignore ignores all of ${DIR}/, so config and rules aren't shared; remove that line to share them`;
+/** Said when the repo's own `.git/info/exclude` ignores all of `.pairloop`; pairloop's run-state lines there don't. */
+export const EXCLUDED_NOTE = `your .git/info/exclude ignores all of ${DIR}/, so config and rules can't be committed; remove that line to share them`;
 
 /**
- * The note for a `.gitignore` in `top` that ignores all of `.pairloop` (`state` is the state folder relative to
- * `top`), or null when config and rules can be committed.
+ * The note for a `.gitignore` or `.git/info/exclude` in `top` that ignores all of `.pairloop` (`state` is the state
+ * folder relative to `top`), or null when config and rules can be committed.
  */
 export async function sharingProblem(top: string, state: string): Promise<string | null> {
-  return (await ignoredByGitignore(top, join(state, "config.yaml"))) ? ALL_IGNORED_NOTE : null;
+  const source = await ignoreSource(top, join(state, "config.yaml"));
+  return source === "gitignore" ? ALL_IGNORED_NOTE : source === "exclude" ? EXCLUDED_NOTE : null;
 }
 
-/** After init: what to commit so the team gets the same setup, or why that can't happen yet. */
-async function sharingNote(top: string, state: string, label: string): Promise<void> {
+/** After init: what to commit so the team gets the same setup, or why that can't happen yet. `sub` is `ws-<stem>/` for a workspace. */
+async function sharingNote(top: string, state: string, sub = ""): Promise<void> {
   const problem = await sharingProblem(top, state);
-  console.log(problem ?? `commit ${label}/config.yaml and ${label}/rules/ so your team gets the same setup`);
+  console.log(problem ?? `commit ${DIR}/ (${sub}config.yaml, ${sub}rules/ and .gitignore) so your team gets the same setup`);
 }

@@ -1,9 +1,10 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { ALL_IGNORED_NOTE, initCommand, STATE_IGNORE } from "../../src/commands/init.js";
+import { ALL_IGNORED_NOTE, EXCLUDED_NOTE, initCommand, STATE_IGNORE } from "../../src/commands/init.js";
 import { existsSync } from "node:fs";
 import { execa } from "execa";
 import { loadConfig } from "../../src/config/load.js";
@@ -82,7 +83,7 @@ describe("init", () => {
     expect(st).toEqual([".pairloop/.gitignore", ".pairloop/config.yaml", ...RULE_NAMES.map((n) => `.pairloop/rules/${n}.md`)].sort());
     const lines = log.mock.calls.map((c) => String(c[0]));
     expect(lines).toContain("wrote .pairloop/.gitignore");
-    expect(lines).toContain("commit .pairloop/config.yaml and .pairloop/rules/ so your team gets the same setup");
+    expect(lines).toContain("commit .pairloop/ (config.yaml, rules/ and .gitignore) so your team gets the same setup");
     expect(lines.filter((l) => l.includes("ignores all of"))).toEqual([]);
     expect(lines.at(-1)).toBe('Next: pairloop doctor checks each tool; then pairloop "what you want built". From Cursor or Claude Code: pairloop install cursor (or claude).');
   });
@@ -108,6 +109,17 @@ describe("init", () => {
       expect(lines.filter((l) => l.includes(".gitignore") && !l.startsWith("wrote"))).toEqual([ALL_IGNORED_NOTE]);
       expect(lines.filter((l) => l.startsWith("commit "))).toEqual([]);
     }
+  });
+
+  it("init: .git/info/exclude hiding all of .pairloop gets its own note instead of the commit line", async () => {
+    const root = await repo();
+    await mkdir(join(root, ".git", "info"), { recursive: true });
+    await writeFile(join(root, ".git", "info", "exclude"), "/.pairloop/\n");
+    const log = quiet();
+    await initCommand(root, { detectors: none });
+    const lines = log.mock.calls.map((c) => String(c[0]));
+    expect(lines.filter((l) => l.includes("ignores all of"))).toEqual([EXCLUDED_NOTE]);
+    expect(lines.filter((l) => l.startsWith("commit "))).toEqual([]);
   });
 
   it("init: a new config runs in a worktree, links the ignored dependency folders it finds, and suggests setup in a comment", async () => {
@@ -142,6 +154,96 @@ describe("init", () => {
       await initCommand(root, { detectors: none });
       expect(await readFile(join(root, ".pairloop", "config.yaml"), "utf8"), file).toContain(`# setup: ${cmd}`);
     }
+  });
+
+  /** Runs init in a fresh repo after `make` lays out the project; returns the loaded worktree section and the text. */
+  async function initWith(make: (root: string) => Promise<void>) {
+    const root = await repo();
+    await make(root);
+    quiet();
+    await initCommand(root, { detectors: none });
+    return { root, cfg: await loadConfig(root), text: await readFile(join(root, ".pairloop", "config.yaml"), "utf8") };
+  }
+
+  it("init: an npm workspace's node_modules isn't linked; each worktree runs the install, and the comment says why", async () => {
+    // the reviewer's case: node_modules/pkg is a link back to packages/pkg
+    const { cfg, text } = await initWith(async (root) => {
+      await writeFile(join(root, ".gitignore"), "node_modules/\n");
+      await writeFile(join(root, "package.json"), JSON.stringify({ name: "root", workspaces: ["packages/*"], scripts: { test: "node t.js" } }));
+      await writeFile(join(root, "package-lock.json"), "{}");
+      await mkdir(join(root, "packages", "pkg"), { recursive: true });
+      await mkdir(join(root, "node_modules"));
+      await symlink("../packages/pkg", join(root, "node_modules", "pkg"));
+    });
+    expect(cfg.worktree).toMatchObject({ default: true, link: [], setup: "npm ci" });
+    expect(text).toMatch(/^\s*# node_modules isn't linked: this is a JS workspace, and its node_modules links back to the project's own packages, so a worktree's tests would run your original code$/m);
+    expect(text).toMatch(/^\s*setup: npm ci$/m);
+    expect(text).not.toMatch(/uncomment/);
+  });
+
+  it("init: a pnpm workspace gets the frozen pnpm install, and yarn.lock the frozen yarn one", async () => {
+    const pnpm = await initWith(async (root) => {
+      await writeFile(join(root, ".gitignore"), "node_modules\n");
+      await writeFile(join(root, "pnpm-workspace.yaml"), "packages:\n  - packages/*\n");
+      await writeFile(join(root, "pnpm-lock.yaml"), "");
+      await mkdir(join(root, "node_modules"));
+    });
+    expect(pnpm.cfg.worktree).toMatchObject({ link: [], setup: "pnpm install --frozen-lockfile" });
+    const yarn = await initWith(async (root) => {
+      await writeFile(join(root, ".gitignore"), "node_modules\n");
+      await writeFile(join(root, "package.json"), JSON.stringify({ workspaces: { packages: ["a"] } }));
+      await writeFile(join(root, "yarn.lock"), "");
+      await mkdir(join(root, "node_modules"));
+    });
+    expect(yarn.cfg.worktree).toMatchObject({ link: [], setup: "yarn install --frozen-lockfile" });
+  });
+
+  it("init: a plain project's node_modules is still linked, with setup only suggested", async () => {
+    const { cfg, text } = await initWith(async (root) => {
+      await writeFile(join(root, ".gitignore"), "node_modules/\n");
+      await writeFile(join(root, "package.json"), JSON.stringify({ name: "app", scripts: { test: "vitest" } }));
+      await writeFile(join(root, "package-lock.json"), "{}");
+      await mkdir(join(root, "node_modules", "left-pad"), { recursive: true });
+    });
+    expect(cfg.worktree).toMatchObject({ link: ["node_modules"], setup: null });
+    expect(text).toMatch(/^\s*# setup: npm ci$/m);
+  });
+
+  it("init: a .venv with an editable install of the project isn't linked; a plain one is", async () => {
+    const site = (root: string) => join(root, ".venv", "lib", "python3.12", "site-packages");
+    const python = async (root: string, extra: (root: string) => Promise<void>) => {
+      await writeFile(join(root, ".gitignore"), ".venv/\n");
+      await writeFile(join(root, "pyproject.toml"), "[project]\nname = 'app'\n");
+      await mkdir(site(root), { recursive: true });
+      await mkdir(join(root, "src"));
+      await extra(root);
+    };
+    // pip/hatchling: a .pth line naming the project's src folder; no uv.lock, so a venv of its own and pip
+    const pth = await initWith((root) => python(root, (r) => writeFile(join(site(r), "_app.pth"), `${join(r, "src")}\n`)));
+    expect(pth.cfg.worktree).toMatchObject({ link: [], setup: "python3 -m venv .venv && .venv/bin/pip install -e . pytest" });
+    expect(pth.cfg.tests.command).toBe(".venv/bin/python -m pytest");
+    expect(pth.text).toMatch(/^\s*# \.venv isn't linked: it holds an editable install of this project, so a worktree's tests would import your original code$/m);
+    // uv: direct_url.json marked editable, with uv.lock there
+    const uv = await initWith((root) =>
+      python(root, async (r) => {
+        await writeFile(join(r, "uv.lock"), "");
+        await mkdir(join(site(r), "app-0.1.dist-info"));
+        await writeFile(join(site(r), "app-0.1.dist-info", "direct_url.json"), JSON.stringify({ url: pathToFileURL(r).href, dir_info: { editable: true } }));
+      }),
+    );
+    expect(uv.cfg.worktree).toMatchObject({ link: [], setup: "uv sync" });
+    expect(uv.cfg.tests.command).toBe("uv run pytest");
+    // a .pth into the venv itself, or a non-editable install, is not the project's code: linked as before
+    const plain = await initWith((root) =>
+      python(root, async (r) => {
+        await writeFile(join(site(r), "distutils-precedence.pth"), "import os\n");
+        await writeFile(join(site(r), "self.pth"), `${site(r)}/extra\n`);
+        await mkdir(join(site(r), "requests-2.0.dist-info"));
+        await writeFile(join(site(r), "requests-2.0.dist-info", "direct_url.json"), JSON.stringify({ url: "https://x/requests.whl", archive_info: {} }));
+      }),
+    );
+    expect(plain.cfg.worktree).toMatchObject({ link: [".venv"], setup: null });
+    expect(plain.cfg.tests.command).toBe("pytest");
   });
 
   it("init: does not overwrite existing config", async () => {

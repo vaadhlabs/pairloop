@@ -449,12 +449,14 @@ describe("workspace runs", () => {
     expect(r.status).toMatchObject({ state: "error", step: "build" });
     const lines = logs.join("\n").split("\n");
     const at = lines.findIndex((l) => l.startsWith("Error during build: "));
-    expect(lines.slice(at, at + 4)).toEqual([
+    expect(lines.slice(at, at + 3)).toEqual([
       "Error during build: implementer failed: exited with code 2",
       "out of tokens",
       `see "${join(runDirOf(ws, r.runId), "build-1.out.txt")}"`,
-      `Fix the cause, then pairloop resume ${r.runId} --workspace "${ws.file}" runs build again.`,
     ]);
+    // the resume line comes last, after the lines that say where the worktrees are
+    expect(lines.at(-1)).toBe(`Fix the cause, then pairloop resume ${r.runId} --workspace "${ws.file}" runs build again.`);
+    expect(lines.filter((l) => l.includes(`apply ${r.runId}`))).toEqual([]);
   });
 
   // the workspace file's name has a space, so every hint has to quote it to be pasted as printed

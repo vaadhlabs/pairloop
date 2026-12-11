@@ -105,7 +105,7 @@ describe("loop", () => {
   it("loop: an accepted in-place run ends by saying how to review and commit; a stopped one says what needs deciding and how to act on it", async () => {
     const ok = await run({ planner: [{ output: PLAN() }], implementer: [score(3, 0)], reviewer: [review("accept")] });
     expect(ok.exitCode).toBe(0);
-    expect(logs.at(-1)).toBe("Review the changes with git diff, then commit when you're happy.");
+    expect(logs.at(-1)).toBe("Review the changes with git status and git diff, then commit when you're happy.");
     await git("checkout", "--", ".");
     await git("clean", "-fdq", "-e", ".pairloop");
     logs = [];

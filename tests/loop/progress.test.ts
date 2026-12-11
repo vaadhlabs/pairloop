@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, AgentResult, AgentTask } from "../../src/agents/types.js";
-import { clock, Progress } from "../../src/loop/progress.js";
+import { clock, Progress, stderrLine } from "../../src/loop/progress.js";
 
 const result = (ok = true): AgentResult => ({ ok, exitCode: 0, timedOut: false, stdout: "", stderr: "", durationMs: 0 });
 const task = (): AgentTask => ({ role: "implementer", mode: "edit", cwd: "/x", runDir: "/x", promptFile: "/x/p.md", systemText: "", timeoutMs: 1000 });
@@ -95,6 +95,21 @@ describe("progress reporter", () => {
     p.say("warning: something");
     expect(writes).toEqual(["\r\x1b[2K", "LOG warning: something\n", "\r\x1b[2K[review] claude-code · 0m00s"]);
     p.end(true);
+  });
+
+  it("a line written straight to stderr during a step clears the live line first and redraws it after; once the step ends it is left alone", () => {
+    const writes: string[] = [];
+    const err = vi.spyOn(console, "error").mockImplementation((m) => writes.push(`ERR ${String(m)}\n`));
+    const p = new Progress({ tty: { write: (s) => writes.push(s) } }, () => {});
+    p.start("build", "claude-code", false);
+    writes.length = 0;
+    stderrLine("pairloop: warning: x");
+    expect(writes).toEqual(["\r\x1b[2K", "ERR pairloop: warning: x\n", "\r\x1b[2K[build] claude-code · 0m00s"]);
+    p.end(true);
+    writes.length = 0;
+    stderrLine("after");
+    expect(writes).toEqual(["ERR after\n"]);
+    err.mockRestore();
   });
 
   it("keeps a long line inside the terminal's width", () => {

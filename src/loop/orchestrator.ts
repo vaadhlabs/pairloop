@@ -455,22 +455,18 @@ async function end(run: Run, state: Status["state"], exitCode: LoopResult["exitC
   await save(run);
   // a worktree run lists its files, then says what to do next, after where its work is, when it hands the work back
   const files = run.worktree ? [] : await filesLines(run);
-  if (state === "interrupted") {
-    for (const line of files) run.log(line);
-    run.log(`Interrupted during ${status.step}; ${NAME} resume ${status.id}${workspaceArg(status.workspace)} continues from there.`);
-  } else if (state === "error") {
+  if (state === "error") {
     run.log(`Error during ${status.step}: ${reason}`);
     if (outFile) run.log(`see ${shownPath(outFile)}`);
-    for (const line of files) run.log(line);
-    run.log(`Fix the cause, then ${NAME} resume ${status.id}${workspaceArg(status.workspace)} runs ${status.step} again.`);
-  } else {
+  } else if (state !== "interrupted") {
     const best = bestRoundMessage(status);
     if (best) run.log(best);
     const last = status.last_review_round ? await readReview(run.dir, status.last_review_round) : null;
     for (const line of await summaryLines(run.dir, status, last)) run.log(line);
-    for (const line of files) run.log(line);
-    if (!run.worktree) for (const line of nextLines(status)) run.log(line);
   }
+  for (const line of files) run.log(line);
+  // a worktree run's next step comes last, after handBack says where its work is
+  if (!run.worktree) for (const line of nextLines(status)) run.log(line);
   return { runId: status.id, exitCode, status };
 }
 

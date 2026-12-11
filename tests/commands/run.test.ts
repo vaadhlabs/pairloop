@@ -46,7 +46,7 @@ describe("run", () => {
     expect(text).toMatch(/Known cost/);
     expect(text).toMatch(/Files changed:\n[^\n]*out\.txt/);
     // the file list comes before the next step, which is the last thing printed
-    expect(text).toMatch(/Files changed:\n[^\n]*out\.txt[^\n]*\n[^\n]*1 file changed[^\n]*\nReview the changes with git diff, then commit when you're happy\.$/);
+    expect(text).toMatch(/Files changed:\n[^\n]*out\.txt[^\n]*\n[^\n]*1 file changed[^\n]*\nReview the changes with git status and git diff, then commit when you're happy\.$/);
     expect(await readFile(join(repo.root, "out.txt"), "utf8")).toBe("hello\n");
   });
 

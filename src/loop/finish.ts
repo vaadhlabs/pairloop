@@ -117,15 +117,17 @@ export function worktreeLines(s: Status, patch: string | null): string[] {
 
 /**
  * The run's last line: what to do next. An accepted run says how to look at the changes and keep them; a run that
- * stopped for you says what needs deciding and the commands that act on it. Nothing for an error or an interrupt,
- * whose own lines already say how to resume.
+ * stopped for you says what needs deciding and the commands that act on it; an error or an interrupt says how to
+ * resume. A worktree run prints it after the lines that say where its work is, so it is always the last line.
  */
 export function nextLines(s: Status): string[] {
   const ws = workspaceArg(s.workspace);
   const inTree = s.worktree !== undefined;
   if (s.state === "accepted") {
-    return [inTree ? `Take the changes: ${NAME} apply ${s.id}${ws} · drop them: ${NAME} discard ${s.id}${ws}` : "Review the changes with git diff, then commit when you're happy."];
+    return [inTree ? `Take the changes: ${NAME} apply ${s.id}${ws} · drop them: ${NAME} discard ${s.id}${ws}` : "Review the changes with git status and git diff, then commit when you're happy."];
   }
+  if (s.state === "interrupted") return [`Interrupted during ${s.step}; ${NAME} resume ${s.id}${ws} continues from there.`];
+  if (s.state === "error") return [`Fix the cause, then ${NAME} resume ${s.id}${ws} runs ${s.step} again.`];
   if (s.state !== "stopped") return [];
   const reason = (s.reason ?? "the run stopped").trim();
   const said = /[.?!]$/.test(reason) ? reason : `${reason}.`;

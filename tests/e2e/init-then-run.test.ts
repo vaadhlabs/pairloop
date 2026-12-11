@@ -31,7 +31,7 @@ async function setup(script: Record<string, unknown[]>) {
   const env = { NODE_ENV: "test", PAIRLOOP_FAKE_SCRIPT: file };
   const init = await execa("node", [cli, "init"], { cwd: repo.root, reject: false, env });
   expect(init.exitCode, init.stderr).toBe(0);
-  expect(init.stdout).toContain("commit .pairloop/config.yaml and .pairloop/rules/ so your team gets the same setup");
+  expect(init.stdout).toContain("commit .pairloop/ (config.yaml, rules/ and .gitignore) so your team gets the same setup");
   // init leaves the project's own files alone: only its config, its rules and the run-state .gitignore are new
   const st = (await execa("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: repo.root })).stdout.split("\n").map((l) => l.slice(3)).sort();
   expect(st).toEqual([".pairloop/.gitignore", ".pairloop/config.yaml", ...RULE_NAMES.map((n) => `.pairloop/rules/${n}.md`)].sort());
@@ -108,13 +108,14 @@ describe("e2e: init, then a run", () => {
     const [id] = await readdir(join(root, ".pairloop", "runs"));
     const lines = r.all!.split("\n");
     const at = lines.findIndex((l) => l.startsWith("Error during build: "));
-    expect(lines.slice(at, at + 5)).toEqual([
+    expect(lines.slice(at, at + 4)).toEqual([
       "Error during build: implementer failed: exited with code 2",
       "warming up",
       "model not loaded",
       `see .pairloop/runs/${id}/build-1.out.txt`,
-      `Fix the cause, then pairloop resume ${id} runs build again.`,
     ]);
+    // init makes runs work in a worktree: where the work is comes next, and the resume line last
+    expect(lines.filter((l) => l.trim()).at(-1)).toBe(`Fix the cause, then pairloop resume ${id} runs build again.`);
     const out = await readFile(join(root, ".pairloop", "runs", id!, "build-1.out.txt"), "utf8");
     expect(out).toContain("## error\n\nexited with code 2\nwarming up\nmodel not loaded\n");
   });

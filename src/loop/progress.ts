@@ -22,6 +22,22 @@ export function clock(ms: number): string {
   return h ? `${h}h${String(m).padStart(2, "0")}m${ss}s` : `${m}m${ss}s`;
 }
 
+/** Each live progress line's hook: runs a write with the line cleared first and drawn again after. */
+const live = new Set<(write: () => void) => void>();
+
+/**
+ * Writes a line to stderr without tearing a live progress line on the terminal: every live line is cleared first
+ * and drawn again after. Anything that prints straight to stderr while a step may be running goes through here.
+ */
+export function stderrLine(m: string): void {
+  let write = () => console.error(m);
+  for (const around of live) {
+    const inner = write;
+    write = () => around(inner);
+  }
+  write();
+}
+
 const count = (n: number, approx: boolean) => `${n.toLocaleString("en-US")} ${approx ? "~tokens" : "tokens"}`;
 
 type Current = {
@@ -45,6 +61,13 @@ type Current = {
 export class Progress {
   private cur: Current | null = null;
   private shown = false;
+  /** Runs `write` with the live line out of the way; registered for stderrLine while a step runs on a TTY. */
+  private readonly around = (write: () => void): void => {
+    const redraw = this.shown;
+    this.clear();
+    write();
+    if (redraw) this.draw();
+  };
 
   constructor(
     private sink: ProgressSink,
@@ -76,7 +99,10 @@ export class Progress {
     const timer = setInterval(() => (tty ? this.draw() : this.plain()), tty ? REDRAW_MS : PLAIN_EVERY_MS);
     timer.unref?.();
     this.cur = { step, who, counts, started: this.now(), tokens: 0, approx: false, firstAt: null, timer };
-    if (tty) this.draw();
+    if (tty) {
+      live.add(this.around);
+      this.draw();
+    }
   }
 
   /** The tokens written so far in this step. */
@@ -100,10 +126,7 @@ export class Progress {
 
   /** Logs a line without tearing the live line: it is cleared first and drawn again under the new line. */
   say(m: string): void {
-    const redraw = this.shown;
-    this.clear();
-    this.log(m);
-    if (redraw) this.draw();
+    this.around(() => this.log(m));
   }
 
   /**
@@ -136,6 +159,7 @@ export class Progress {
   private stop(): void {
     if (!this.cur) return;
     clearInterval(this.cur.timer);
+    live.delete(this.around);
     this.clear();
     this.cur = null;
   }

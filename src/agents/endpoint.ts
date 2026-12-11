@@ -354,6 +354,21 @@ function post(address: string, headers: Record<string, string>, body: string, si
 }
 
 /**
+ * The output limit as an OpenAI-style server takes it. Hosted OpenAI (api.openai.com) gets `max_completion_tokens`:
+ * its newer models refuse `max_tokens`. Every other server gets `max_tokens`, which local servers and proxies
+ * understand; sending both could be refused by a strict one.
+ */
+export function outputLimit(endpoint: string, n: number): { max_tokens: number } | { max_completion_tokens: number } {
+  let host = "";
+  try {
+    host = new URL(endpoint).hostname.toLowerCase();
+  } catch {
+    // not a URL: treated as any other server
+  }
+  return host === "api.openai.com" ? { max_completion_tokens: n } : { max_tokens: n };
+}
+
+/**
  * One chat request to an endpoint in either API shape, with the key (already read from its variable) sent as
  * the API expects and `user:pass@` in the address sent as Basic auth. The answer is asked for as a stream and read
  * as it comes; a server that answers with plain JSON instead is read whole. `truncated` marks an answer the model's
@@ -378,7 +393,7 @@ export async function chat(
   const body = anthropic
     ? { model, max_tokens: opts.maxTokens ?? 16000, stream: true, ...(system ? { system } : {}), messages: [{ role: "user", content: user }] }
     : {
-        model, stream: true, ...(opts.maxTokens ? { max_tokens: opts.maxTokens } : {}),
+        model, stream: true, ...(opts.maxTokens ? outputLimit(base, opts.maxTokens) : {}),
         messages: [...(system ? [{ role: "system", content: system }] : []), { role: "user", content: user }],
       };
   const hide = (text: string) => scrub(text, [key, ...secrets], [...fragments, ...names]);

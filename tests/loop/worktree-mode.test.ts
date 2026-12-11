@@ -187,6 +187,11 @@ describe("worktree mode", () => {
     expect(failed.exitCode).toBe(1);
     expect(failed.status.state).toBe("error");
     expect(await readFile(join(runDir(failed.runId), "result.patch"), "utf8")).toMatch(/half\.txt/);
+    // where the work is comes first, the resume line last, and no take-or-drop line competes with it
+    expect(logs.at(-1)).toBe(`Fix the cause, then pairloop resume ${failed.runId} runs build again.`);
+    expect(logs.at(-2)).toBe(`Patch: ${join(runDir(failed.runId), "result.patch")}`);
+    expect(logs.filter((l) => l.includes(`apply ${failed.runId}`))).toEqual([]);
+    logs = [];
 
     const ac = new AbortController();
     const slow: Agent = {
@@ -199,6 +204,8 @@ describe("worktree mode", () => {
     };
     const cut = await run({ planner: [{ output: PLAN }], implementer: slow }, { signal: ac.signal });
     expect(cut.status.state).toBe("interrupted");
+    expect(logs.at(-1)).toBe(`Interrupted during build; pairloop resume ${cut.runId} continues from there.`);
+    expect(logs.filter((l) => l.includes(`apply ${cut.runId}`))).toEqual([]);
     expect(await readFile(join(runDir(cut.runId), "result.patch"), "utf8")).toMatch(/^diff --git a\/partial\.txt b\/partial\.txt/m);
 
     // a planner-only error leaves nothing changed: the patch is an empty file

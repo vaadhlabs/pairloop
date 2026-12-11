@@ -1,6 +1,7 @@
 import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { stderrLine } from "../loop/progress.js";
 import type { AgentTask } from "./types.js";
 
 export type ReadRoots = {
@@ -87,5 +88,5 @@ export function warnOnce(runDir: string, line: string): void {
   }
   if (seen.has(line)) return;
   seen.add(line);
-  console.error(`pairloop: warning: ${line}`);
+  stderrLine(`pairloop: warning: ${line}`);
 }

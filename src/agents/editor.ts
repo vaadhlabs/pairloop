@@ -5,8 +5,8 @@ import { DIR } from "../constants.js";
 
 /** A whole file: required for a new file, allowed for a rewrite. */
 export type FileBlock = { path: string; content: string; malformed?: string };
-/** One SEARCH/REPLACE pair, as lines. An empty `replace` deletes the lines. */
-export type EditPair = { search: string[]; replace: string[] };
+/** One SEARCH/REPLACE pair, as lines. An empty `replace` deletes the lines. `fence` is how many `<`, `=` and `>` its markers have. */
+export type EditPair = { search: string[]; replace: string[]; fence: number };
 /** Changes to a file that exists: pairs applied in order, each against the result of the one before. */
 export type EditBlock = { path: string; pairs: EditPair[]; malformed?: string };
 export type Block = FileBlock | EditBlock;
@@ -53,7 +53,7 @@ export function parseBlocks(text: string): Block[] {
       file = { lines: [], block: { path: h[1]!.trim(), content: "" } };
       out.push(file.block);
     } else if (e) {
-      edit = { block: { path: e[1]!.trim(), pairs: [] }, state: "between", pair: { search: [], replace: [] }, fence: fence(7) };
+      edit = { block: { path: e[1]!.trim(), pairs: [] }, state: "between", pair: { search: [], replace: [], fence: 7 }, fence: fence(7) };
       out.push(edit.block);
     } else return false;
     last = null;
@@ -93,7 +93,7 @@ export function parseBlocks(text: string): Block[] {
         } else if (e.state === "skip") continue;
         else if (open) {
           e.state = "search";
-          e.pair = { search: [], replace: [] };
+          e.pair = { search: [], replace: [], fence: open[1]!.length };
           e.fence = fence(open[1]!.length);
         } else if (ANY_DIVIDER.test(l)) bad("======= before <<<<<<< SEARCH");
         else if (ANY_REPLACE.test(l)) bad(">>>>>>> REPLACE before <<<<<<< SEARCH");
@@ -215,9 +215,11 @@ const loose = (a: string, b: string) => a.trimEnd() === b.trimEnd();
  * The file's text after one EDIT block's pairs, and every pair that couldn't apply. A SEARCH must match exactly
  * one place, ignoring each line's `\r`; when nothing matches exactly, trailing whitespace is ignored once more, and
  * nothing fuzzier. A SEARCH that matches once exactly but more than once without trailing whitespace is ambiguous.
- * A failed pair is skipped and the next is checked against the text so far. Each replaced line keeps the ending of
- * the line it replaces; added lines take the ending most of the file's lines have. `original` is the file as it is
- * on disk, to tell when an earlier pair in the answer made the copy that makes a SEARCH ambiguous.
+ * A failed pair is skipped and the next is checked against the text so far. A pair is refused when the file has a
+ * line matching that pair's own markers. The last replacement line keeps the ending of the last line it replaces,
+ * the others the ending of the line in their place; added lines take the ending most of the file's lines have.
+ * `original` is the file as it is on disk, to tell when an earlier pair in the answer made the copy that makes a
+ * SEARCH ambiguous.
  */
 export function applyPairs(text: string, path: string, pairs: EditPair[], original = text): { text: string; rejected: Rejected[] } {
   const lines = splitLines(text);
@@ -232,6 +234,12 @@ export function applyPairs(text: string, path: string, pairs: EditPair[], origin
     const fail = (reason: string) => rejected.push({ path, reason, search: first });
     if (!first) {
       fail(`an empty SEARCH; copy the lines to change from ${path}`);
+      continue;
+    }
+    // such a line in the pair's text would have ended the pair early, so what was parsed may not be what was meant
+    const f = fence(pair.fence);
+    if (lines.text.some((l) => f.search.test(l) || f.divider.test(l) || f.replace.test(l))) {
+      fail(`${path} contains a line that matches this pair's markers; use a longer fence`);
       continue;
     }
     const same = matches(lines.text, search, exact);
@@ -249,9 +257,15 @@ export function applyPairs(text: string, path: string, pairs: EditPair[], origin
       fail(`the SEARCH text isn't in ${path}`);
       continue;
     }
-    const cr = pair.replace.map((_, j) => (j < search.length ? lines.cr[at + j]! : crlf));
+    // the last line keeps the ending of the last line it replaces (none, at the end of a file without a final
+    // newline); lines before it keep their own, and lines added before it take the usual one
+    const lastCr = lines.cr[at + search.length - 1]!;
+    const cr = pair.replace.map((_, j) => (j === pair.replace.length - 1 ? lastCr : j < search.length - 1 ? lines.cr[at + j]! : crlf));
+    const toEnd = at + search.length === lines.text.length;
     lines.text.splice(at, search.length, ...pair.replace);
     lines.cr.splice(at, search.length, ...cr);
+    // deleting the last lines makes the line before them the last one, and it takes their ending
+    if (!pair.replace.length && toEnd && at > 0) lines.cr[at - 1] = lastCr;
   }
   return { text: joinLines(lines), rejected };
 }

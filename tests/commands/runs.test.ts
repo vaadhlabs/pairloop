@@ -48,6 +48,32 @@ describe("runs", () => {
     expect(await runsText(state, { now: NOW, all: true })).toHaveLength(23);
   });
 
+  it("runs: a status.json that is corrupt or lacks a string id or state is listed as unreadable, in its place by the folder's time", async () => {
+    state = await mkdtemp(join(tmpdir(), "pairloop-runs-"));
+    // run ids carry the local time they were made, as newRunId writes them
+    const idAt = (minutesAgo: number, tail: string) => {
+      const d = new Date(NOW - minutesAgo * 60_000);
+      const p = (n: number) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${tail}`;
+    };
+    const good = idAt(60, "aaaa");
+    await run(good, { minutesAgo: 60, prompt: "good one" });
+    const bad = async (id: string, text: string) => {
+      await mkdir(join(state, "runs", id), { recursive: true });
+      await writeFile(join(state, "runs", id, "status.json"), text);
+      return id;
+    };
+    const corrupt = await bad(idAt(30, "bbbb"), "{ not json");
+    const noId = await bad(idAt(90, "cccc"), JSON.stringify({ state: "accepted", started_at: new Date(NOW - 90 * 60_000).toISOString() }));
+    const wrongTypes = await bad(idAt(120, "dddd"), JSON.stringify({ id: 7, state: ["x"], prompt: 3 }));
+    expect(await runsText(state, { now: NOW })).toEqual([
+      `${corrupt}  unreadable status.json`,
+      `${good}  accepted      1h ago  in place  good one`,
+      `${noId}  unreadable status.json`,
+      `${wrongTypes}  unreadable status.json`,
+    ]);
+  });
+
   it("runs: none yet", async () => {
     state = await mkdtemp(join(tmpdir(), "pairloop-runs-"));
     expect(await runsText(state, { now: NOW })).toEqual([`no runs yet; start one with pairloop "<what to build>"`]);

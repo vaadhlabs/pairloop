@@ -148,7 +148,7 @@ describe("workspace commands", () => {
     expect(existsSync(join(r.root, ".gitignore"))).toBe(false);
     expect(await readFile(join(r.root, "docs", ".pairloop", ".gitignore"), "utf8")).toBe(STATE_IGNORE);
     expect(out()).toContain("wrote .pairloop/.gitignore");
-    expect(out()).toContain("commit .pairloop/ws-w/config.yaml and .pairloop/ws-w/rules/ so your team gets the same setup");
+    expect(out()).toContain("commit .pairloop/ (ws-w/config.yaml, ws-w/rules/ and .gitignore) so your team gets the same setup");
     await mkdir(join(ws.stateDir, "runs", "r1"), { recursive: true });
     await writeFile(join(ws.stateDir, "runs", "r1", "status.json"), "{}");
     const st = (await execa("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: r.root })).stdout;

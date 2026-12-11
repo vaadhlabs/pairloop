@@ -378,6 +378,22 @@ describe("doctor", () => {
     ]);
   });
 
+  it("doctor: .git/info/exclude hiding all of .pairloop gets its own note; pairloop's run-state lines there don't", async () => {
+    vi.unstubAllEnvs(); // git is needed here
+    await writeConfig(repo.root);
+    const exclude = join(repo.root, ".git", "info", "exclude");
+    await mkdir(join(exclude, ".."), { recursive: true });
+    await writeFile(exclude, ".pairloop/runs/\n.pairloop/lock\n.pairloop/locks/\n.pairloop/worktrees/\n");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const notes = () => log.mock.calls.flat().map(String).filter((l) => l.startsWith("warn git:"));
+    await doctorCommand(repo.root);
+    expect(notes()).toEqual([]);
+    await writeFile(exclude, ".pairloop\n", { flag: "a" });
+    log.mockClear();
+    await doctorCommand(repo.root);
+    expect(notes()).toEqual(["warn git: your .git/info/exclude ignores all of .pairloop/, so config and rules can't be committed; remove that line to share them"]);
+  });
+
   it("doctor: a config that doesn't set worktree.default gets one note about in-place runs; one that sets it, none", async () => {
     await writeConfig(repo.root);
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
