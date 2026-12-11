@@ -1,4 +1,4 @@
-import { authHeaders } from "../agents/endpoint.js";
+import { authHeaders, chat } from "../agents/endpoint.js";
 import { runProcess } from "../agents/process.js";
 import { PRESETS, type Preset } from "../agents/presets.js";
 import { readFile } from "node:fs/promises";
@@ -73,6 +73,60 @@ async function probeEndpoint(rc: { endpoint: string; api?: "openai" | "anthropic
   } catch {
     return "silent";
   }
+}
+
+/** Output tokens a small edit takes with search-and-replace blocks, for the minutes doctor quotes. */
+const SMALL_EDIT_TOKENS = 1_500;
+/** Below this an endpoint is called slow for everyday edits. */
+const SLOW_TOKENS_PER_S = 5;
+const SPEED_PROMPT = "Count from 1 to 100 in words, separated by commas. Reply with the list only.";
+
+/** True when an endpoint address names this machine. */
+export function isLocalEndpoint(endpoint: string): boolean {
+  try {
+    const host = new URL(splitUserinfo(endpoint).clean).hostname;
+    return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Times one short answer (at most 64 tokens to a fixed tiny prompt) from a role's endpoint: how fast it writes once
+ * it has started, and what that means for a small edit. Only endpoints on this machine, unless `all` (a hosted one
+ * costs money). Null when it isn't timed; a failure is a warning, never a failed check.
+ */
+export async function checkSpeed(
+  rc: { endpoint: string; model: string; api?: "openai" | "anthropic"; api_key_env?: string | null },
+  opts: { all?: boolean; timeoutMs?: number } = {},
+): Promise<{ warn: boolean; message: string } | null> {
+  if (!opts.all && !isLocalEndpoint(rc.endpoint)) return null;
+  const key = rc.api_key_env ? (process.env[rc.api_key_env] ?? "") : "";
+  let first: { at: number; tokens: number } | null = null;
+  let last = { at: 0, tokens: 0 };
+  const started = Date.now();
+  const r = await chat(rc, key, rc.model, undefined, SPEED_PROMPT, {
+    timeoutMs: opts.timeoutMs ?? 60_000,
+    maxTokens: 64,
+    onTokens: (n) => {
+      const now = { at: Date.now(), tokens: n };
+      if (!first && n > 0) first = now;
+      last = now;
+    },
+  });
+  if (!r.ok) return { warn: true, message: `couldn't time it: ${r.error}` };
+  const ended = Date.now();
+  const f = first as { at: number; tokens: number } | null;
+  // from the first token on, so reading the prompt doesn't count; a reply that came all at once is timed whole
+  const writing = f && ended - f.at >= 100 && last.tokens > f.tokens ? { tokens: last.tokens - f.tokens, ms: ended - f.at } : { tokens: last.tokens, ms: ended - started };
+  if (writing.tokens <= 0 || writing.ms <= 0) return { warn: true, message: "couldn't time it: the endpoint wrote nothing" };
+  const rate = writing.tokens / (writing.ms / 1000);
+  const editS = SMALL_EDIT_TOKENS / rate;
+  const edit = editS < 45 ? "under a minute" : `about ${Math.max(1, Math.round(editS / 60))} min`;
+  const message = `writes about ${Math.round(rate)} tokens/s; a small edit takes ${edit}`;
+  return rate < SLOW_TOKENS_PER_S
+    ? { warn: true, message: `${message}; slow for everyday edits; a hosted model or claude-code as implementer will be faster` }
+    : { warn: false, message };
 }
 
 /** Runs the tool's own sign-in check (free, 15 s cap). */
@@ -160,7 +214,7 @@ export async function checkRole(config: Config, role: RoleName): Promise<RoleChe
  * `doctor`, or `doctor --workspace`: the roles once (from the workspace's config in a workspace), the rule levels,
  * then for a workspace each member's path, branch, whether it is clean, its test command, and the skipped folders.
  */
-export async function doctorCommand(root: string, ws?: Workspace): Promise<number> {
+export async function doctorCommand(root: string, ws?: Workspace, opts: { speed?: boolean } = {}): Promise<number> {
   return guard(async () => {
     const { config, warnings } = ws ? await loadWorkspaceConfigWithWarnings(ws) : await loadConfigWithWarnings(root);
     for (const w of warnings) console.log(`warn config: ${w}`);
@@ -176,9 +230,11 @@ export async function doctorCommand(root: string, ws?: Workspace): Promise<numbe
       for (const n of (await inspectLevel(sources.workspace!, ws.stateDir)).notes) console.log(`warn rules: ${n}`);
       for (const r of sources.repos) for (const n of (await inspectLevel(r.dir, r.within)).notes) console.log(`warn rules: ${n}`);
     }
+    const answered: RoleName[] = [];
     for (const role of ROLES) {
       const r = await checkRole(config, role);
       if (!r.ok) failed = true;
+      else answered.push(role);
       console.log(`${!r.ok ? "FAIL" : r.warn ? "warn" : "ok  "} ${role}: ${r.message}`);
       for (const note of roleNotes(config, role)) console.log(`warn ${role}: ${note}`);
       if (config.roles[role] !== "none") {
@@ -186,6 +242,7 @@ export async function doctorCommand(root: string, ws?: Workspace): Promise<numbe
         if (rules.warning) console.log(`warn ${role}: ${rules.warning}`);
       }
     }
+    await speedLines(config, answered, opts.speed === true);
     const top = ws ? await repoTopLevel(ws.folder) : root;
     const share = top === null ? null : await sharingProblem(top, ws ? relative(top, ws.stateDir) : DIR);
     if (share) console.log(`warn git: ${share}`);
@@ -203,6 +260,27 @@ export async function doctorCommand(root: string, ws?: Workspace): Promise<numbe
     if (kept) console.log(`warn tests: ${kept}`);
     return failed ? 1 : 0;
   });
+}
+
+/**
+ * The speed of each endpoint the roles call themselves, timed once per endpoint and model, on one line naming the
+ * roles that use it. Only roles whose check passed: one whose endpoint doesn't answer, or whose key isn't set, has
+ * said so already.
+ */
+async function speedLines(config: Config, roles: RoleName[], all: boolean): Promise<void> {
+  const groups = new Map<string, { rc: { endpoint: string; model: string; api?: "openai" | "anthropic"; api_key_env?: string | null }; roles: RoleName[] }>();
+  for (const role of roles) {
+    const rc = config.roles[role];
+    if (rc === "none" || rc.agent || !rc.endpoint || !rc.model) continue;
+    const id = JSON.stringify([rc.endpoint, rc.model, rc.api ?? "openai", rc.api_key_env ?? null]);
+    const g = groups.get(id) ?? { rc: { ...rc, endpoint: rc.endpoint, model: rc.model }, roles: [] };
+    g.roles.push(role);
+    groups.set(id, g);
+  }
+  for (const g of groups.values()) {
+    const r = await checkSpeed(g.rc, { all });
+    if (r) console.log(`${r.warn ? "warn" : "ok  "} speed ${g.roles.join(", ")}: ${r.message}`);
+  }
 }
 
 export const IN_PLACE_NOTE = "in-place runs: set worktree.default: true to work in a worktree and keep your own files free";

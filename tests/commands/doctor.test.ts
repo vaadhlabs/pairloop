@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Config } from "../../src/config/load.js";
-import { checkRole, doctorCommand, roleNotes } from "../../src/commands/doctor.js";
+import { checkRole, checkSpeed, doctorCommand, roleNotes } from "../../src/commands/doctor.js";
 import { EndpointAgent } from "../../src/agents/endpoint.js";
 import { makeRepo } from "../helpers/repo.js";
 import { writeConfig } from "./helpers.js";
@@ -389,6 +389,87 @@ describe("doctor", () => {
       log.mockClear();
       await doctorCommand(repo.root);
       expect(log.mock.calls.flat().filter((l) => String(l).includes("in-place"))).toEqual([]);
+    }
+  });
+});
+
+/** An OpenAI-style server that streams `tokens` one-token chunks, `gapMs` apart, then the server's own count. */
+async function streamingStub(tokens: number, gapMs: number) {
+  const bodies: any[] = [];
+  const server = createServer((req, res) => {
+    let text = "";
+    req.on("data", (c) => (text += c));
+    req.on("end", async () => {
+      if (req.url?.endsWith("/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "m" }] }));
+        return;
+      }
+      bodies.push(JSON.parse(text));
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      for (let i = 0; i < tokens; i++) {
+        if (i) await new Promise((r) => setTimeout(r, gapMs));
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: `${i + 1} ` } }] })}\n\n`);
+      }
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "length" }], usage: { completion_tokens: tokens } })}\n\n`);
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  return { bodies, base: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, close: () => new Promise((r) => server.close(r)) };
+}
+
+describe("doctor speed", () => {
+  it("doctor speed: a local endpoint is timed with one short answer and reported as tokens per second and minutes per small edit", async () => {
+    const s = await streamingStub(21, 50); // 20 tokens after the first, over a second: about 20 a second
+    try {
+      const r = await checkSpeed({ endpoint: s.base, model: "m" });
+      expect(r).not.toBeNull();
+      expect(r!.warn).toBe(false);
+      expect(r!.message).toMatch(/^writes about (1[7-9]|2[0-1]) tokens\/s; a small edit takes about 1 min$/);
+      expect(s.bodies[0]).toMatchObject({ model: "m", stream: true, max_tokens: 64 });
+      expect(JSON.stringify(s.bodies[0].messages).length).toBeLessThan(300);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("doctor speed: under 5 tokens/s says it is slow and what is faster", async () => {
+    const s = await streamingStub(9, 250); // 8 tokens over 2 s: 4 a second
+    try {
+      const r = await checkSpeed({ endpoint: s.base, model: "m" });
+      expect(r!.warn).toBe(true);
+      expect(r!.message).toMatch(/^writes about [34] tokens\/s; a small edit takes about [5-8] min; slow for everyday edits; a hosted model or claude-code as implementer will be faster$/);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("doctor speed: a hosted endpoint is timed only with --speed, and a failure is a warning", async () => {
+    expect(await checkSpeed({ endpoint: "http://pairloop-speed-test.invalid/v1", model: "m" })).toBeNull();
+    const r = await checkSpeed({ endpoint: "http://pairloop-speed-test.invalid/v1", model: "m" }, { all: true });
+    expect(r).toEqual({ warn: true, message: expect.stringMatching(/^couldn't time it: no answer from http:\/\/pairloop-speed-test\.invalid\/v1/) });
+  });
+
+  it("doctor speed: doctor times each endpoint on this machine once, on one line naming the roles that use it", async () => {
+    const s = await streamingStub(5, 10);
+    try {
+      await writeConfig(repo.root);
+      const file = join(repo.root, ".pairloop", "config.yaml");
+      await writeFile(
+        file,
+        (await readFile(file, "utf8"))
+          .replace("implementer: { agent: codex }", `implementer: { endpoint: "${s.base}", model: m }`)
+          .replace("reviewer: { agent: claude-code }", `reviewer: { endpoint: "${s.base}", model: m }`),
+      );
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      await doctorCommand(repo.root);
+      const lines = log.mock.calls.flat().map(String).filter((l) => l.includes(" speed "));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatch(/^(ok  |warn) speed implementer, reviewer: writes about \d+ tokens\/s/);
+      expect(s.bodies).toHaveLength(1);
+    } finally {
+      await s.close();
     }
   });
 });

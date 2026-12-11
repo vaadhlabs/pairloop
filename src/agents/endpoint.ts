@@ -351,7 +351,7 @@ export async function chat(
   model: string,
   system: string | undefined,
   user: string,
-  opts: { timeoutMs: number; signal?: AbortSignal; onTokens?: (tokens: number, approx: boolean) => void },
+  opts: { timeoutMs: number; signal?: AbortSignal; onTokens?: (tokens: number, approx: boolean) => void; maxTokens?: number },
 ): Promise<ChatResult> {
   // user:pass@host sends Basic auth; the userinfo is cut from the URL so it is never fetched, logged or echoed
   const { clean, basic, secrets, fragments, names } = splitUserinfo(rc.endpoint);
@@ -360,8 +360,11 @@ export async function chat(
   const url = anthropic ? `${base}/messages` : `${base}/chat/completions`;
   const headers: Record<string, string> = { "content-type": "application/json", ...authHeaders(rc.api, key, basic) };
   const body = anthropic
-    ? { model, max_tokens: 16000, stream: true, ...(system ? { system } : {}), messages: [{ role: "user", content: user }] }
-    : { model, stream: true, messages: [...(system ? [{ role: "system", content: system }] : []), { role: "user", content: user }] };
+    ? { model, max_tokens: opts.maxTokens ?? 16000, stream: true, ...(system ? { system } : {}), messages: [{ role: "user", content: user }] }
+    : {
+        model, stream: true, ...(opts.maxTokens ? { max_tokens: opts.maxTokens } : {}),
+        messages: [...(system ? [{ role: "system", content: system }] : []), { role: "user", content: user }],
+      };
   const hide = (text: string) => scrub(text, [key, ...secrets], [...fragments, ...names]);
   const timeout = AbortSignal.timeout(opts.timeoutMs);
   const signal = opts.signal ? AbortSignal.any([timeout, opts.signal]) : timeout;

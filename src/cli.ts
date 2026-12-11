@@ -138,7 +138,8 @@ program
 program
   .command("doctor")
   .description("check each role's program, endpoint and key variable; in a workspace, each member repo too")
-  .action(() => execWs((root, ws) => doctorCommand(root, ws)));
+  .option("--speed", "time endpoints that aren't on this machine too (each costs one short answer)")
+  .action((o: { speed?: boolean }) => execWs((root, ws) => doctorCommand(root, ws, o.speed ? { speed: true } : {})));
 
 program
   .command("status")
