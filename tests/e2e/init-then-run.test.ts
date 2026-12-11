@@ -47,8 +47,10 @@ describe("e2e: init, then a run", () => {
     expect(r.all).toMatch(/accepted/);
     expect(r.all).toMatch(/^\[worktree\] /m);
     const [runId] = await readdir(join(root, ".pairloop", "runs"));
-    // the last thing said is how to take the change or drop it
-    expect(r.all!.trim().split("\n").filter((l) => !l.startsWith("Files changed") && !l.startsWith(" ")).at(-1)).toBe(`Take the changes: pairloop apply ${runId} · drop them: pairloop discard ${runId}`);
+    // the files changed come first; the last thing said is how to take the change or drop it
+    const said = r.all!.trim().split("\n");
+    expect(said.at(-1)).toBe(`Take the changes: pairloop apply ${runId} · drop them: pairloop discard ${runId}`);
+    expect(said.findIndex((l) => l.startsWith("Files changed:"))).toBeLessThan(said.findIndex((l) => l.startsWith("Worktree: ")));
     // the project's own files are left alone until the change is taken
     expect(existsSync(join(root, "out.txt"))).toBe(false);
     const [id] = await readdir(join(root, ".pairloop", "runs"));

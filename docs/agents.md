@@ -96,7 +96,7 @@ app.listen(port);
 === END EDIT ===
 ```
 
-One EDIT block can hold several SEARCH/REPLACE pairs, applied in order, and an empty REPLACE deletes the lines. A new file, or one being rewritten almost completely, comes whole:
+One EDIT block can hold several SEARCH/REPLACE pairs, applied in order, each against the file as the pairs before it left it, and an empty REPLACE deletes the lines. The three lines that mark a pair are 7 characters long by default. When the text being changed has lines like them (a Markdown underline of `=======`, or a merge-conflict example), the model uses a longer run, the same length in all three: `<<<<<<<< SEARCH`, `========`, `>>>>>>>> REPLACE`. Inside a pair, only that pair's own markers count; every other line is text. A new file, or one being rewritten almost completely, comes whole:
 
 ```
 === FILE: src/health.ts ===
@@ -106,11 +106,13 @@ One EDIT block can hold several SEARCH/REPLACE pairs, applied in order, and an e
 
 This keeps a local model from retyping thousands of unchanged lines to add twenty, which is slow and leaves room for accidental changes.
 
-Before it asks, pairloop sends the current text of every path the model may write, so it can copy the lines it changes. A path that doesn't exist yet is marked as a new file. A file over 200,000 characters isn't sent, and a block for it is refused.
+Before it asks, pairloop sends the current text of every path the model may write, so it can copy the lines it changes. A path that doesn't exist yet is marked as a new file. A file over 200,000 characters, or one that isn't UTF-8 text, isn't sent, and a block for it is refused.
 
-A SEARCH has to match exactly one place in the file. Windows line ends in the file don't matter, and if nothing matches exactly pairloop tries once more ignoring spaces at the ends of lines. Nothing looser than that: a different indentation doesn't match. The file keeps its own line ends, its permissions and its final newline.
+A SEARCH has to match exactly one place in the file. Windows line ends in the file don't matter, and if nothing matches exactly pairloop tries once more ignoring spaces at the ends of lines. Nothing looser than that: a different indentation doesn't match. A SEARCH that matches one place exactly but two once those spaces are ignored is refused as ambiguous. The file keeps its permissions and its final newline, and each line keeps its own line end; an added line takes the one most of the file uses.
 
-pairloop writes only paths the plan lists under Files (plus paths named by findings in later rounds), whether the block is EDIT or FILE. It refuses `.git` anywhere in a path, the `.pairloop` folder, paths that leave the project and links that point outside it. An answer is applied whole or not at all: if any block is malformed, refused, or has a SEARCH that matches nowhere or more than once, nothing is written. pairloop then asks the model once more, saying exactly what failed, and applies the second answer the same way. If that one fails too, the step fails and the error lists each reason. Both answers and the follow-up are in the step's `<step>-<n>.out.txt`.
+pairloop writes only paths the plan lists under Files (plus paths named by findings in later rounds), whether the block is EDIT or FILE. It refuses `.git` anywhere in a path, the `.pairloop` folder, paths that leave the project and links that point outside it. An answer is applied whole or not at all: if any block is malformed, refused, or has a SEARCH that matches nowhere or more than once, nothing is written. pairloop then asks the model once more, saying exactly what failed (every failing pair, not just the first), and applies the second answer the same way. An answer with no blocks at all gets that second try too. If the second answer fails, the step fails and the error lists each reason. Both answers and the follow-up are in the step's `<step>-<n>.out.txt`.
+
+Files are written only once every block has passed: each to a temporary file first, then all of them moved into place. If the disk refuses a write, nothing is written and the step fails at once, without asking the model again, since it can't fix your disk.
 
 An endpoint cannot run the tests or the shell, so for hard work pick a tool that can, or use the endpoint as a planner or reviewer.
 

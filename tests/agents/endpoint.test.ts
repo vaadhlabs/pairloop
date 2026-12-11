@@ -135,15 +135,17 @@ describe("endpoint agent", () => {
 
   it("endpoint: a SEARCH that matches nowhere or twice writes nothing, the retry names it, and the second answer applies", async () => {
     const editOf = (search: string, replace: string) => `=== EDIT: a.ts ===\n<<<<<<< SEARCH\n${search}\n=======\n${replace}\n>>>>>>> REPLACE\n=== END EDIT ===`;
-    const answers = [`${editOf("x = 1;", "x = 9;")}\n${editOf("  missing();", "y")}\n=== FILE: b.ts ===\nnew\n=== END FILE ===`, editOf("x = 1;\nend();", "x = 9;\nend();")];
+    const pair = (search: string, replace: string) => `<<<<<<< SEARCH\n${search}\n=======\n${replace}\n>>>>>>> REPLACE`;
+    const answers = [`=== EDIT: a.ts ===\n${pair("x = 1;", "x = 9;")}\n${pair("  missing();", "y")}\n=== END EDIT ===\n=== FILE: b.ts ===\nnew\n=== END FILE ===`, editOf("x = 1;\nend();", "x = 9;\nend();")];
     const s = await stub(() => openai(answers[s.seen.length - 1]!));
     const t = await gitTask({ mode: "edit", allowedPaths: ["a.ts", "b.ts"] });
     await writeFile(join(t.cwd, "a.ts"), "x = 1;\nmid();\nx = 1;\nend();\n");
     const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
     const again = s.seen[1]!.body.messages[1].content as string;
-    expect(again).toContain("Your previous answer had these blocks:\n=== EDIT: a.ts ===\n=== EDIT: a.ts ===\n=== FILE: b.ts ===\n");
+    expect(again).toContain("Your previous answer had these blocks:\n=== EDIT: a.ts ===\n=== FILE: b.ts ===\n");
+    // every failing pair is named, its SEARCH's first line as it was sent, indentation included
     expect(again).toContain(
-      '- a.ts: the SEARCH text appears 2 times in a.ts; include more surrounding lines (SEARCH starting "x = 1;")\n- a.ts: the SEARCH text isn\'t in a.ts (SEARCH starting "missing();")\n',
+      '- a.ts: the SEARCH text appears 2 times in a.ts; include more surrounding lines (SEARCH starting "x = 1;")\n- a.ts: the SEARCH text isn\'t in a.ts (SEARCH starting "  missing();")\n',
     );
     expect(r.ok).toBe(true);
     expect(await readFile(join(t.cwd, "a.ts"), "utf8")).toBe("x = 1;\nmid();\nx = 9;\nend();\n");
@@ -152,14 +154,14 @@ describe("endpoint agent", () => {
   });
 
   it("endpoint: a second bad answer fails the step, writes nothing and lists the reasons", async () => {
-    const s = await stub(() => openai("=== EDIT: a.ts ===\n<<<<<<< SEARCH\nnope\n=======\ny\n>>>>>>> REPLACE\n=== END EDIT ===\n=== EDIT: a.ts ===\n<<<<<<< SEARCH\n=======\ny\n>>>>>>> REPLACE\n=== END EDIT ==="));
+    const s = await stub(() => openai("=== EDIT: a.ts ===\n<<<<<<< SEARCH\nnope\n=======\ny\n>>>>>>> REPLACE\n<<<<<<< SEARCH\n=======\ny\n>>>>>>> REPLACE\n=== END EDIT ===\n=== EDIT: a.ts ===\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n=== END EDIT ==="));
     const t = await gitTask({ mode: "edit", allowedPaths: ["a.ts"] });
     await writeFile(join(t.cwd, "a.ts"), "a\n");
     const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
     expect(s.seen).toHaveLength(2);
     expect(r.ok).toBe(false);
     expect(r.error).toBe(
-      'the edits could not be applied after one retry, so nothing was written:\n- a.ts: the SEARCH text isn\'t in a.ts (SEARCH starting "nope")\n- a.ts: an empty SEARCH; copy the lines to change from a.ts',
+      'the edits could not be applied after one retry, so nothing was written:\n- a.ts: the SEARCH text isn\'t in a.ts (SEARCH starting "nope")\n- a.ts: an empty SEARCH; copy the lines to change from a.ts\n- a.ts: not checked: an earlier block for this path failed',
     );
     expect(await readFile(join(t.cwd, "a.ts"), "utf8")).toBe("a\n");
   });
@@ -175,6 +177,10 @@ describe("endpoint agent", () => {
     expect(help).toMatch(/file that already exists, write an EDIT block/);
     expect(help).toMatch(/create a new file, or to rewrite a file almost completely, write a FILE block/);
     expect(help).toMatch(/SEARCH must copy the current lines exactly, indentation included/);
+    const flat = help.replace(/\s+/g, " ");
+    expect(flat).toContain("Each SEARCH must match the file as the pairs before it have changed it");
+    expect(flat).toContain("a line of 7 or more <, = or > characters, use a longer run than any in that text");
+    expect(flat).toContain("If a file's text is mostly such marker lines, prefer a FILE block");
     expect(help).toContain("Only these paths may be written:\na.ts\nsrc/b.ts\n\nAnything outside the blocks is ignored.");
   });
 
@@ -188,7 +194,7 @@ describe("endpoint agent", () => {
     expect(r.stdout).toContain("## retry");
   });
 
-  it("endpoint: a write that fails after others were written ends the step without a retry", async () => {
+  it("endpoint: when no file can be written the step fails at once: no retry, nothing written, the model is told nothing", async () => {
     if (process.platform === "win32" || process.getuid?.() === 0) return;
     const s = await stub(() => openai("=== FILE: a.txt ===\nA\n=== END FILE ===\n=== FILE: ro/b.txt ===\nB\n=== END FILE ==="));
     const t = await gitTask({ mode: "edit", allowedPaths: ["a.txt", "ro/b.txt"] });
@@ -198,16 +204,45 @@ describe("endpoint agent", () => {
       const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
       expect(s.seen).toHaveLength(1);
       expect(r.ok).toBe(false);
-      expect(r.error).toMatch(/^some files could not be written:\n- ro\/b\.txt: write failed: .*\nwritten: a\.txt$/);
+      expect(r.error).toMatch(/^writing the files failed, so nothing was written:\n- ro\/b\.txt: write failed: [^\n]+$/);
+      await expect(readFile(join(t.cwd, "a.txt"), "utf8")).rejects.toThrow();
     } finally {
       await chmod(join(t.cwd, "ro"), 0o755);
     }
   });
 
-  it("endpoint: edit with no blocks is not ok", async () => {
+  it("endpoint: a reply with no blocks gets one retry that says why; a second with none fails the step", async () => {
     const s = await stub(() => openai("I did nothing"));
     const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(await gitTask({ mode: "edit", allowedPaths: ["a.txt"] }));
+    expect(s.seen).toHaveLength(2);
+    const user = s.seen[0]!.body.messages[1].content as string;
+    expect((s.seen[1]!.body.messages[1].content as string).slice(user.length)).toBe(
+      "\n\n---\nNothing in your previous answer was written: no blocks found; markers must start at the beginning of a line.\n\nSend the blocks again.\n",
+    );
     expect(r.ok).toBe(false);
+    expect(r.error).toBe("no FILE or EDIT blocks in the reply");
+  });
+
+  it("endpoint: after a reply with no blocks, a second answer with blocks applies", async () => {
+    const s = await stub(() => openai(s.seen.length === 1 ? "  === FILE: a.txt ===\nA\n=== END FILE ===" : "=== FILE: a.txt ===\nA\n=== END FILE ==="));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["a.txt"] });
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    expect(r.ok, r.error).toBe(true);
+    expect(await readFile(join(t.cwd, "a.txt"), "utf8")).toBe("A\n");
+  });
+
+  it("editor prompt: a file that isn't UTF-8 is named as refused, its text never shown, and a block for it is refused", async () => {
+    const s = await stub(() => openai("=== FILE: l1.txt ===\ncafe\n=== END FILE ==="));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["l1.txt", "ok.txt"] });
+    await writeFile(join(t.cwd, "l1.txt"), Buffer.from("SECRET-LATIN1 caf\xe9\n", "latin1"));
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    const user = s.seen[0]!.body.messages[1].content as string;
+    expect(user).not.toContain("SECRET-LATIN1");
+    expect(user).toContain("### l1.txt\n(l1.txt isn't UTF-8 text, so it can't be edited here. Don't send a block for it.)");
+    expect(user.split("Only these paths may be written:\n")[1]!.split("\n\nAnything outside")[0]).toBe("ok.txt");
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain("- l1.txt: l1.txt isn't UTF-8 text, so it can't be edited here");
+    expect(await readFile(join(t.cwd, "l1.txt"), "latin1")).toBe("SECRET-LATIN1 caf\xe9\n");
   });
 
   it("endpoint: edit with no allowed paths fails before any request", async () => {
@@ -247,7 +282,7 @@ describe("endpoint agent", () => {
     const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
     expect(r.ok).toBe(true);
     const user = s.seen[0]!.body.messages[1].content as string;
-    expect(user).toContain("OLD CONTENT OF A");
+    expect(user).toContain("### a.txt\n\n--- begin a.txt ---\nOLD CONTENT OF A\n--- end a.txt ---");
     expect(user).toMatch(/sub\/new\.txt\s*\(new file/);
   });
 

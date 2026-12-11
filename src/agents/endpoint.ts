@@ -50,9 +50,14 @@ To change a file that already exists, write an EDIT block:
 
 - SEARCH must copy the current lines exactly, indentation included, with just enough lines around the change to
   match one place in the file (usually 2 to 5).
-- One EDIT block may hold several SEARCH/REPLACE pairs; they apply in order. Keep each pair small.
+- One EDIT block may hold several SEARCH/REPLACE pairs; they apply in order. Each SEARCH must match the file as the
+  pairs before it have changed it. Keep each pair small.
 - An empty REPLACE deletes the lines.
 - Never write out parts of the file you are not changing, except inside a SEARCH.
+- The three marker lines of a pair use 7 characters by default. If the text you search or replace contains a line
+  of 7 or more <, = or > characters, use a longer run than any in that text, the same length in all three lines:
+  <<<<<<<< SEARCH, ========, >>>>>>>> REPLACE.
+- If a file's text is mostly such marker lines, prefer a FILE block.
 
 To create a new file, or to rewrite a file almost completely, write a FILE block with the whole content:
 
@@ -67,8 +72,8 @@ ${paths.join("\n")}
 Anything outside the blocks is ignored.
 `;
 
-/** A rejected block as one line, with the first line of its SEARCH when it has one. */
-const rejectedLine = (r: Rejected) => `- ${r.path}: ${r.reason}${r.search ? ` (SEARCH starting "${r.search.trim().slice(0, 120)}")` : ""}`;
+/** A rejected block as one line, with the first line of its SEARCH, as the model sent it, when it has one. */
+const rejectedLine = (r: Rejected) => `- ${r.path}: ${r.reason}${r.search ? ` (SEARCH starting ${JSON.stringify(r.search.slice(0, 120))})` : ""}`;
 
 /**
  * The follow-up after an answer whose blocks couldn't all be applied: its block headers (not their text, which the
@@ -90,6 +95,17 @@ function retryNote(blocks: Block[], rejected: Rejected[]): string {
     "",
   ].join("\n");
 }
+
+/** The follow-up after an answer with no blocks at all. */
+const NO_BLOCKS_NOTE = [
+  "",
+  "",
+  "---",
+  "Nothing in your previous answer was written: no blocks found; markers must start at the beginning of a line.",
+  "",
+  "Send the blocks again.",
+  "",
+].join("\n");
 
 /** The first line of why git couldn't list a folder's files: git's own error when it gave one. */
 function listFailure(e: unknown): string {
@@ -482,15 +498,19 @@ export class EndpointAgent implements Agent {
       const blocks = parseBlocks(answer);
       return { blocks, ...(await applyBlocks(task.cwd, blocks, allowed, refuse, first ? { first } : {})) };
     };
-    // every block passed and a write still failed (disk full, permissions): some files are written, so no retry
-    const writeFailed = (a: { written: string[]; rejected: Rejected[] }, stdout: string) =>
-      fail(`some files could not be written:\n${a.rejected.map(rejectedLine).join("\n")}\nwritten: ${a.written.join(", ")}`, { stdout });
+    // every block passed and a write still failed (disk full, permissions): a local problem the model can't fix, so
+    // the step fails at once and the model is told nothing
+    const writeFailed = (a: { written: string[]; failed: Rejected[] }, stdout: string) =>
+      fail(
+        `${a.written.length ? `writing the files failed partway; ${a.written.join(", ")} replaced, the rest left as they were` : "writing the files failed, so nothing was written"}:\n${a.failed.map(rejectedLine).join("\n")}`,
+        { stdout },
+      );
     let applied = await apply(text);
     let log = text;
-    if (applied.written.length && applied.rejected.length) return writeFailed(applied, log);
-    if (applied.rejected.length) {
+    if (applied.failed.length) return writeFailed(applied, log);
+    if (applied.rejected.length || !applied.blocks.length) {
       // one more try, with exactly what failed, in the time the role has left; applied the same way, all or nothing
-      const note = retryNote(applied.blocks, applied.rejected);
+      const note = applied.blocks.length ? retryNote(applied.blocks, applied.rejected) : NO_BLOCKS_NOTE;
       const left = task.timeoutMs - (Date.now() - start);
       before += last;
       last = 0;
@@ -503,11 +523,12 @@ export class EndpointAgent implements Agent {
         return fail(again.error, { stdout: log, ...(again.stderr ? { stderr: again.stderr } : {}) });
       }
       if (again.truncated) return fail("the model stopped at its output limit before finishing", { stdout: log });
-      const firstTry = applied.rejected;
+      const firstTry = applied;
       applied = await apply(again.text);
-      if (applied.written.length && applied.rejected.length) return writeFailed(applied, log);
+      if (applied.failed.length) return writeFailed(applied, log);
+      if (!applied.blocks.length && !firstTry.blocks.length) return fail("no FILE or EDIT blocks in the reply", { stdout: log });
       // a second answer with no blocks leaves the first answer's reasons as the ones to fix
-      const reasons = applied.rejected.length ? applied.rejected.map(rejectedLine) : applied.blocks.length ? [] : [...firstTry.map(rejectedLine), "- the second answer had no FILE or EDIT blocks"];
+      const reasons = applied.rejected.length ? applied.rejected.map(rejectedLine) : applied.blocks.length ? [] : [...firstTry.rejected.map(rejectedLine), "- the second answer had no FILE or EDIT blocks"];
       if (reasons.length) return fail(`the edits could not be applied after one retry, so nothing was written:\n${reasons.join("\n")}`, { stdout: log });
     }
     if (!applied.written.length) return fail("no FILE or EDIT blocks in the reply", { stdout: log });

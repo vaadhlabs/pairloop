@@ -17,23 +17,34 @@ const HEADER = /^=== FILE: (.+?) ===[ \t]*$/;
 const END = /^=== END FILE ===[ \t]*$/;
 const EDIT_HEADER = /^=== EDIT: (.+?) ===[ \t]*$/;
 const EDIT_END = /^=== END EDIT ===[ \t]*$/;
-const SEARCH = /^<{7} SEARCH[ \t]*$/;
-const DIVIDER = /^={7}[ \t]*$/;
-const REPLACE = /^>{7} REPLACE[ \t]*$/;
+/** A pair opens with a run of 7 or more `<`; its divider and its REPLACE line use a run of the same length. */
+const SEARCH = /^(<{7,}) SEARCH[ \t]*$/;
+const ANY_DIVIDER = /^={7,}[ \t]*$/;
+const ANY_REPLACE = /^>{7,} REPLACE[ \t]*$/;
+const fence = (n: number) => ({
+  search: new RegExp(`^<{${n}} SEARCH[ \\t]*$`),
+  divider: new RegExp(`^={${n}}[ \\t]*$`),
+  replace: new RegExp(`^>{${n}} REPLACE[ \\t]*$`),
+});
+type Fence = ReturnType<typeof fence>;
 
 /**
  * Line scanner for FILE and EDIT blocks; every marker is a whole line. A FILE block is malformed (and never written)
- * when it holds a nested header, never closes, or is followed by a stray END line (the file's own content contained
- * the END marker). An EDIT block is malformed when its markers come out of order, a pair lacks `=======` or
- * `>>>>>>> REPLACE`, `=== END EDIT ===` comes inside a pair, it never closes, or it holds no pair. Inside a pair
- * every line is text, whatever it looks like, except the pair's own markers and `=== END EDIT ===`.
+ * when it holds a nested FILE header, never closes, or is followed by a stray END line (the file's own content
+ * contained the END marker); inside it, an EDIT header is content. An EDIT block is malformed when its markers come
+ * out of order, a pair lacks its divider or REPLACE line, a pair or the block never closes, or it holds no pair.
+ *
+ * A pair opens with N ≥ 7 `<` and ` SEARCH`; its divider is exactly N `=` and it closes with exactly N `>` and
+ * ` REPLACE`. Inside a pair every other line is text, whatever it looks like: markers of another length, FILE and
+ * EDIT headers, `=== END EDIT ===`. So a model editing text full of 7-character markers uses a longer fence.
  */
 export function parseBlocks(text: string): Block[] {
   // A reply written with CRLF line ends loses one trailing \r per line; an LF reply keeps its bytes.
   const crlf = text.includes("\r\n");
   const out: Block[] = [];
+  type Edit = { block: EditBlock; state: "between" | "search" | "replace" | "skip"; pair: EditPair; fence: Fence };
   let file: { lines: string[]; block: FileBlock } | null = null;
-  let edit: { block: EditBlock; state: "between" | "search" | "replace" | "skip"; pair: EditPair } | null = null;
+  let edit: Edit | null = null;
   let last: FileBlock | null = null;
   const openHeader = (l: string): boolean => {
     const h = HEADER.exec(l);
@@ -42,7 +53,7 @@ export function parseBlocks(text: string): Block[] {
       file = { lines: [], block: { path: h[1]!.trim(), content: "" } };
       out.push(file.block);
     } else if (e) {
-      edit = { block: { path: e[1]!.trim(), pairs: [] }, state: "between", pair: { search: [], replace: [] } };
+      edit = { block: { path: e[1]!.trim(), pairs: [] }, state: "between", pair: { search: [], replace: [] }, fence: fence(7) };
       out.push(edit.block);
     } else return false;
     last = null;
@@ -60,8 +71,8 @@ export function parseBlocks(text: string): Block[] {
         f.block.content = f.lines.join("\n");
         last = f.block;
         file = null;
-      } else if (HEADER.test(l) || EDIT_HEADER.test(l)) {
-        f.block.malformed = `nested ${HEADER.test(l) ? "FILE" : "EDIT"} header inside a block`;
+      } else if (HEADER.test(l)) {
+        f.block.malformed = "nested FILE header inside a block";
         f.block.content = f.lines.join("\n");
         file = null;
         openHeader(l);
@@ -69,8 +80,9 @@ export function parseBlocks(text: string): Block[] {
       continue;
     }
     if (edit) {
-      const e: { block: EditBlock; state: "between" | "search" | "replace" | "skip"; pair: EditPair } = edit;
+      const e: Edit = edit;
       if (e.state === "between" || e.state === "skip") {
+        const open = SEARCH.exec(l);
         if (EDIT_END.test(l)) {
           if (!e.block.malformed && e.block.pairs.length === 0) e.block.malformed = "no SEARCH/REPLACE pair in the EDIT block";
           edit = null;
@@ -79,28 +91,28 @@ export function parseBlocks(text: string): Block[] {
           edit = null;
           openHeader(l);
         } else if (e.state === "skip") continue;
-        else if (SEARCH.test(l)) {
+        else if (open) {
           e.state = "search";
           e.pair = { search: [], replace: [] };
-        } else if (DIVIDER.test(l)) bad("======= before <<<<<<< SEARCH");
-        else if (REPLACE.test(l)) bad(">>>>>>> REPLACE before <<<<<<< SEARCH");
+          e.fence = fence(open[1]!.length);
+        } else if (ANY_DIVIDER.test(l)) bad("======= before <<<<<<< SEARCH");
+        else if (ANY_REPLACE.test(l)) bad(">>>>>>> REPLACE before <<<<<<< SEARCH");
         // anything else between pairs is the model talking; it is ignored
         continue;
       }
-      if (EDIT_END.test(l)) {
-        bad("=== END EDIT === inside a SEARCH/REPLACE pair");
-        edit = null;
-      } else if (e.state === "search") {
-        if (DIVIDER.test(l)) e.state = "replace";
-        else if (REPLACE.test(l)) bad("missing ======= between SEARCH and REPLACE");
-        else if (SEARCH.test(l)) bad("<<<<<<< SEARCH inside a SEARCH");
+      // inside a pair only the pair's own markers count
+      const f = e.fence;
+      if (e.state === "search") {
+        if (f.divider.test(l)) e.state = "replace";
+        else if (f.replace.test(l)) bad("missing ======= between SEARCH and REPLACE");
+        else if (f.search.test(l)) bad("<<<<<<< SEARCH inside a SEARCH");
         else e.pair.search.push(l);
       } else {
-        if (REPLACE.test(l)) {
+        if (f.replace.test(l)) {
           e.block.pairs.push(e.pair);
           e.state = "between";
-        } else if (DIVIDER.test(l)) bad("a second ======= in one SEARCH/REPLACE pair");
-        else if (SEARCH.test(l)) bad("missing >>>>>>> REPLACE before the next <<<<<<< SEARCH");
+        } else if (f.divider.test(l)) bad("a second ======= in one SEARCH/REPLACE pair");
+        else if (f.search.test(l)) bad("missing >>>>>>> REPLACE before the next <<<<<<< SEARCH");
         else e.pair.replace.push(l);
       }
       continue;
@@ -112,8 +124,12 @@ export function parseBlocks(text: string): Block[] {
   }
   if (file) (file as { block: FileBlock }).block.malformed = "block never closed";
   if (edit) {
-    const e = edit as { block: EditBlock };
-    if (!e.block.malformed) e.block.malformed = "block never closed (no === END EDIT ===)";
+    const e = edit as Edit;
+    if (!e.block.malformed) {
+      e.block.malformed = e.state === "search" || e.state === "replace"
+        ? "a SEARCH/REPLACE pair never closed (no >>>>>>> REPLACE before the end of the answer)"
+        : "block never closed (no === END EDIT ===)";
+    }
   }
   return out;
 }
@@ -165,11 +181,24 @@ export async function checkPath(root: string, raw: string, allowed?: Set<string>
 
 export type Rejected = { path: string; reason: string; search?: string };
 
-/** The file's lines, whether it uses CRLF throughout, and whether it ends with a newline. */
-function splitText(text: string): { lines: string[]; crlf: boolean } {
-  const crlf = text.includes("\r\n") && !/(^|[^\r])\n/.test(text);
-  return { lines: (crlf ? text.replace(/\r\n/g, "\n") : text).split("\n"), crlf };
+/** The text of a file's bytes, or null when they aren't UTF-8 that reads back to exactly the same bytes. */
+export function utf8Text(bytes: Buffer): string | null {
+  const text = bytes.toString("utf8");
+  return Buffer.from(text, "utf8").equals(bytes) ? text : null;
 }
+
+/** Why a file whose bytes aren't UTF-8 is refused, for an EDIT or a FILE block alike. */
+export const notUtf8 = (path: string) => `${path} isn't UTF-8 text, so it can't be edited here`;
+
+/** A file as lines without their `\r`, and which lines had one, so each line keeps its own ending. */
+type Lines = { text: string[]; cr: boolean[] };
+
+function splitLines(text: string): Lines {
+  const raw = text.split("\n");
+  return { text: raw.map((l) => l.replace(/\r$/, "")), cr: raw.map((l) => l.endsWith("\r")) };
+}
+
+const joinLines = (l: Lines) => l.text.map((t, i) => (l.cr[i] ? `${t}\r` : t)).join("\n");
 
 /** Where `search` matches `lines` (as whole lines), compared with `same`. */
 function matches(lines: string[], search: string[], same: (a: string, b: string) => boolean): number[] {
@@ -179,33 +208,66 @@ function matches(lines: string[], search: string[], same: (a: string, b: string)
   }
   return at;
 }
+const exact = (a: string, b: string) => a === b;
+const loose = (a: string, b: string) => a.trimEnd() === b.trimEnd();
 
 /**
- * The file's text after one EDIT block's pairs, or why a pair can't apply. A SEARCH must match exactly one place;
- * when nothing matches exactly, trailing whitespace on each line is ignored once more, and nothing fuzzier.
+ * The file's text after one EDIT block's pairs, and every pair that couldn't apply. A SEARCH must match exactly
+ * one place, ignoring each line's `\r`; when nothing matches exactly, trailing whitespace is ignored once more, and
+ * nothing fuzzier. A SEARCH that matches once exactly but more than once without trailing whitespace is ambiguous.
+ * A failed pair is skipped and the next is checked against the text so far. Each replaced line keeps the ending of
+ * the line it replaces; added lines take the ending most of the file's lines have. `original` is the file as it is
+ * on disk, to tell when an earlier pair in the answer made the copy that makes a SEARCH ambiguous.
  */
-export function applyPairs(text: string, path: string, pairs: EditPair[]): { text: string } | Rejected {
-  const { lines: start, crlf } = splitText(text);
-  let lines = start;
+export function applyPairs(text: string, path: string, pairs: EditPair[], original = text): { text: string; rejected: Rejected[] } {
+  const lines = splitLines(text);
+  // every line but the last is followed by \n; the usual ending is the one most of those have
+  const ends = lines.cr.slice(0, -1);
+  const crlf = ends.filter(Boolean).length > ends.length / 2;
+  const disk = splitLines(original).text;
+  const rejected: Rejected[] = [];
   for (const pair of pairs) {
     const search = pair.search;
     const first = search.find((l) => l.trim()) ?? "";
-    if (!search.some((l) => l.trim())) return { path, reason: `an empty SEARCH; copy the lines to change from ${path}`, search: first };
-    let at = matches(lines, search, (a, b) => a === b);
-    if (at.length === 0) at = matches(lines, search, (a, b) => a.trimEnd() === b.trimEnd());
-    if (at.length === 0) return { path, reason: `the SEARCH text isn't in ${path}`, search: first };
-    if (at.length > 1) return { path, reason: `the SEARCH text appears ${at.length} times in ${path}; include more surrounding lines`, search: first };
-    lines = [...lines.slice(0, at[0]), ...pair.replace, ...lines.slice(at[0]! + search.length)];
+    const fail = (reason: string) => rejected.push({ path, reason, search: first });
+    if (!first) {
+      fail(`an empty SEARCH; copy the lines to change from ${path}`);
+      continue;
+    }
+    const same = matches(lines.text, search, exact);
+    const near = matches(lines.text, search, loose);
+    // one exact match is still ambiguous when trailing whitespace hides another
+    if (same.length > 1 || near.length > 1) {
+      const strict = same.length > 1;
+      const n = strict ? same.length : near.length;
+      const copied = matches(disk, search, strict ? exact : loose).length < n ? " (an earlier pair in this answer made a copy of it)" : "";
+      fail(`the SEARCH text appears ${n} times in ${path}${strict ? "" : " when trailing spaces are ignored"}${copied}; include more surrounding lines`);
+      continue;
+    }
+    const at = same[0] ?? near[0];
+    if (at === undefined) {
+      fail(`the SEARCH text isn't in ${path}`);
+      continue;
+    }
+    const cr = pair.replace.map((_, j) => (j < search.length ? lines.cr[at + j]! : crlf));
+    lines.text.splice(at, search.length, ...pair.replace);
+    lines.cr.splice(at, search.length, ...cr);
   }
-  const joined = lines.join("\n");
-  return { text: crlf ? joined.replace(/\n/g, "\r\n") : joined };
+  return { text: joinLines(lines), rejected };
 }
 
 /**
  * Applies one answer's blocks all or nothing. Every block's path goes through the same checks (`opts.first`, then
- * checkPath, the allowed paths and the caller's refusals), whether it is a FILE or an EDIT; blocks for one path apply in order; every
- * new content is worked out in memory first. Only when every block is valid is anything written, each file
- * atomically, keeping its mode and its trailing newline. Otherwise `written` is empty and `rejected` says why.
+ * checkPath, the allowed paths and the caller's refusals), whether it is a FILE or an EDIT; blocks for one path
+ * apply in order, and every pair of every block is checked, so `rejected` lists every failure. Once a block for a
+ * path fails, later blocks for it are not checked. Every new content is worked out in memory first, and a file
+ * whose bytes aren't UTF-8 is refused.
+ *
+ * Only when every block is valid is anything written: every file to a temp file beside it first, keeping its mode
+ * and its trailing newline, and only when all of those are written are they renamed into place. A temp write that
+ * fails removes the temp files and writes nothing. A rename that fails (rare) stops there: `written` names exactly
+ * the files already replaced. Write failures come back in `failed`, apart from `rejected`: they are local problems,
+ * not the model's to fix.
  */
 export async function applyBlocks(
   root: string,
@@ -213,59 +275,86 @@ export async function applyBlocks(
   allowedPaths: string[],
   refuse: Map<string, string> = new Map(),
   opts: { first?: (path: string) => string | undefined } = {},
-): Promise<{ written: string[]; rejected: Rejected[] }> {
+): Promise<{ written: string[]; rejected: Rejected[]; failed: Rejected[] }> {
   const allowed = new Set(allowedPaths.map(normalise));
   const rejected: Rejected[] = [];
   // path → its content after the blocks so far, and what it was on disk
-  const next = new Map<string, { content: string; old: { mode: number; endsNl: boolean } | null }>();
+  const next = new Map<string, { content: string; disk: string; old: { mode: number; endsNl: boolean } | null }>();
+  // paths with a failed block: their later blocks are not checked
+  const broken = new Set<string>();
   for (const b of blocks) {
+    const key = normalise(b.path);
+    const reject = (r: Rejected, path = key) => {
+      rejected.push(r);
+      broken.add(path);
+    };
+    if (broken.has(key)) {
+      rejected.push({ path: b.path, reason: "not checked: an earlier block for this path failed" });
+      continue;
+    }
     // the caller's own refusal comes before any other (a workspace run's "not in a workspace member")
     const before = opts.first?.(b.path);
     if (before) {
-      rejected.push({ path: b.path, reason: before });
+      reject({ path: b.path, reason: before });
       continue;
     }
     if (b.malformed) {
-      rejected.push({ path: b.path, reason: b.malformed });
+      reject({ path: b.path, reason: b.malformed });
       continue;
     }
     const c = await checkPath(root, b.path, allowed);
     if ("reason" in c) {
-      rejected.push({ path: b.path, reason: c.reason });
+      reject({ path: b.path, reason: c.reason });
+      continue;
+    }
+    if (broken.has(c.path)) {
+      rejected.push({ path: b.path, reason: "not checked: an earlier block for this path failed" });
       continue;
     }
     const refused = refuse.get(c.path);
     if (refused) {
-      rejected.push({ path: b.path, reason: refused });
+      reject({ path: b.path, reason: refused }, c.path);
       continue;
     }
     const target = join(root, c.path);
     let entry = next.get(c.path);
     if (!entry) {
       const st = await lstat(target).catch(() => null);
-      const text = st?.isFile() ? await readFile(target, "utf8") : null;
-      entry = { content: text ?? "", old: st?.isFile() ? { mode: st.mode, endsNl: text!.endsWith("\n") } : null };
       if (st && !st.isFile()) {
-        rejected.push({ path: b.path, reason: "not a regular file" });
+        reject({ path: b.path, reason: "not a regular file" }, c.path);
         continue;
       }
       if (isEdit(b) && !st) {
-        rejected.push({ path: b.path, reason: `${c.path} doesn't exist; create it with a FILE block` });
+        reject({ path: b.path, reason: `${c.path} doesn't exist; create it with a FILE block` }, c.path);
         continue;
       }
+      const text = st ? utf8Text(await readFile(target)) : "";
+      if (text === null) {
+        reject({ path: b.path, reason: notUtf8(c.path) }, c.path);
+        continue;
+      }
+      entry = { content: text, disk: text, old: st ? { mode: st.mode, endsNl: text.endsWith("\n") } : null };
     }
     if (isEdit(b)) {
-      const r = applyPairs(entry.content, c.path, b.pairs);
-      if ("reason" in r) {
-        rejected.push(r);
+      const r = applyPairs(entry.content, c.path, b.pairs, entry.disk);
+      if (r.rejected.length) {
+        for (const x of r.rejected) reject(x, c.path);
         continue;
       }
       next.set(c.path, { ...entry, content: r.text });
     } else next.set(c.path, { ...entry, content: b.content });
   }
-  if (rejected.length) return { written: [], rejected };
+  if (rejected.length) return { written: [], rejected, failed: [] };
+  return writeAll(root, next);
+}
 
-  const written: string[] = [];
+/** Writes every file to a temp file, then renames them all into place; see applyBlocks. */
+async function writeAll(
+  root: string,
+  next: Map<string, { content: string; old: { mode: number; endsNl: boolean } | null }>,
+): Promise<{ written: string[]; rejected: Rejected[]; failed: Rejected[] }> {
+  const temps: Array<{ path: string; tmp: string; target: string }> = [];
+  const failed: Rejected[] = [];
   for (const [path, { content: text, old }] of next) {
     const target = join(root, path);
     const tmp = `${target}.pairloop-${randomBytes(4).toString("hex")}.tmp`;
@@ -275,15 +364,31 @@ export async function applyBlocks(
       let content = text;
       const endsNl = old ? old.endsNl : true;
       if (endsNl && content !== "" && !content.endsWith("\n")) content += "\n";
+      temps.push({ path, tmp, target });
       await writeFile(tmp, content);
       // A rewrite keeps the file's permission bits (an executable script stays executable).
       if (old) await chmod(tmp, old.mode & 0o7777);
-      await rename(tmp, target);
-      written.push(path);
     } catch (e) {
-      await rm(tmp, { force: true });
-      rejected.push({ path, reason: `write failed: ${(e as Error).message}` });
+      failed.push({ path, reason: `write failed: ${(e as Error).message}` });
+      break;
     }
   }
-  return { written, rejected };
+  const cleanUp = (from: number) => Promise.all(temps.slice(from).map((t) => rm(t.tmp, { force: true })));
+  if (failed.length) {
+    await cleanUp(0);
+    return { written: [], rejected: [], failed };
+  }
+  const written: string[] = [];
+  for (const [i, t] of temps.entries()) {
+    try {
+      await rename(t.tmp, t.target);
+      written.push(t.path);
+    } catch (e) {
+      failed.push({ path: t.path, reason: `write failed: ${(e as Error).message}` });
+      for (const rest of temps.slice(i + 1)) failed.push({ path: rest.path, reason: "not written: an earlier file couldn't be replaced" });
+      await cleanUp(i);
+      break;
+    }
+  }
+  return { written, rejected: [], failed };
 }

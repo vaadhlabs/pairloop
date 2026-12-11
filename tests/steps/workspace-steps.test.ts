@@ -184,7 +184,7 @@ describe("workspace steps: Tests fail budget", () => {
         role: "implementer", mode: "edit", cwd: root, runDir, promptFile, systemText: "", timeoutMs: 5000, allowedPaths: ["m1/a.ts"], members: six,
       });
       expect(r.ok).toBe(true);
-      expect(sent).toContain("<<<<<<< current text\nexport const a = 1;\n>>>>>>> end of m1/a.ts");
+      expect(sent).toContain("--- begin m1/a.ts ---\nexport const a = 1;\n--- end m1/a.ts ---");
       expect(await readFile(join(root, "m1", "a.ts"), "utf8")).toBe("export const a = 2;\n");
     } finally {
       await new Promise((r) => server.close(r));
@@ -357,7 +357,7 @@ describe("workspace steps: file access", () => {
     expect(retry).not.toContain("- strapi/a.ts:");
     // the model saw the member file's text under its prefixed path, and never the ignored file
     const sent = userText(0);
-    expect(sent).toContain("### strapi/a.ts\n\n<<<<<<< current text\nold\n>>>>>>> end of strapi/a.ts");
+    expect(sent).toContain("### strapi/a.ts\n\n--- begin strapi/a.ts ---\nold\n--- end strapi/a.ts ---");
     expect(sent).toContain("### web/new.ts\n(new file; it doesn't exist yet)");
     expect(sent).not.toContain("SECRET=1");
     expect(sent).toMatch(/Only these paths may be written:\nstrapi\/a\.ts\nweb\/new\.ts\n/);

@@ -22,7 +22,7 @@ import { AgentFailure, agentFailure } from "../steps/output.js";
 import { stuckSignals } from "../steps/stuck.js";
 import { runTests } from "../steps/tests.js";
 import { loadPlan, readReview, readReviewIfAny, testResult } from "./files.js";
-import { bestRoundMessage, nextLines, patchFiles, summaryLines, workspaceLines, worktreeLines, writeResultPatches } from "./finish.js";
+import { bestRoundMessage, filesChangedText, nextLines, patchFiles, summaryLines, workspaceLines, worktreeLines, writeResultPatches } from "./finish.js";
 import { Aborted, assertMembersUnmoved, headState, readOnly, requireGreenTests, Stop, unverifiedOf, verifyOrRestore, type TreeOpts } from "./guard.js";
 import { createRunTree, keepRunTree, keptTreesWarning, removeRunTree } from "../worktree/tree.js";
 import type { Workspace } from "../workspace/file.js";
@@ -58,6 +58,11 @@ export type LoopOptions = {
    * minute. Left out: a plain line through `log`.
    */
   progress?: ProgressSink;
+  /**
+   * Say what the run changed (`Files changed:`) at its end, just before the line that says what to do next, so
+   * that line is the last one. The command line and the MCP server ask for it.
+   */
+  filesChanged?: boolean;
 };
 export type LoopResult = { runId: string; exitCode: 0 | 1 | 3; status: Status };
 
@@ -76,6 +81,8 @@ type Run = {
   signal?: AbortSignal;
   log(m: string): void;
   ctx: StepContext;
+  /** LoopOptions.filesChanged */
+  filesChanged: boolean;
 };
 
 const EDIT_STEPS: Step[] = ["build", "fix", "escalate"];
@@ -107,7 +114,7 @@ function makeRun(project: string, dir: string, config: Config, bare: Run["agents
     ...(ws ? { workspace: { file: ws.file, stateDir: ws.stateDir, tests } } : worktree ? { project, links } : {}),
     ...(opts.signal ? { signal: opts.signal } : {}),
   };
-  return { root, project, members, worktree, dir, config, agents, status, log, ctx, ...(opts.signal ? { signal: opts.signal } : {}) };
+  return { root, project, members, worktree, dir, config, agents, status, log, ctx, filesChanged: opts.filesChanged === true, ...(opts.signal ? { signal: opts.signal } : {}) };
 }
 
 const treeOpts = (run: Run): TreeOpts => ({ worktree: run.worktree });
@@ -340,7 +347,14 @@ async function handBack(run: Run): Promise<void> {
   };
   const written = await writeResultPatches(run.dir, run.status, run.members, say);
   const lines = run.status.members ? workspaceLines(run.status, written) : worktreeLines(run.status, written[0]?.file ?? null);
-  for (const line of [...lines, ...nextLines(run.status)]) say(line);
+  for (const line of [...(await filesLines(run)), ...lines, ...nextLines(run.status)]) say(line);
+}
+
+/** The run's `Files changed:` lines when the caller asked for them; none when they can't be worked out. */
+async function filesLines(run: Run): Promise<string[]> {
+  if (!run.filesChanged) return [];
+  const text = await filesChangedText(run.project, run.status).catch(() => null);
+  return text ? [text] : [];
 }
 
 /** An edit step that was cut short starts again from the tree it began with; the half-done tree is kept. */
@@ -439,18 +453,22 @@ async function end(run: Run, state: Status["state"], exitCode: LoopResult["exitC
   if (reason) status.reason = reason;
   else delete status.reason;
   await save(run);
+  // a worktree run lists its files, then says what to do next, after where its work is, when it hands the work back
+  const files = run.worktree ? [] : await filesLines(run);
   if (state === "interrupted") {
+    for (const line of files) run.log(line);
     run.log(`Interrupted during ${status.step}; ${NAME} resume ${status.id}${workspaceArg(status.workspace)} continues from there.`);
   } else if (state === "error") {
     run.log(`Error during ${status.step}: ${reason}`);
     if (outFile) run.log(`see ${shownPath(outFile)}`);
+    for (const line of files) run.log(line);
     run.log(`Fix the cause, then ${NAME} resume ${status.id}${workspaceArg(status.workspace)} runs ${status.step} again.`);
   } else {
     const best = bestRoundMessage(status);
     if (best) run.log(best);
     const last = status.last_review_round ? await readReview(run.dir, status.last_review_round) : null;
     for (const line of await summaryLines(run.dir, status, last)) run.log(line);
-    // a worktree run says what to do next after where its work is, when it hands the work back
+    for (const line of files) run.log(line);
     if (!run.worktree) for (const line of nextLines(status)) run.log(line);
   }
   return { runId: status.id, exitCode, status };

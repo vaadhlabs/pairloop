@@ -6,7 +6,7 @@ import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/proto
 import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import { resolve } from "node:path";
 import { z } from "zod";
-import { filesChangedText, oneWordProblem } from "../commands/run.js";
+import { oneWordProblem } from "../commands/run.js";
 import { statusText } from "../commands/status.js";
 import { NAME } from "../constants.js";
 import { refuseOldDir } from "../commands/common.js";
@@ -103,11 +103,10 @@ export async function startMcpServer(opts: { root: string; transport?: Transport
       notify(m);
     };
     try {
-      const result = await start({ signal: ac.signal, log, progress: { line: notify } });
+      // the same file list the CLI prints, before the run's next step
+      const result = await start({ signal: ac.signal, log, progress: { line: notify }, filesChanged: true });
       await sending;
-      // the same file list the CLI prints after a run
-      const files = await filesChangedText(top, result).catch(() => null);
-      const text = [...lead, ...lines, ...(files ? [files] : []), `exit code: ${result.exitCode}`, `run: ${result.runId}`];
+      const text = [...lead, ...lines, `exit code: ${result.exitCode}`, `run: ${result.runId}`];
       return reply(text.join("\n"), result.exitCode === 1);
     } catch (err) {
       await sending;

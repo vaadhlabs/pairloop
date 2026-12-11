@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readdir } from "node:fs/promises";
 import { applyBlocks, parseBlocks } from "../../src/agents/editor.js";
 
 const dirs: string[] = [];
@@ -101,6 +102,10 @@ describe("editor", () => {
   it("editor: a file containing the END marker is rejected, not truncated", async () => {
     const r = await root();
     const text = "=== FILE: a.md ===\nbefore\n=== END FILE ===\nafter\n=== END FILE ===\n=== FILE: b.txt ===\nok\n=== END FILE ===";
+    expect(parseBlocks(text)).toEqual([
+      { path: "a.md", content: "before", malformed: "content contains the END FILE marker; block is ambiguous" },
+      { path: "b.txt", content: "ok" },
+    ]);
     const res = await applyBlocks(r, parseBlocks(text), ["a.md", "b.txt"]);
     expect(res.written).toEqual([]);
     expect(res.rejected).toHaveLength(1);
@@ -111,6 +116,11 @@ describe("editor", () => {
   it("editor: a nested FILE header or unclosed block is malformed", async () => {
     const r = await root();
     const text = "=== FILE: a.md ===\nx\n=== FILE: b.md ===\ny\n=== END FILE ===\n=== FILE: c.md ===\nnever closed";
+    expect(parseBlocks(text)).toEqual([
+      { path: "a.md", content: "x", malformed: "nested FILE header inside a block" },
+      { path: "b.md", content: "y" },
+      { path: "c.md", content: "", malformed: "block never closed" },
+    ]);
     const res = await applyBlocks(r, parseBlocks(text), ["a.md", "b.md", "c.md"]);
     expect(res.written).toEqual([]);
     expect(res.rejected.map((x) => x.path)).toEqual(["a.md", "c.md"]);
@@ -190,7 +200,7 @@ describe("editor: EDIT blocks", () => {
   it("names a malformed EDIT block", () => {
     const cases: Array<[string, string]> = [
       ["=== EDIT: a.ts ===\n<<<<<<< SEARCH\nx\n>>>>>>> REPLACE\n=== END EDIT ===", "missing ======="],
-      ["=== EDIT: a.ts ===\n<<<<<<< SEARCH\nx\n=======\ny\n=== END EDIT ===", "=== END EDIT === inside a SEARCH/REPLACE pair"],
+      ["=== EDIT: a.ts ===\n<<<<<<< SEARCH\nx\n=======\ny\n=== END EDIT ===", "a SEARCH/REPLACE pair never closed"],
       ["=== EDIT: a.ts ===\n=======\n=== END EDIT ===", "======= before <<<<<<< SEARCH"],
       ["=== EDIT: a.ts ===\n<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE\n", "block never closed"],
       ["=== EDIT: a.ts ===\nI changed it\n=== END EDIT ===", "no SEARCH/REPLACE pair"],
@@ -209,7 +219,7 @@ describe("editor: EDIT blocks", () => {
     await writeFile(join(r, "big.ts"), before);
     await chmod(join(r, "big.ts"), 0o755);
     const res = await applyBlocks(r, parseBlocks(edit("big.ts", [`${lines[499]}\n${lines[500]}`, `${lines[499]}\n  added();\n${lines[500]}`])), ["big.ts"]);
-    expect(res).toEqual({ written: ["big.ts"], rejected: [] });
+    expect(res).toEqual({ written: ["big.ts"], rejected: [], failed: [] });
     const after = await readFile(join(r, "big.ts"), "utf8");
     expect(after).toBe([...lines.slice(0, 500), "  added();", ...lines.slice(500)].join("\n") + "\n");
     if (process.platform !== "win32") expect((await stat(join(r, "big.ts"))).mode & 0o777).toBe(0o755);
@@ -239,7 +249,7 @@ describe("editor: EDIT blocks", () => {
     expect(ok.rejected).toEqual([]);
     expect(await readFile(join(r, "a.py"), "utf8")).toBe("def f():\n    return 2\n");
     const bad = await applyBlocks(r, parseBlocks(edit("a.py", ["  return 2", "  return 3"])), ["a.py"]);
-    expect(bad).toEqual({ written: [], rejected: [{ path: "a.py", reason: "the SEARCH text isn't in a.py", search: "  return 2" }] });
+    expect(bad).toEqual({ written: [], rejected: [{ path: "a.py", reason: "the SEARCH text isn't in a.py", search: "  return 2" }], failed: [] });
   });
 
   it("zero or two matches reject the answer and write nothing, a new file included", async () => {
@@ -250,7 +260,7 @@ describe("editor: EDIT blocks", () => {
     expect(res.written).toEqual([]);
     expect(res.rejected).toEqual([
       { path: "a.txt", reason: "the SEARCH text appears 2 times in a.txt; include more surrounding lines", search: "x" },
-      { path: "a.txt", reason: "the SEARCH text isn't in a.txt", search: "nope" },
+      { path: "a.txt", reason: "not checked: an earlier block for this path failed" },
     ]);
     expect(await readFile(join(r, "a.txt"), "utf8")).toBe("x\ny\nx\n");
     expect(await exists(join(r, "new.txt"))).toBe(false);
@@ -260,7 +270,7 @@ describe("editor: EDIT blocks", () => {
     const r = await root();
     await writeFile(join(r, "a.txt"), "keep\nold\n");
     const res = await applyBlocks(r, parseBlocks(`=== FILE: src/new.txt ===\nnew\n=== END FILE ===\n${edit("a.txt", ["old", "new"])}`), ["a.txt", "src/new.txt"]);
-    expect(res).toEqual({ written: ["src/new.txt", "a.txt"], rejected: [] });
+    expect(res).toEqual({ written: ["src/new.txt", "a.txt"], rejected: [], failed: [] });
     expect(await readFile(join(r, "a.txt"), "utf8")).toBe("keep\nnew\n");
   });
 
@@ -287,3 +297,152 @@ describe("editor: EDIT blocks", () => {
   });
 });
 
+
+// ---- review fixes: fences, encodings, writes, every failure -------------------------------------
+
+/** An EDIT block whose pairs use a fence of `n` characters. */
+const fenced = (n: number, path: string, ...pairs: Array<[string, string]>) =>
+  `=== EDIT: ${path} ===\n${pairs
+    .map(([a, b]) => `${"<".repeat(n)} SEARCH\n${a}${a ? "\n" : ""}${"=".repeat(n)}\n${b}${b ? "\n" : ""}${">".repeat(n)} REPLACE\n`)
+    .join("")}=== END EDIT ===\n`;
+
+describe("editor: fence length", () => {
+  it("a longer fence makes 7-character marker lines, block markers and END EDIT plain text inside a pair", () => {
+    const inner = "<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\n=== END EDIT ===\n=== FILE: x.ts ===";
+    expect(parseBlocks(fenced(8, "a.md", ["intro", `intro\n${inner}`]))).toEqual([
+      { path: "a.md", pairs: [{ search: ["intro"], replace: ["intro", ...inner.split("\n")] }] },
+    ]);
+  });
+
+  it("only a divider and REPLACE of the SEARCH's own length close it; other lengths are text", () => {
+    const text = "=== EDIT: a.md ===\n<<<<<<<<< SEARCH\n========\n==========\n=========\n>>>>>>>> REPLACE\n>>>>>>>>> REPLACE\n=== END EDIT ===\n";
+    expect(parseBlocks(text)).toEqual([{ path: "a.md", pairs: [{ search: ["========", "=========="], replace: [">>>>>>>> REPLACE"] }] }]);
+  });
+
+  it("a REPLACE holding default-length markers is malformed with the default fence, never split, and applies with a longer one", async () => {
+    const r = await root();
+    await writeFile(join(r, "help.md"), "Use this:\nTODO\n");
+    const example = "<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE";
+    const short = parseBlocks(fenced(7, "help.md", ["TODO", example]));
+    expect(short).toHaveLength(1);
+    expect(short[0]).toMatchObject({ path: "help.md", malformed: expect.any(String) });
+    expect((await applyBlocks(r, short, ["help.md"])).written).toEqual([]);
+    const res = await applyBlocks(r, parseBlocks(fenced(8, "help.md", ["TODO", example])), ["help.md"]);
+    expect(res).toEqual({ written: ["help.md"], rejected: [], failed: [] });
+    expect(await readFile(join(r, "help.md"), "utf8")).toBe(`Use this:\n${example}\n`);
+  });
+
+  it("a 7-character setext underline: the default fence is reported malformed, a longer one edits it", async () => {
+    const r = await root();
+    await writeFile(join(r, "README.md"), "Title\n=======\n\nBody\n");
+    const short = parseBlocks(fenced(7, "README.md", ["Title\n=======", "New title\n========="]));
+    expect(short[0]).toMatchObject({ malformed: expect.stringContaining("=======") });
+    const res = await applyBlocks(r, parseBlocks(fenced(10, "README.md", ["Title\n=======", "New title\n========="])), ["README.md"]);
+    expect(res.rejected).toEqual([]);
+    expect(await readFile(join(r, "README.md"), "utf8")).toBe("New title\n=========\n\nBody\n");
+  });
+
+  it("edits pairloop's own editing instructions, which are full of default-length markers", async () => {
+    const r = await root();
+    const source = await readFile(join(import.meta.dirname, "../../src/agents/endpoint.ts"), "utf8");
+    await writeFile(join(r, "endpoint.ts"), source);
+    const search = "=== EDIT: <path> ===\n<<<<<<< SEARCH\n<lines copied exactly from the current file>\n=======";
+    const replace = "=== EDIT: <path> ===\n<<<<<<< SEARCH\n<the lines to change, copied exactly>\n=======";
+    expect(source).toContain(search);
+    const res = await applyBlocks(r, parseBlocks(fenced(8, "endpoint.ts", [search, replace])), ["endpoint.ts"]);
+    expect(res.rejected).toEqual([]);
+    expect(await readFile(join(r, "endpoint.ts"), "utf8")).toBe(source.replace(search, replace));
+  });
+
+  it("an EDIT header inside a FILE block is content", () => {
+    const text = "=== FILE: notes.md ===\n=== EDIT: a.ts ===\n=== END EDIT ===\n=== END FILE ===\n";
+    expect(parseBlocks(text)).toEqual([{ path: "notes.md", content: "=== EDIT: a.ts ===\n=== END EDIT ===" }]);
+  });
+});
+
+describe("editor: files that aren't UTF-8", () => {
+  it("a Latin-1 file is refused for EDIT and FILE alike, and nothing is written", async () => {
+    const r = await root();
+    const latin1 = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]); // "café\n" in Latin-1
+    await writeFile(join(r, "l1.txt"), latin1);
+    const why = "l1.txt isn't UTF-8 text, so it can't be edited here";
+    const asEdit = await applyBlocks(r, parseBlocks(`=== FILE: ok.txt ===\nok\n=== END FILE ===\n${edit("l1.txt", ["caf", "x"])}`), ["l1.txt", "ok.txt"]);
+    expect(asEdit).toEqual({ written: [], rejected: [{ path: "l1.txt", reason: why }], failed: [] });
+    const asFile = await applyBlocks(r, [{ path: "l1.txt", content: "café" }], ["l1.txt"]);
+    expect(asFile.rejected).toEqual([{ path: "l1.txt", reason: why }]);
+    expect(await readFile(join(r, "l1.txt"))).toEqual(latin1);
+    expect(await exists(join(r, "ok.txt"))).toBe(false);
+  });
+
+  it("a UTF-8 file with a byte-order mark is still edited", async () => {
+    const r = await root();
+    await writeFile(join(r, "bom.txt"), "﻿a\nb\n");
+    const res = await applyBlocks(r, parseBlocks(edit("bom.txt", ["b", "c"])), ["bom.txt"]);
+    expect(res.rejected).toEqual([]);
+    expect(await readFile(join(r, "bom.txt"), "utf8")).toBe("﻿a\nc\n");
+  });
+});
+
+describe("editor: matching", () => {
+  it("a SEARCH that matches once exactly but twice ignoring trailing spaces is ambiguous", async () => {
+    const r = await root();
+    await writeFile(join(r, "a.txt"), "x  \ny\nx\n");
+    const res = await applyBlocks(r, parseBlocks(edit("a.txt", ["x", "z"])), ["a.txt"]);
+    expect(res.rejected).toEqual([
+      { path: "a.txt", reason: "the SEARCH text appears 2 times in a.txt when trailing spaces are ignored; include more surrounding lines", search: "x" },
+    ]);
+  });
+
+  it("mixed line ends: each replaced line keeps its own, new lines take the file's usual one", async () => {
+    const r = await root();
+    await writeFile(join(r, "m.txt"), "a\r\nb\nc\r\nd\r\n");
+    const res = await applyBlocks(r, parseBlocks(edit("m.txt", ["b\nc", "B\nC\nC2"])), ["m.txt"]);
+    expect(res.rejected).toEqual([]);
+    expect(await readFile(join(r, "m.txt"), "utf8")).toBe("a\r\nB\nC\r\nC2\r\nd\r\n");
+  });
+
+  it("every failing pair in every block is reported; later blocks for a failed path aren't checked", async () => {
+    const r = await root();
+    await writeFile(join(r, "a.txt"), "one\ntwo\nthree\n");
+    await writeFile(join(r, "b.txt"), "b\n");
+    const text = edit("a.txt", ["nope", "x"], ["two", "2"], ["two", "again"], ["  three", "3"]) + edit("a.txt", ["one", "1"]) + edit("b.txt", ["gone", "x"]);
+    const res = await applyBlocks(r, parseBlocks(text), ["a.txt", "b.txt"]);
+    expect(res.written).toEqual([]);
+    expect(res.rejected).toEqual([
+      { path: "a.txt", reason: "the SEARCH text isn't in a.txt", search: "nope" },
+      { path: "a.txt", reason: "the SEARCH text isn't in a.txt", search: "two" },
+      { path: "a.txt", reason: "the SEARCH text isn't in a.txt", search: "  three" },
+      { path: "a.txt", reason: "not checked: an earlier block for this path failed" },
+      { path: "b.txt", reason: "the SEARCH text isn't in b.txt", search: "gone" },
+    ]);
+  });
+
+  it("a SEARCH made ambiguous by an earlier pair's copy says so", async () => {
+    const r = await root();
+    await writeFile(join(r, "a.txt"), "a\nb\n");
+    const res = await applyBlocks(r, parseBlocks(edit("a.txt", ["a", "b"], ["b", "c"])), ["a.txt"]);
+    expect(res.rejected).toEqual([
+      { path: "a.txt", reason: "the SEARCH text appears 2 times in a.txt (an earlier pair in this answer made a copy of it); include more surrounding lines", search: "b" },
+    ]);
+  });
+});
+
+describe("editor: writing", () => {
+  it("when a temp file can't be written, nothing is written and no temp file is left", async () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    const r = await root();
+    await writeFile(join(r, "a.txt"), "old\n");
+    await mkdir(join(r, "ro"));
+    await chmod(join(r, "ro"), 0o555);
+    try {
+      const res = await applyBlocks(r, [{ path: "a.txt", content: "new" }, { path: "ro/b.txt", content: "B" }], ["a.txt", "ro/b.txt"]);
+      expect(res.written).toEqual([]);
+      expect(res.rejected).toEqual([]);
+      expect(res.failed).toEqual([{ path: "ro/b.txt", reason: expect.stringMatching(/^write failed: /) }]);
+      expect(await readFile(join(r, "a.txt"), "utf8")).toBe("old\n");
+      expect(await readdir(r)).toEqual(["a.txt", "ro"]);
+    } finally {
+      await chmod(join(r, "ro"), 0o755);
+    }
+  });
+});

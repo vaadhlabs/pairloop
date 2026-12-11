@@ -2,11 +2,42 @@ import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { ROLES } from "../config/schema.js";
 import { NAME } from "../constants.js";
+import { diffStatSince, hasRef } from "../git/git.js";
 import { labelRefs, patchMembers, type RunMember } from "../run/members.js";
 import type { LogEntry, RoundRecord, Status } from "../run/store.js";
 import { writeAtomic } from "../util/fs.js";
 import { workspaceArg } from "../util/shell.js";
 import type { Review } from "../steps/review.js";
+import { runTreeAlive } from "../worktree/tree.js";
+
+/**
+ * What the run changed since its start snapshot, as the CLI and the MCP result show it; null without a start
+ * snapshot. pairloop's own files are left out of the diff. A worktree run is measured in its worktree.
+ */
+export async function filesChangedText(root: string, status: Status): Promise<string | null> {
+  if (status.members) return membersChangedText(status);
+  const ref = status.snapshots.start;
+  if (!ref || !(await hasRef(root, ref))) return null;
+  const { worktree, links } = status;
+  if (worktree !== undefined && !(await runTreeAlive(worktree))) return null;
+  const stat = await diffStatSince(worktree ?? root, ref, links);
+  return stat ? `Files changed:\n${stat}` : "Files changed: none";
+}
+
+/** filesChangedText for a workspace run: each member's changes under its name; null when no member tree is left. */
+async function membersChangedText(status: Status): Promise<string | null> {
+  const parts: string[] = [];
+  let seen = false;
+  for (const m of status.members ?? []) {
+    const ref = m.snapshots.start;
+    if (!ref || !(await runTreeAlive(m.worktree)) || !(await hasRef(m.worktree, ref))) continue;
+    seen = true;
+    const stat = await diffStatSince(m.worktree, ref, m.links);
+    if (stat) parts.push(`${m.name}:\n${stat}`);
+  }
+  if (!seen) return null;
+  return parts.length ? `Files changed:\n${parts.join("\n")}` : "Files changed: none";
+}
 
 /** Names the earlier round with the most passing tests when it beats the final round. */
 export function bestRoundMessage(s: Status): string | null {

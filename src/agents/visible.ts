@@ -2,7 +2,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { ignoredAmong, visibleFiles } from "../git/git.js";
 import { splitMemberPath } from "../run/members.js";
-import { checkPath } from "./editor.js";
+import { checkPath, notUtf8, utf8Text } from "./editor.js";
 
 /** Largest file (in characters) whose text is sent to a model endpoint. */
 export const FILE_CAP = 200_000;
@@ -39,8 +39,8 @@ async function viaSymlink(root: string, rel: string): Promise<boolean> {
  * The current text of every allowed path, so the model rewrites files it has seen. Only files git tracks,
  * or untracked ones it doesn't ignore, are ever read; an ignored path (`.env`) is named but never opened.
  * A path that doesn't exist is marked as a new file (unless a .gitignore rule would ignore it); a file over
- * FILE_CAP, one that would push the prompt past TOTAL_CAP, or one that isn't a plain file is named but not
- * sent. Everything not shown ends up in `refuse`, so a block for it is rejected and it isn't listed as writable.
+ * FILE_CAP, one that would push the prompt past TOTAL_CAP, one whose bytes aren't UTF-8, or one that isn't a plain
+ * file is named but not sent. Everything not shown ends up in `refuse`, so a block for it is rejected and it isn't listed as writable.
  */
 export async function readVisibleFiles(
   root: string,
@@ -133,14 +133,21 @@ export async function readVisibleFiles(
       refuseWith(path, why, `(${st.size.toLocaleString("en-US")} bytes; ${why}. Don't send a block for it.)`, slot);
       continue;
     }
-    const text = await readFile(join(root, path), "utf8");
+    const text = utf8Text(await readFile(join(root, path)));
+    if (text === null) {
+      // its text would be garbled in the prompt and in any rewrite, so it is named and never shown
+      const why = notUtf8(out(path));
+      refuseWith(path, why, `(${why}. Don't send a block for it.)`, slot);
+      continue;
+    }
     if (text.length > FILE_CAP) {
       const why = `over the ${FILE_CAP.toLocaleString("en-US")}-character limit, so it can't be edited here`;
       refuseWith(path, why, `(${text.length.toLocaleString("en-US")} characters; ${why}. Don't send a block for it.)`, slot);
       continue;
     }
     const shown = out(path);
-    const part = `### ${shown}\n\n<<<<<<< current text\n${text}${text.endsWith("\n") || !text ? "" : "\n"}>>>>>>> end of ${shown}`;
+    // the wrapper looks nothing like a SEARCH fence, so a model doesn't copy it into one
+    const part = `### ${shown}\n\n--- begin ${shown} ---\n${text}${text.endsWith("\n") || !text ? "" : "\n"}--- end ${shown} ---`;
     // the whole block counts: its wrapper, the blank line between parts, and its line in the writable list
     if (total + part.length + 2 + shown.length + 1 > TOTAL_CAP) {
       refuseWith(path, "over the size limit", "(not shown: over the size limit. Don't send a block for it.)", slot);

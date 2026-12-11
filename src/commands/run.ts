@@ -1,47 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { NAME } from "../constants.js";
-import { diffStatSince, hasRef } from "../git/git.js";
-import { runLoop, type LoopResult } from "../loop/orchestrator.js";
+import { runLoop } from "../loop/orchestrator.js";
 import { latestRun, latestRunIn } from "../run/store.js";
 import type { Workspace } from "../workspace/file.js";
-import { runTreeAlive } from "../worktree/tree.js";
 import { consoleProgress, guard, runLogPath, withInterrupt } from "./common.js";
-
-/**
- * What the run changed since its start snapshot, as the CLI and the MCP result show it; null without a start
- * snapshot. pairloop's own files are left out of the diff. A worktree run is measured in its worktree.
- */
-export async function filesChangedText(root: string, result: LoopResult): Promise<string | null> {
-  if (result.status.members) return membersChangedText(result);
-  const ref = result.status.snapshots.start;
-  if (!ref || !(await hasRef(root, ref))) return null;
-  const { worktree, links } = result.status;
-  if (worktree !== undefined && !(await runTreeAlive(worktree))) return null;
-  const stat = await diffStatSince(worktree ?? root, ref, links);
-  return stat ? `Files changed:\n${stat}` : "Files changed: none";
-}
-
-/** filesChangedText for a workspace run: each member's changes under its name; null when no member tree is left. */
-async function membersChangedText(result: LoopResult): Promise<string | null> {
-  const parts: string[] = [];
-  let seen = false;
-  for (const m of result.status.members ?? []) {
-    const ref = m.snapshots.start;
-    if (!ref || !(await runTreeAlive(m.worktree)) || !(await hasRef(m.worktree, ref))) continue;
-    seen = true;
-    const stat = await diffStatSince(m.worktree, ref, m.links);
-    if (stat) parts.push(`${m.name}:\n${stat}`);
-  }
-  if (!seen) return null;
-  return parts.length ? `Files changed:\n${parts.join("\n")}` : "Files changed: none";
-}
-
-/** The loop's own log callback already prints the summary; this adds the file list and picks the exit code. */
-export async function finish(root: string, result: LoopResult): Promise<number> {
-  const files = await filesChangedText(root, result);
-  if (files) console.log(files);
-  return result.exitCode;
-}
 
 const COMMANDS = ["init", "run", "runs", "doctor", "status", "resume", "restore", "install", "ui", "mcp", "queue"];
 
@@ -82,12 +44,11 @@ export async function runCommand(root: string, prompt: string, opts: { fromFile?
   const before = await latest().catch(() => null);
   return guard(
     async () =>
-      finish(
-        root,
+      (
         await withInterrupt((signal) =>
-          runLoop(root, prompt, { signal, log: (m) => console.log(m), progress: consoleProgress(), ...(opts.worktree !== undefined ? { worktree: opts.worktree } : {}), ...(ws ? { workspace: ws } : {}) }),
-        ),
-      ),
+          runLoop(root, prompt, { signal, log: (m) => console.log(m), progress: consoleProgress(), filesChanged: true, ...(opts.worktree !== undefined ? { worktree: opts.worktree } : {}), ...(ws ? { workspace: ws } : {}) }),
+        )
+      ).exitCode,
     async () => {
       const after = await latest();
       return after && after !== before ? runLogPath(after, ws) : null;

@@ -69,7 +69,7 @@ describe("mcp", () => {
     expect(text).toMatch(/accepted/);
     expect(text).toMatch(/exit code: 0/);
     expect(text).toMatch(/run: \S+/);
-    expect(text).toMatch(/Files changed:\n[^\n]*out\.txt/);
+    expect(text).toMatch(/Files changed:\n[^\n]*out\.txt[^\n]*\n[^\n]*1 file changed[^\n]*\nReview the changes with git diff, then commit when you're happy\.\nexit code: 0/);
     expect(lines.some((l) => /\[plan\]/.test(l))).toBe(true);
   });
 
@@ -82,7 +82,7 @@ describe("mcp", () => {
     const tree = join(repo.root, ".pairloop", "worktrees", id);
     expect(text).toContain(`Worktree: ${tree}`);
     expect(text).toContain(`pairloop apply ${id}`);
-    expect(text).toMatch(/Files changed:\n[^\n]*out\.txt/);
+    expect(text).toMatch(/Files changed:\n[^\n]*out\.txt[\s\S]*Worktree: [\s\S]*\nTake the changes: pairloop apply \S+ · drop them: pairloop discard \S+\nexit code: 0/);
     expect(existsSync(join(tree, "out.txt"))).toBe(true);
     expect(existsSync(join(repo.root, "out.txt"))).toBe(false);
     expect((await readStatus(join(repo.root, ".pairloop", "runs", id))).worktree).toBe(tree);
