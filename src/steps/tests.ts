@@ -163,7 +163,8 @@ export function combineTests(members: MemberTestResult[]): TestResult {
   };
 }
 
-export async function runTests(ctx: StepContext, round: number): Promise<TestResult> {
+/** Runs the tests and saves their output as `tests-<round>.txt` (`tests-<round>-<member>.txt`); `note` goes on each log entry. */
+export async function runTests(ctx: StepContext, round: number, note?: string): Promise<TestResult> {
   if (ctx.workspace) {
     // each member with a test command runs it in its own tree; a member without one is skipped
     const results: MemberTestResult[] = [];
@@ -171,13 +172,13 @@ export async function runTests(ctx: StepContext, round: number): Promise<TestRes
       const command = ctx.workspace.tests[m.name];
       if (!command) continue;
       if (ctx.signal?.aborted) break;
-      results.push({ name: m.name, command, ...(await runOne(ctx, command, m.tree, `tests-${round}-${m.name}.txt`, m.name)) });
+      results.push({ name: m.name, command, ...(await runOne(ctx, command, m.tree, `tests-${round}-${m.name}.txt`, [m.name, note].filter(Boolean).join(", "))) });
     }
     return combineTests(results);
   }
 
   const command = ctx.config.tests.command;
   if (!command) return { ...NOT_RUN };
-  const r = await runOne(ctx, command, ctx.root, `tests-${round}.txt`);
+  const r = await runOne(ctx, command, ctx.root, `tests-${round}.txt`, note);
   return { ran: true, ...r };
 }

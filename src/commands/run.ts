@@ -29,7 +29,11 @@ export function oneWordProblem(prompt: string): string | null {
     : `a prompt needs more than one word, e.g. ${NAME} "add a health check endpoint"`;
 }
 
-export async function runCommand(root: string, prompt: string, opts: { fromFile?: boolean; worktree?: boolean; workspace?: Workspace } = {}): Promise<number> {
+export async function runCommand(
+  root: string,
+  prompt: string,
+  opts: { fromFile?: boolean; worktree?: boolean; allowFailingTests?: boolean; workspace?: Workspace } = {},
+): Promise<number> {
   if (!prompt.trim()) {
     console.error(`usage: ${NAME} "<what to build>"   or   ${NAME} run -f prompt.md`);
     return 1;
@@ -46,7 +50,7 @@ export async function runCommand(root: string, prompt: string, opts: { fromFile?
     async () =>
       (
         await withInterrupt((signal) =>
-          runLoop(root, prompt, { signal, log: (m) => console.log(m), progress: consoleProgress(), filesChanged: true, ...(opts.worktree !== undefined ? { worktree: opts.worktree } : {}), ...(ws ? { workspace: ws } : {}) }),
+          runLoop(root, prompt, { signal, log: (m) => console.log(m), progress: consoleProgress(), filesChanged: true, ...(opts.worktree !== undefined ? { worktree: opts.worktree } : {}), ...(opts.allowFailingTests ? { allowFailingTests: true } : {}), ...(ws ? { workspace: ws } : {}) }),
         )
       ).exitCode,
     async () => {

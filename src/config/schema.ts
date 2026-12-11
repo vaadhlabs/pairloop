@@ -10,7 +10,7 @@ const freeze = <T extends object>(o: T): Readonly<T> => Object.freeze(o);
 
 export const DEFAULTS = freeze({
   loop: freeze({ max_fix_rounds: 2, difficulty_gate: true, max_must_fix: 5, verify_findings: true }),
-  tests: freeze({ command: null as string | null, timeout_s: 900 }),
+  tests: freeze({ command: null as string | null, timeout_s: 900, baseline: true }),
   verify: freeze({ allow: freeze(["npm test", "npx vitest", "pytest", "go test", "cargo test"]) }),
   git: freeze({ require_clean: true }),
   rules: freeze({ max_tokens: 1500 }),
@@ -82,6 +82,8 @@ const configSchema = z
       .object({
         command: z.string().nullable().default(DEFAULTS.tests.command),
         timeout_s: z.number().positive().default(DEFAULTS.tests.timeout_s),
+        // A new run runs the tests once on the unchanged tree and stops when they fail; false skips that (slow suites).
+        baseline: z.boolean().default(DEFAULTS.tests.baseline),
         // Workspace runs only: a member's test command by member name; null turns that member's tests off.
         members: z.record(z.string(), z.string().nullable()).default(() => ({})),
       })

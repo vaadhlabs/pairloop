@@ -256,6 +256,7 @@ export async function doctorCommand(root: string, ws?: Workspace, opts: { speed?
       return failed ? 1 : 0;
     }
     if (!(await setsWorktreeDefault(root))) console.log(`warn worktree: ${IN_PLACE_NOTE}`);
+    if (config.tests.command) console.log(`ok   tests: ${baselineNote(config.tests.baseline)}`);
     const kept = await keptTreesWarning(root, config.tests.command);
     if (kept) console.log(`warn tests: ${kept}`);
     return failed ? 1 : 0;
@@ -281,6 +282,13 @@ async function speedLines(config: Config, roles: RoleName[], all: boolean): Prom
     const r = await checkSpeed(g.rc, { all });
     if (r) console.log(`${r.warn ? "warn" : "ok  "} speed ${g.roles.join(", ")}: ${r.message}`);
   }
+}
+
+/** What doctor says about tests.baseline when there is a test command. */
+export function baselineNote(on: boolean): string {
+  return on
+    ? "a new run runs tests.command once before any change and stops if it fails (--allow-failing-tests carries on; tests.baseline: false skips the check for a slow suite)"
+    : "tests.baseline is false, so a run doesn't check that the tests pass before its change";
 }
 
 export const IN_PLACE_NOTE = "in-place runs: set worktree.default: true to work in a worktree and keep your own files free";

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 
 // every case where a run stops for the human (exit 3), named as docs/spec.md lists them
 const EXIT_3: Array<[string, RegExp]> = [
+  ["tests fail before any change", /tests fail before any change/i],
   ["ask_human", /ask_human|asked for a person/i],
   ["gate without escalation", /no escalation agent/i],
   ["stuck or out of rounds without escalation", /stuck or ran out of fix rounds/i],

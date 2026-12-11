@@ -53,6 +53,7 @@ describe("mcp", () => {
     expect(tools.map((t) => t.name).sort()).toEqual(["pairloop_resume", "pairloop_run", "pairloop_status"]);
     const run = tools.find((t) => t.name === "pairloop_run")!;
     expect(run.inputSchema.required).toEqual(["prompt"]);
+    expect(Object.keys(run.inputSchema.properties ?? {})).toEqual(["prompt", "worktree", "allow_failing_tests", "workspace"]);
     expect(Object.keys(tools.find((t) => t.name === "pairloop_status")!.inputSchema.properties ?? {})).toEqual(["run", "workspace"]);
   });
 

@@ -96,7 +96,7 @@ describe("workspace config", () => {
     await mkdir(join(folder, ".pairloop"));
     await writeFile(join(folder, ".pairloop", "config.yaml"), base("tests: { command: npm test }\nworktree: { link: [node_modules] }"));
     const cfg = await loadConfig(folder);
-    expect(cfg.tests).toEqual({ command: "npm test", timeout_s: 900, members: {} });
+    expect(cfg.tests).toEqual({ command: "npm test", timeout_s: 900, baseline: true, members: {} });
     expect(cfg.worktree).toEqual({ default: false, setup: null, link: ["node_modules"], members: {} });
   });
 

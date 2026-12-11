@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Config } from "../../src/config/load.js";
-import { checkRole, checkSpeed, doctorCommand, roleNotes } from "../../src/commands/doctor.js";
+import { baselineNote, checkRole, checkSpeed, doctorCommand, roleNotes } from "../../src/commands/doctor.js";
 import { EndpointAgent } from "../../src/agents/endpoint.js";
 import { makeRepo } from "../helpers/repo.js";
 import { writeConfig } from "./helpers.js";
@@ -362,6 +362,24 @@ describe("doctor", () => {
     await doctorCommand(repo.root);
     const lines = log.mock.calls.flat().filter((l) => String(l).includes("kept worktree"));
     expect(lines).toEqual(["warn tests: 2 kept worktrees under .pairloop/worktrees; if your test runner scans dot-folders, exclude .pairloop (docs/worktrees.md)"]);
+  });
+
+  it("doctor: with a tests.command it says the tests run once before any change, or that tests.baseline turned that off", async () => {
+    await writeConfig(repo.root);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const said = () => log.mock.calls.flat().map(String).filter((l) => l.includes("tests: ") && !l.includes("kept worktree"));
+    await doctorCommand(repo.root);
+    expect(said()).toEqual([]); // no tests.command, nothing to say
+    const file = join(repo.root, ".pairloop", "config.yaml");
+    await writeFile(file, (await readFile(file, "utf8")).replace("tests: { command: null }", 'tests: { command: "npm test" }'));
+    log.mockClear();
+    await doctorCommand(repo.root);
+    expect(said()).toEqual([`ok   tests: ${baselineNote(true)}`]);
+    expect(baselineNote(true)).toMatch(/once before any change and stops if it fails.*--allow-failing-tests.*tests\.baseline: false/);
+    await writeFile(file, (await readFile(file, "utf8")).replace('tests: { command: "npm test" }', 'tests: { command: "npm test", baseline: false }'));
+    log.mockClear();
+    await doctorCommand(repo.root);
+    expect(said()).toEqual([`ok   tests: ${baselineNote(false)}`]);
   });
 
   it("doctor: a .gitignore that ignores all of .pairloop gets one note; one that doesn't, none", async () => {

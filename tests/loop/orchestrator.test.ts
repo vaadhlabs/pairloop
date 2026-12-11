@@ -41,7 +41,7 @@ let branches: string;
 let logs: string[];
 const git = async (...args: string[]) => (await execa("git", args, { cwd: root })).stdout.trim();
 
-async function config(o: { escalation?: boolean; rounds?: number; gate?: boolean } = {}): Promise<void> {
+async function config(o: { escalation?: boolean; rounds?: number; gate?: boolean; baseline?: boolean } = {}): Promise<void> {
   await mkdir(join(root, ".pairloop"), { recursive: true });
   await writeFile(
     join(root, ".pairloop", "config.yaml"),
@@ -53,7 +53,8 @@ async function config(o: { escalation?: boolean; rounds?: number; gate?: boolean
       "  reviewer: { agent: claude-code }",
       `  escalation: ${o.escalation === false ? "none" : "{ agent: codex }"}`,
       `loop: { max_fix_rounds: ${o.rounds ?? 2}, difficulty_gate: ${o.gate ?? true}, verify_findings: true }`,
-      'tests: { command: "node check.mjs", timeout_s: 30 }',
+      // check.mjs fails until a step writes score.txt, so the check before any change is off unless a test turns it on
+      `tests: { command: "node check.mjs", timeout_s: 30, baseline: ${o.baseline ?? false} }`,
       'verify: { allow: ["node check.mjs"] }',
       "",
     ].join("\n"),
@@ -688,6 +689,121 @@ describe("loop", () => {
       await rm(join(root, "unreadable.txt"));
     }
   });
+  describe("the tests before any change", () => {
+    const runDirOf = (id: string) => join(root, ".pairloop", "runs", id);
+    /** Commits what a test set up before its run; the run itself must still leave HEAD and every branch alone. */
+    const commitSetup = async () => {
+      await git("add", "-A");
+      await git("commit", "-q", "-m", "setup");
+      head = await git("rev-parse", "HEAD");
+      branches = await git("for-each-ref", "refs/heads", "refs/tags");
+    };
+
+    it("baseline: failing tests stop a new run with exit 3 before any agent works, and say why and what to do", async () => {
+      await config({ baseline: true });
+      // no step may run: an empty script fails the run with exit 1 if one is called
+      const r = await run({ planner: [], implementer: [], reviewer: [] });
+      expect(r.exitCode).toBe(3);
+      expect(r.status).toMatchObject({ state: "stopped", step: "plan", round: 0, baseline_due: true, baseline: { ran: true, exitCode: 1, passed: 0, failed: 1 } });
+      expect(r.status.reason).toBe("the tests fail before any change; fix them, or start the run again with --allow-failing-tests");
+      expect(existsSync(join(runDirOf(r.runId), "tests-0.txt"))).toBe(true);
+      const es = await entries(r.runId);
+      expect(es.map((e) => [e.role, e.step, e.note])).toEqual([["tests", "test", "baseline"]]);
+      expect(logs).toContain("[test] before any change: node check.mjs");
+      expect(logs.find((l) => l.startsWith("[test] before any change: failed (exit 1) in "))).toMatch(/ — see .*tests-0\.txt$/);
+      const at = logs.indexOf("Your tests fail before any change, so pairloop can't tell whether its change works.");
+      expect(at).toBeGreaterThan(0);
+      // the cause comes just before: the command, its exit code and the last lines of its output
+      expect(logs[at - 1]).toBe("`node check.mjs` exited with code 1\nTests: 0 passed, 1 failed");
+      expect(logs[at + 1]).toBe(
+        "Fix that first (for example install dependencies), or narrow tests.command to the part you're changing, or run with --allow-failing-tests.",
+      );
+      expect(logs.some((l) => l.startsWith("Install dependencies"))).toBe(false);
+      expect(logs.some((l) => l.startsWith("[plan]"))).toBe(false);
+    });
+
+    it("baseline: a missing tool in a pnpm project adds the install hint", async () => {
+      await config({ baseline: true });
+      const file = join(root, ".pairloop", "config.yaml");
+      await writeFile(file, (await readFile(file, "utf8")).replace('command: "node check.mjs"', 'command: "echo \'sh: vitest: command not found\'; exit 127"'));
+      await writeFile(join(root, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+      await commitSetup();
+      const r = await run({ planner: [], implementer: [], reviewer: [] });
+      expect(r.exitCode).toBe(3);
+      expect(logs.at(logs.indexOf("Your tests fail before any change, so pairloop can't tell whether its change works.") + 2)).toBe("Install dependencies: pnpm install");
+    });
+
+    it("baseline: passing tests are recorded as round 0 and the run goes on to plan", async () => {
+      await config({ baseline: true });
+      await writeFile(join(root, "score.txt"), "1 0\n");
+      await commitSetup();
+      const r = await run({ planner: [{ output: PLAN() }], implementer: [score(3, 0)], reviewer: [review("accept")] });
+      expect(r.exitCode).toBe(0);
+      expect(r.status.baseline).toMatchObject({ ran: true, exitCode: 0, passed: 1, failed: 0 });
+      expect(r.status.baseline_due).toBeUndefined();
+      expect((await entries(r.runId)).map((e) => e.role)).toEqual(["tests", "planner", "implementer", "tests", "reviewer"]);
+      expect(await readFile(join(runDirOf(r.runId), "tests-0.txt"), "utf8")).toBe("Tests: 1 passed, 0 failed");
+      expect(logs.find((l) => l.startsWith("[test] before any change: passed in "))).toMatch(/^\[test\] before any change: passed in \d+\.\ds$/);
+    });
+
+    it("baseline: --allow-failing-tests carries on, and the tests then don't hold the run back", async () => {
+      await config({ baseline: true });
+      const r = await runLoop(root, "make the tests pass", {
+        agents: agents({ planner: [{ output: PLAN() }], implementer: [score(2, 1)], reviewer: [review("accept")] }),
+        log: (m) => logs.push(m),
+        allowFailingTests: true,
+      });
+      expect(r.exitCode).toBe(0);
+      expect(r.status).toMatchObject({ state: "accepted", allow_failing_tests: true, baseline: { exitCode: 1 }, verdicts: ["accept"] });
+      expect(logs).toContain("[test] carrying on (--allow-failing-tests): the tests won't hold this run back, and the reviewer sees what failed before the change");
+    });
+
+    it("baseline: tests.baseline false skips the check", async () => {
+      await config({ baseline: false });
+      const r = await run({ planner: [{ output: PLAN() }], implementer: [score(3, 0)], reviewer: [review("accept")] });
+      expect(r.exitCode).toBe(0);
+      expect(r.status.baseline).toBeUndefined();
+      expect(existsSync(join(runDirOf(r.runId), "tests-0.txt"))).toBe(false);
+    });
+
+    it("baseline: resuming a run the check stopped checks again; once it passes the run goes on", async () => {
+      await config({ baseline: true });
+      const stopped = await run({ planner: [], implementer: [], reviewer: [] });
+      expect(stopped.exitCode).toBe(3);
+      await writeFile(join(root, "score.txt"), "1 0\n"); // the person fixes the suite
+      logs = [];
+      const r = await resumeLoop(root, stopped.runId, {
+        agents: agents({ planner: [{ output: PLAN() }], implementer: [score(3, 0)], reviewer: [review("accept")] }),
+        log: (m) => logs.push(m),
+      });
+      expect(r.exitCode).toBe(0);
+      expect(r.status.baseline).toMatchObject({ exitCode: 0 });
+      expect(logs.some((l) => l.startsWith("[test] before any change: passed"))).toBe(true);
+    });
+
+    it("baseline: resuming a run from before the check never runs it", async () => {
+      await config({ baseline: true });
+      // a plan that can't be read stops the run at plan; dropping the mark makes it a run from an older version
+      const stopped = await run({ planner: [{ output: "no plan" }, { output: "still no plan" }] }).catch(() => null);
+      const id = stopped?.runId ?? (await latestRun(root))!;
+      const dir = runDirOf(id);
+      const st = JSON.parse(await readFile(join(dir, "status.json"), "utf8"));
+      delete st.baseline_due;
+      delete st.baseline;
+      st.state = "stopped";
+      await writeFile(join(dir, "status.json"), JSON.stringify(st));
+      await rm(join(dir, "tests-0.txt"), { force: true });
+      await rm(join(dir, "log.jsonl"), { force: true });
+      const r = await resumeLoop(root, id, {
+        agents: agents({ planner: [{ output: PLAN() }], implementer: [score(3, 0)], reviewer: [review("accept")] }),
+        log: (m) => logs.push(m),
+      });
+      expect(r.exitCode).toBe(0);
+      expect(existsSync(join(dir, "tests-0.txt"))).toBe(false);
+      expect((await entries(id)).map((e) => e.role)).toEqual(["planner", "implementer", "tests", "reviewer"]);
+    });
+  });
+
   it("guard: commit hint on a repo with no commits says git reset --soft is not possible and suggests git update-ref -d HEAD", async () => {
     await expect(assertNoCommit(root, { commit: "", branch: "refs/heads/main" }, "implementer")).rejects.toThrow(
       /git reset --soft is not possible.*git update-ref -d HEAD/,

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { rm, writeFile } from "node:fs/promises";
-import { isAbsolute, join, relative } from "node:path";
+import { join } from "node:path";
 import { helperIgnoredNote } from "../helper/wire.js";
 import { resolveAgent } from "../agents/registry.js";
 import type { Agent, AgentResult } from "../agents/types.js";
@@ -13,7 +13,7 @@ import { personalRulesDir } from "../rules/personal.js";
 import { clearActiveRun, setActiveRun, updateActiveStatus } from "../run/active.js";
 import { RunRefused } from "../run/refused.js";
 import { diffMembers, labelRefs, restoreMembers, runMembers, snapshotMembers, strayEntries, type RunMember } from "../run/members.js";
-import { RUN_ID, acquireLock, acquireLockIn, createRun, lockFile, lockFileIn, newRunId, readStatus, runDirIn, writeStatus, type RoundRecord, type Status, type Step } from "../run/store.js";
+import { RUN_ID, acquireLock, acquireLockIn, createRun, lockFile, lockFileIn, newRunId, newRunMarks, readStatus, runDirIn, writeStatus, type RoundRecord, type Status, type Step } from "../run/store.js";
 import { startWorkspaceRun, treeGoneMessage, unusedRunId } from "../run/workspace-run.js";
 import { runBuild, runEscalation, runFix } from "../steps/build.js";
 import { PlanError, runPlanner, type Plan, type StepContext } from "../steps/plan.js";
@@ -21,12 +21,13 @@ import { ReviewError, runReviewer, type Review } from "../steps/review.js";
 import { AgentFailure, agentFailure } from "../steps/output.js";
 import { stuckSignals } from "../steps/stuck.js";
 import { runTests } from "../steps/tests.js";
+import { baselineFailure, runBaseline, testCounts, testsFailed } from "../steps/baseline.js";
 import { loadPlan, readReview, readReviewIfAny, testResult } from "./files.js";
 import { bestRoundMessage, filesChangedText, nextLines, patchFiles, summaryLines, workspaceLines, worktreeLines, writeResultPatches } from "./finish.js";
 import { Aborted, assertMembersUnmoved, headState, readOnly, requireGreenTests, Stop, unverifiedOf, verifyOrRestore, type TreeOpts } from "./guard.js";
 import { createRunTree, keepRunTree, keptTreesWarning, removeRunTree } from "../worktree/tree.js";
 import type { Workspace } from "../workspace/file.js";
-import { shellPath, workspaceArg } from "../util/shell.js";
+import { shownPath, workspaceArg } from "../util/shell.js";
 import { Progress, type ProgressSink } from "./progress.js";
 
 export { RunRefused };
@@ -63,6 +64,11 @@ export type LoopOptions = {
    * that line is the last one. The command line and the MCP server ask for it.
    */
   filesChanged?: boolean;
+  /**
+   * Carry on when the tests fail before any change (`--allow-failing-tests`): the failure is recorded, the reviewer
+   * is told what failed, and the tests don't gate the run. Left out: such a run stops before any agent works.
+   */
+  allowFailingTests?: boolean;
 };
 export type LoopResult = { runId: string; exitCode: 0 | 1 | 3; status: Status };
 
@@ -177,7 +183,7 @@ export async function runLoop(root: string, prompt: string, opts: LoopOptions = 
     const status: Status = {
       id, prompt, state: "running", step: "plan", round: 0, replans: 0, verdicts: [],
       snapshots: { start }, started_at: now, updated_at: now, base_ref: (await headCommit(root)) ?? "",
-      head: await headState(root), label: "start", rounds: [],
+      head: await headState(root), label: "start", rounds: [], ...newRunMarks(opts.allowFailingTests),
     };
     await writeStatus(dir, status);
     setActiveRun({ root, dir, status });
@@ -211,7 +217,7 @@ async function runInWorktree(project: string, prompt: string, id: string, config
       status = {
         id, prompt, state: "running", step: "plan", round: 0, replans: 0, verdicts: [],
         snapshots: { start }, started_at: now, updated_at: now, base_ref: (await headCommit(tree.path)) ?? "",
-        head: await headState(tree.path), label: "start", rounds: [], worktree: tree.path, links: tree.links,
+        head: await headState(tree.path), label: "start", rounds: [], worktree: tree.path, links: tree.links, ...newRunMarks(opts.allowFailingTests),
       };
       await writeStatus(dir, status);
     } catch (e) {
@@ -392,7 +398,7 @@ async function drive(run: Run): Promise<LoopResult> {
     const before = structuredClone(status);
     updateActiveStatus(before);
     try {
-      const next = await runStep(run);
+      const next = status.baseline_due ? await baselineStep(run) : await runStep(run);
       if (run.signal?.aborted) throw new Aborted();
       status.step = next;
       await save(run);
@@ -441,12 +447,6 @@ function promptArg(prompt: string): string {
   return `"${p}"`;
 }
 
-/** A path as the person running pairloop can open it: relative to where they are when it lies below, else whole. */
-function shownPath(file: string): string {
-  const rel = relative(process.cwd(), file);
-  return rel && !rel.startsWith("..") && !isAbsolute(rel) ? shellPath(rel) : shellPath(file);
-}
-
 async function end(run: Run, state: Status["state"], exitCode: LoopResult["exitCode"], reason?: string, outFile?: string): Promise<LoopResult> {
   const { status } = run;
   status.state = state;
@@ -471,6 +471,31 @@ async function end(run: Run, state: Status["state"], exitCode: LoopResult["exitC
 }
 
 // ---- steps --------------------------------------------------------------------------------------
+
+/**
+ * A new run's first step: the tests on the unchanged tree (tests-0.txt), so a suite that already fails can't pass
+ * for something the change broke. When they fail the run stops before any agent works, unless it was started with
+ * --allow-failing-tests. A run resumed after that stop checks again; one from before 0.1.2 never does.
+ */
+async function baselineStep(run: Run): Promise<Step> {
+  const { status } = run;
+  if (run.config.tests.baseline) {
+    const t = await runBaseline(run.ctx);
+    if (run.signal?.aborted) throw new Aborted();
+    if (t) {
+      status.baseline = testCounts(t);
+      if (testsFailed(t)) {
+        if (!status.allow_failing_tests) {
+          for (const line of baselineFailure(run.ctx, t)) run.log(line);
+          throw new Stop("the tests fail before any change; fix them, or start the run again with --allow-failing-tests");
+        }
+        run.log("[test] carrying on (--allow-failing-tests): the tests won't hold this run back, and the reviewer sees what failed before the change");
+      }
+    }
+  }
+  delete status.baseline_due;
+  return status.step;
+}
 
 async function planStep(run: Run): Promise<Step> {
   const { status } = run;
@@ -545,10 +570,7 @@ async function testStep(run: Run): Promise<Step> {
   run.log(`[test] ${ws ? run.members.map((m) => `${m.name}: ${ws.tests[m.name] ?? "no test command"}`).join("; ") : (run.config.tests.command ?? "no test command")}`);
   const t = await runTests(run.ctx, run.status.round);
   if (run.signal?.aborted) throw new Aborted();
-  current(run).tests = {
-    ran: t.ran, exitCode: t.exitCode, passed: t.passed, failed: t.failed, timedOut: t.timedOut,
-    ...(t.members ? { members: t.members.map(({ outputTail: _tail, ...counts }) => counts) } : {}),
-  };
+  current(run).tests = testCounts(t);
   return run.status.label === "escalate" ? "final_review" : "review";
 }
 
@@ -570,7 +592,8 @@ async function reviewStep(run: Run, final: boolean): Promise<Step> {
   }
   if (run.signal?.aborted) throw new Aborted();
   review = await verifyOrRestore(run.ctx, review, status.round);
-  review = await requireGreenTests(run.ctx, review, tests, status.round);
+  // tests that failed before the change don't gate a run started with --allow-failing-tests; the reviewer saw both
+  if (!(status.allow_failing_tests && status.baseline && testsFailed(status.baseline))) review = await requireGreenTests(run.ctx, review, tests, status.round);
   const unverified = unverifiedOf(review);
   if (unverified.length) status.unverified = unverified;
   else delete status.unverified;

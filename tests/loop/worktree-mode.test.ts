@@ -45,7 +45,8 @@ async function config(extra: string[] = []): Promise<void> {
       "  reviewer: { agent: claude-code }",
       "  escalation: none",
       "loop: { max_fix_rounds: 2, difficulty_gate: true, verify_findings: true }",
-      'tests: { command: "node check.mjs", timeout_s: 30 }',
+      // check.mjs fails until a step writes score.txt; the check before any change is tested in orchestrator.test.ts
+      'tests: { command: "node check.mjs", timeout_s: 30, baseline: false }',
       'verify: { allow: ["node check.mjs"] }',
       "git: { require_clean: true }",
       ...extra,

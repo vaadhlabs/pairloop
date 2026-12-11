@@ -96,6 +96,20 @@ describe("cli", () => {
     }
   });
 
+  it("--allow-failing-tests on a command that doesn't start a run is refused, and nothing is written", async () => {
+    const dir = await scratchRepo();
+    try {
+      for (const args of [["status", "--allow-failing-tests"], ["--allow-failing-tests", "runs"], ["resume", "--allow-failing-tests"]]) {
+        const res = await execa("node", [cli, ...args], { cwd: dir, reject: false });
+        expect(res.exitCode, args.join(" ")).toBe(1);
+        expect(res.stderr, args.join(" ")).toBe("--allow-failing-tests only applies to new runs");
+        expect(existsSync(join(dir, ".pairloop")), args.join(" ")).toBe(false);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("unknown command exits 1", async () => {
     const cwd = await scratchRepo();
     const res = await execa("node", [cli, "nope"], { cwd, reject: false });

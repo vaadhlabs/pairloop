@@ -40,6 +40,15 @@ export type Status = {
   workspace?: string;
   /** A workspace run's member repos, in folder order. Single-repo runs have none. */
   members?: MemberStatus[];
+  /**
+   * The tests on the unchanged tree, run once before the first step of a new run (tests.baseline). Left out by a run
+   * from before 0.1.2, or when there was nothing to run.
+   */
+  baseline?: TestCounts;
+  /** A new run that hasn't checked its tests on the unchanged tree yet; its next step does that first. */
+  baseline_due?: true;
+  /** The run carries on when the tests fail before any change (--allow-failing-tests); the tests then never gate. */
+  allow_failing_tests?: true;
   /** A workspace run applied member by member: the members whose patch is already in their repo's working tree. */
   applied?: string[];
 };
@@ -111,6 +120,11 @@ export const lockFileIn = (state: string, id: string, worktree: boolean) => (wor
 
 /** The lock file a run holds: `.pairloop/lock` for the project's own tree, `.pairloop/locks/<id>` for a worktree run. */
 export const lockFile = (root: string, id: string, worktree: boolean) => lockFileIn(home(root), id, worktree);
+
+/** What every new run's status starts with: the baseline check still to do, and --allow-failing-tests when given. */
+export function newRunMarks(allowFailingTests?: boolean): Pick<Status, "baseline_due" | "allow_failing_tests"> {
+  return { baseline_due: true, ...(allowFailingTests ? { allow_failing_tests: true as const } : {}) };
+}
 
 export function newRunId(): string {
   const d = new Date();

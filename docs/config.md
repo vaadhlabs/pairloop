@@ -53,6 +53,7 @@ A role needs `agent`, or `endpoint` and `model`. Among the presets only `aider` 
 |---|---|---|
 | `command` | `null` | A shell string, run in the project root after each build and fix. `null` skips testing. `pairloop init` fills it in when it recognises the project (npm's placeholder test script doesn't count). While this command fails, a run is never accepted: a review that would accept becomes a fix round with a must-fix finding "Tests fail" whose check is this command. |
 | `timeout_s` | 900 | Seconds before the test command is stopped. |
+| `baseline` | true | Before its first step, a new run runs the tests once on the unchanged tree (in the worktree, after `worktree.setup`, for a worktree run) and saves the output as `tests-0.txt`. If they fail, the run stops with exit 3 before any agent works, unless it was started with `--allow-failing-tests`: then it carries on, the reviewer sees what failed before the change, and the tests no longer hold the run back. `false` skips the check, for a slow suite. A run resumed after that stop checks again; a run from before 0.1.2 never does. |
 
 pairloop reads pass and fail counts from the summary that jest, vitest, pytest, `go test`, `cargo test`, `node --test`, `bun test` and mocha print. It uses them to name the best round and to notice when a fix made fewer tests pass.
 

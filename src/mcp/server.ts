@@ -127,17 +127,21 @@ export async function startMcpServer(opts: { root: string; transport?: Transport
           .boolean()
           .optional()
           .describe("work in a worktree of the current tree and hand back a patch, leaving the user's files alone; left out: the config's worktree.default"),
+        allow_failing_tests: z
+          .boolean()
+          .optional()
+          .describe("carry on when the tests fail before any change; the reviewer is told what failed, and the tests don't hold the run back. Left out: such a run stops before any agent works"),
         workspace: WORKSPACE,
       },
     },
-    async ({ prompt, worktree, workspace }, extra) => {
+    async ({ prompt, worktree, allow_failing_tests, workspace }, extra) => {
       if (!prompt.trim()) return reply(`a prompt is needed: ${NAME} "<what to build>"`, true);
       const problem = oneWordProblem(prompt);
       if (problem) return reply(problem, true);
       const at = await place(root, workspace);
       if (typeof at === "string") return reply(at, true);
       const { top, ws, picked } = at;
-      return drive(top, extra, (o) => runLoop(top, prompt, { ...o, ...(worktree !== undefined ? { worktree } : {}), ...(ws ? { workspace: ws } : {}) }), picked);
+      return drive(top, extra, (o) => runLoop(top, prompt, { ...o, ...(worktree !== undefined ? { worktree } : {}), ...(allow_failing_tests ? { allowFailingTests: true } : {}), ...(ws ? { workspace: ws } : {}) }), picked);
     },
   );
 

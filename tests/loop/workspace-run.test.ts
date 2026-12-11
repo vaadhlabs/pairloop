@@ -414,7 +414,7 @@ describe("workspace runs", () => {
 
   it("ws run: each member's tests run in its tree; a failing member turns an accept into a fix whose check runs there", async () => {
     await writeFile(join(folder, "api", "check.mjs"), CHECK);
-    const ws = await workspace(["api", "web"], ["tests:", "  members:", '    api: "node check.mjs"', 'verify: { allow: ["node check.mjs"] }']);
+    const ws = await workspace(["api", "web"], ["tests:", "  baseline: false", "  members:", '    api: "node check.mjs"', 'verify: { allow: ["node check.mjs"] }']);
     const r = await run(ws, {
       planner: [{ output: PLAN.replace("api/a.txt", "api/score.txt") }],
       implementer: [writes({ "api/score.txt": "2 1\n" }), writes({ "api/score.txt": "3 0\n" })],
@@ -502,9 +502,27 @@ describe("workspace runs", () => {
     expect(existsSync(treesOf(ws, first.runId))).toBe(false);
   });
 
+  it("ws run: the tests before any change run in each member that has a command; a failing one stops the run and is named", async () => {
+    await writeFile(join(folder, "api", "check.mjs"), CHECK);
+    const ws = await workspace(["api", "web"], ["tests:", "  members:", '    api: "node check.mjs"']);
+    const r = await run(ws, { planner: [], implementer: [], reviewer: [] });
+    expect(r.exitCode).toBe(3);
+    const dir = runDirOf(ws, r.runId);
+    expect(await readFile(join(dir, "tests-0-api.txt"), "utf8")).toBe("Tests: 0 passed, 1 failed");
+    expect(existsSync(join(dir, "tests-0-web.txt"))).toBe(false);
+    expect(r.status.baseline).toEqual({
+      ran: true, exitCode: 1, passed: 0, failed: 1, timedOut: false,
+      members: [{ name: "api", command: "node check.mjs", exitCode: 1, passed: 0, failed: 1, timedOut: false }],
+    });
+    expect(logs).toContain("[test] before any change: api: node check.mjs");
+    expect(logs.find((l) => l.startsWith("[test] before any change: failed in "))).toMatch(/: api \(exit 1, see .*tests-0-api\.txt"?\)$/);
+    expect(logs).toContain("api: `node check.mjs` exited with code 1\nTests: 0 passed, 1 failed");
+    await rm(join(folder, "api", "check.mjs"));
+  });
+
   it("ws run: the replan and best-round restore hints name the workspace and run as printed from a folder outside it", async () => {
     await writeFile(join(folder, "api", "check.mjs"), CHECK);
-    const ws = await workspace(["api", "web"], ["tests:", "  members:", '    api: "node check.mjs"', 'verify: { allow: ["node check.mjs"] }'], "my shop");
+    const ws = await workspace(["api", "web"], ["tests:", "  baseline: false", "  members:", '    api: "node check.mjs"', 'verify: { allow: ["node check.mjs"] }'], "my shop");
     const flag = `--workspace "${ws.file}"`;
     const plan = PLAN.replace("api/a.txt", "api/score.txt");
     const replan: FakeStep = { output: JSON.stringify({ verdict: "fix", summary: "wrong way", findings: [], plan_issues: ["wrong approach"] }) };
@@ -680,7 +698,7 @@ describe("single repo", () => {
       await mkdir(join(root, ".pairloop"), { recursive: true });
       await writeFile(
         join(root, ".pairloop", "config.yaml"),
-        [...ROLES_YAML, "loop: { max_fix_rounds: 2, difficulty_gate: true, verify_findings: true }", 'tests: { command: "node check.mjs", timeout_s: 30 }', 'verify: { allow: ["node check.mjs"] }', ""].join("\n"),
+        [...ROLES_YAML, "loop: { max_fix_rounds: 2, difficulty_gate: true, verify_findings: true }", 'tests: { command: "node check.mjs", timeout_s: 30, baseline: false }', 'verify: { allow: ["node check.mjs"] }', ""].join("\n"),
       );
       const plan = PLAN.replace("api/a.txt", "score.txt");
       const build: Agent = {

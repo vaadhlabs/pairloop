@@ -7,7 +7,7 @@ import type { Workspace } from "../workspace/file.js";
 import { createRunTree, keepRunTree, removeRunTree, runTreeAlive, treeGone } from "../worktree/tree.js";
 import { snapshotMembers, type RunMember } from "./members.js";
 import { RunRefused } from "./refused.js";
-import { createRunIn, newRunId, writeStatus, type MemberStatus, type Status } from "./store.js";
+import { createRunIn, newRunId, newRunMarks, writeStatus, type MemberStatus, type Status } from "./store.js";
 
 /** The workspace's file, worktrees folder and member repos, which the worktree guard checks every member tree against. */
 export function workspaceTrees(ws: Pick<Workspace, "file" | "stateDir">, repos: readonly string[]): WorkspaceTrees {
@@ -118,7 +118,7 @@ export async function startWorkspaceRun(
   prompt: string,
   id: string,
   config: Config,
-  opts: { signal?: AbortSignal; log?: (m: string) => void },
+  opts: { signal?: AbortSignal; log?: (m: string) => void; allowFailingTests?: boolean },
 ): Promise<{ dir: string; status: Status }> {
   const trees = await createMemberTrees(ws, id, config, opts);
   // until status.json exists, a hard exit drops the start snapshots along with the worktrees
@@ -135,6 +135,7 @@ export async function startWorkspaceRun(
       id, prompt, state: "running", step: "plan", round: 0, replans: 0, verdicts: [],
       snapshots: { start: snapshotRef(id, "start") }, started_at: now, updated_at: now, base_ref: "",
       label: "start", rounds: [], worktree: trees.folder, workspace: ws.file, members: await memberStatuses(trees.members, start),
+      ...newRunMarks(opts.allowFailingTests),
     };
     await writeStatus(dir, status);
   } catch (e) {
