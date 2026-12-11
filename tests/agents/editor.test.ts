@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyFileBlocks, parseFileBlocks } from "../../src/agents/editor.js";
+import { applyBlocks, parseBlocks } from "../../src/agents/editor.js";
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -18,7 +18,7 @@ const exists = (p: string) => stat(p).then(() => true, () => false);
 describe("editor", () => {
   it("editor: parses two blocks", () => {
     const text = "intro\n=== FILE: a.txt ===\nline1\nline2\n=== END FILE ===\nnoise\n=== FILE: src/b.ts ===\nx\n=== END FILE ===\n";
-    expect(parseFileBlocks(text)).toEqual([
+    expect(parseBlocks(text)).toEqual([
       { path: "a.txt", content: "line1\nline2" },
       { path: "src/b.ts", content: "x" },
     ]);
@@ -26,7 +26,7 @@ describe("editor", () => {
 
   it("editor: writes allowed files and creates directories", async () => {
     const r = await root();
-    const res = await applyFileBlocks(r, [{ path: "src\\deep/a.txt", content: "hi" }], ["src/deep/a.txt"]);
+    const res = await applyBlocks(r, [{ path: "src\\deep/a.txt", content: "hi" }], ["src/deep/a.txt"]);
     expect(res.written).toEqual(["src/deep/a.txt"]);
     expect(await readFile(join(r, "src/deep/a.txt"), "utf8")).toBe("hi\n");
   });
@@ -34,25 +34,25 @@ describe("editor", () => {
   it("editor: rejects ../ and absolute paths", async () => {
     const r = await root();
     const paths = ["../x.txt", "a/../../x.txt", "/etc/x.txt", "C:\\x.txt", "c:/x.txt"];
-    const res = await applyFileBlocks(r, paths.map((path) => ({ path, content: "no" })), paths);
+    const res = await applyBlocks(r, paths.map((path) => ({ path, content: "no" })), paths);
     expect(res.written).toEqual([]);
     expect(res.rejected.map((x) => x.path)).toEqual(paths);
     expect(await exists(join(r, "..", "x.txt"))).toBe(false);
   });
 
-  it("editor: rejects files not in allowedPaths but applies the others", async () => {
+  it("editor: a file not in allowedPaths is rejected, and then nothing in the answer is written", async () => {
     const r = await root();
-    const res = await applyFileBlocks(r, [{ path: "ok.txt", content: "1" }, { path: "other.txt", content: "2" }], ["./ok.txt"]);
-    expect(res.written).toEqual(["ok.txt"]);
-    expect(res.rejected).toHaveLength(1);
-    expect(res.rejected[0]!.path).toBe("other.txt");
+    const res = await applyBlocks(r, [{ path: "ok.txt", content: "1" }, { path: "other.txt", content: "2" }], ["./ok.txt"]);
+    expect(res.written).toEqual([]);
+    expect(res.rejected).toEqual([{ path: "other.txt", reason: "not in the allowed paths" }]);
     expect(await exists(join(r, "other.txt"))).toBe(false);
+    expect(await exists(join(r, "ok.txt"))).toBe(false);
   });
 
   it("editor: refuses .git and .pairloop", async () => {
     const r = await root();
     const paths = [".git/config", ".pairloop/config.yaml", "a/../.git/HEAD"];
-    const res = await applyFileBlocks(r, paths.map((path) => ({ path, content: "no" })), paths);
+    const res = await applyBlocks(r, paths.map((path) => ({ path, content: "no" })), paths);
     expect(res.written).toEqual([]);
     expect(res.rejected).toHaveLength(3);
     expect(await exists(join(r, ".git"))).toBe(false);
@@ -62,7 +62,7 @@ describe("editor", () => {
   it("editor: refuses .GIT and .PairLoop in any case", async () => {
     const r = await root();
     const paths = [".GIT/config", ".PairLoop/x", "a/../.Git/HEAD"];
-    const res = await applyFileBlocks(r, paths.map((path) => ({ path, content: "no" })), paths);
+    const res = await applyBlocks(r, paths.map((path) => ({ path, content: "no" })), paths);
     expect(res.written).toEqual([]);
     expect(res.rejected).toHaveLength(3);
   });
@@ -71,7 +71,7 @@ describe("editor", () => {
     const r = await root();
     const out = await root();
     await symlink(out, join(r, "link"), "dir");
-    const res = await applyFileBlocks(r, [{ path: "link/x.txt", content: "no" }, { path: "link/new/y.txt", content: "no" }], ["link/x.txt", "link/new/y.txt"]);
+    const res = await applyBlocks(r, [{ path: "link/x.txt", content: "no" }, { path: "link/new/y.txt", content: "no" }], ["link/x.txt", "link/new/y.txt"]);
     expect(res.written).toEqual([]);
     expect(res.rejected).toHaveLength(2);
     expect(await exists(join(out, "x.txt"))).toBe(false);
@@ -82,7 +82,7 @@ describe("editor", () => {
     const r = await root();
     await mkdir(join(r, ".git"));
     await symlink(join(r, ".git"), join(r, "g"), "dir");
-    const res = await applyFileBlocks(r, [{ path: "g/config", content: "no" }], ["g/config"]);
+    const res = await applyBlocks(r, [{ path: "g/config", content: "no" }], ["g/config"]);
     expect(res.written).toEqual([]);
     expect(await exists(join(r, ".git/config"))).toBe(false);
   });
@@ -92,7 +92,7 @@ describe("editor", () => {
     const out = await root();
     await writeFile(join(out, "secret.txt"), "orig");
     await symlink(join(out, "secret.txt"), join(r, "f.txt"));
-    const res = await applyFileBlocks(r, [{ path: "f.txt", content: "no" }], ["f.txt"]);
+    const res = await applyBlocks(r, [{ path: "f.txt", content: "no" }], ["f.txt"]);
     expect(res.written).toEqual([]);
     expect(res.rejected[0]!.reason).toContain("symlink");
     expect(await readFile(join(out, "secret.txt"), "utf8")).toBe("orig");
@@ -101,8 +101,8 @@ describe("editor", () => {
   it("editor: a file containing the END marker is rejected, not truncated", async () => {
     const r = await root();
     const text = "=== FILE: a.md ===\nbefore\n=== END FILE ===\nafter\n=== END FILE ===\n=== FILE: b.txt ===\nok\n=== END FILE ===";
-    const res = await applyFileBlocks(r, parseFileBlocks(text), ["a.md", "b.txt"]);
-    expect(res.written).toEqual(["b.txt"]);
+    const res = await applyBlocks(r, parseBlocks(text), ["a.md", "b.txt"]);
+    expect(res.written).toEqual([]);
     expect(res.rejected).toHaveLength(1);
     expect(res.rejected[0]!.path).toBe("a.md");
     expect(await exists(join(r, "a.md"))).toBe(false);
@@ -111,8 +111,8 @@ describe("editor", () => {
   it("editor: a nested FILE header or unclosed block is malformed", async () => {
     const r = await root();
     const text = "=== FILE: a.md ===\nx\n=== FILE: b.md ===\ny\n=== END FILE ===\n=== FILE: c.md ===\nnever closed";
-    const res = await applyFileBlocks(r, parseFileBlocks(text), ["a.md", "b.md", "c.md"]);
-    expect(res.written).toEqual(["b.md"]);
+    const res = await applyBlocks(r, parseBlocks(text), ["a.md", "b.md", "c.md"]);
+    expect(res.written).toEqual([]);
     expect(res.rejected.map((x) => x.path)).toEqual(["a.md", "c.md"]);
   });
 
@@ -121,20 +121,20 @@ describe("editor", () => {
     const r = await root();
     await writeFile(join(r, "run.sh"), "#!/bin/sh\necho old\n");
     await chmod(join(r, "run.sh"), 0o755);
-    const res = await applyFileBlocks(r, [{ path: "run.sh", content: "#!/bin/sh\necho new\n" }], ["run.sh"]);
+    const res = await applyBlocks(r, [{ path: "run.sh", content: "#!/bin/sh\necho new\n" }], ["run.sh"]);
     expect(res.written).toEqual(["run.sh"]);
     expect((await stat(join(r, "run.sh"))).mode & 0o777).toBe(0o755);
   });
 
   it("editor: a CRLF reply loses one trailing CR per line", () => {
     const text = "=== FILE: a.txt ===\r\nline1\r\nline2\r\r\n=== END FILE ===\r\n";
-    expect(parseFileBlocks(text)).toEqual([{ path: "a.txt", content: "line1\nline2\r" }]);
+    expect(parseBlocks(text)).toEqual([{ path: "a.txt", content: "line1\nline2\r" }]);
   });
 
   it("editor: refuses a .git segment anywhere in the path", async () => {
     const r = await root();
     const paths = ["vendor/.git/config", "a/b/.GIT/hooks/pre-commit"];
-    const res = await applyFileBlocks(r, paths.map((path) => ({ path, content: "no" })), paths);
+    const res = await applyBlocks(r, paths.map((path) => ({ path, content: "no" })), paths);
     expect(res.written).toEqual([]);
     expect(res.rejected.map((x) => x.reason)).toEqual(["protected directory .git/", "protected directory .git/"]);
     expect(await exists(join(r, "vendor"))).toBe(false);
@@ -142,7 +142,7 @@ describe("editor", () => {
 
   it("editor: refuses a block for a path the caller marked as refused", async () => {
     const r = await root();
-    const res = await applyFileBlocks(r, [{ path: "big.txt", content: "x" }], ["big.txt"], new Map([["big.txt", "too big"]]));
+    const res = await applyBlocks(r, [{ path: "big.txt", content: "x" }], ["big.txt"], new Map([["big.txt", "too big"]]));
     expect(res.written).toEqual([]);
     expect(res.rejected).toEqual([{ path: "big.txt", reason: "too big" }]);
   });
@@ -151,7 +151,7 @@ describe("editor", () => {
     const r = await root();
     await writeFile(join(r, "with.txt"), "old\n");
     await writeFile(join(r, "without.txt"), "old");
-    const res = await applyFileBlocks(
+    const res = await applyBlocks(
       r,
       [
         { path: "with.txt", content: "new" },
@@ -166,3 +166,124 @@ describe("editor", () => {
     expect(await readFile(join(r, "fresh.txt"), "utf8")).toBe("new\n");
   });
 });
+
+// ---- search-and-replace edits -------------------------------------------------------------------
+
+const edit = (path: string, ...pairs: Array<[string, string]>) =>
+  `=== EDIT: ${path} ===\n${pairs.map(([a, b]) => `<<<<<<< SEARCH\n${a}${a ? "\n" : ""}=======\n${b}${b ? "\n" : ""}>>>>>>> REPLACE\n`).join("")}=== END EDIT ===\n`;
+
+describe("editor: EDIT blocks", () => {
+  it("parses pairs in order, an empty REPLACE, and FILE-looking text inside a pair as text", () => {
+    const text = `note\n${edit("a.ts", ["x = 1", "x = 2"], ["gone", ""], ["=== FILE: b.ts ===", "=== FILE: c.ts ===\n=== END FILE ==="])}tail`;
+    expect(parseBlocks(text)).toEqual([
+      {
+        path: "a.ts",
+        pairs: [
+          { search: ["x = 1"], replace: ["x = 2"] },
+          { search: ["gone"], replace: [] },
+          { search: ["=== FILE: b.ts ==="], replace: ["=== FILE: c.ts ===", "=== END FILE ==="] },
+        ],
+      },
+    ]);
+  });
+
+  it("names a malformed EDIT block", () => {
+    const cases: Array<[string, string]> = [
+      ["=== EDIT: a.ts ===\n<<<<<<< SEARCH\nx\n>>>>>>> REPLACE\n=== END EDIT ===", "missing ======="],
+      ["=== EDIT: a.ts ===\n<<<<<<< SEARCH\nx\n=======\ny\n=== END EDIT ===", "=== END EDIT === inside a SEARCH/REPLACE pair"],
+      ["=== EDIT: a.ts ===\n=======\n=== END EDIT ===", "======= before <<<<<<< SEARCH"],
+      ["=== EDIT: a.ts ===\n<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE\n", "block never closed"],
+      ["=== EDIT: a.ts ===\nI changed it\n=== END EDIT ===", "no SEARCH/REPLACE pair"],
+    ];
+    for (const [text, why] of cases) {
+      const [b] = parseBlocks(text);
+      expect(b, text).toMatchObject({ path: "a.ts", malformed: expect.stringContaining(why) });
+    }
+  });
+
+  it("one pair changes only those lines of a 30 KB file; the rest is byte-identical and the mode is kept", async () => {
+    const r = await root();
+    const lines = Array.from({ length: 1000 }, (_, i) => `  line ${i} ${"x".repeat(20)};`);
+    const before = lines.join("\n") + "\n";
+    expect(before.length).toBeGreaterThan(30_000);
+    await writeFile(join(r, "big.ts"), before);
+    await chmod(join(r, "big.ts"), 0o755);
+    const res = await applyBlocks(r, parseBlocks(edit("big.ts", [`${lines[499]}\n${lines[500]}`, `${lines[499]}\n  added();\n${lines[500]}`])), ["big.ts"]);
+    expect(res).toEqual({ written: ["big.ts"], rejected: [] });
+    const after = await readFile(join(r, "big.ts"), "utf8");
+    expect(after).toBe([...lines.slice(0, 500), "  added();", ...lines.slice(500)].join("\n") + "\n");
+    if (process.platform !== "win32") expect((await stat(join(r, "big.ts"))).mode & 0o777).toBe(0o755);
+  });
+
+  it("several pairs, and two EDIT blocks for one file, apply in order, each against the last result", async () => {
+    const r = await root();
+    await writeFile(join(r, "a.txt"), "one\ntwo\nthree\n");
+    const text = edit("a.txt", ["one", "1"], ["1\ntwo", "1\n2"]) + edit("a.txt", ["2\nthree", "2\n3"]);
+    const res = await applyBlocks(r, parseBlocks(text), ["a.txt"]);
+    expect(res.rejected).toEqual([]);
+    expect(await readFile(join(r, "a.txt"), "utf8")).toBe("1\n2\n3\n");
+  });
+
+  it("a CRLF file matches LF SEARCH text and stays CRLF", async () => {
+    const r = await root();
+    await writeFile(join(r, "w.txt"), "a\r\nb\r\nc\r\n");
+    const res = await applyBlocks(r, parseBlocks(edit("w.txt", ["b", "B\nb2"])), ["w.txt"]);
+    expect(res.rejected).toEqual([]);
+    expect(await readFile(join(r, "w.txt"), "utf8")).toBe("a\r\nB\r\nb2\r\nc\r\n");
+  });
+
+  it("trailing whitespace is forgiven on the second try; indentation is not", async () => {
+    const r = await root();
+    await writeFile(join(r, "a.py"), "def f():  \n    return 1\t\n");
+    const ok = await applyBlocks(r, parseBlocks(edit("a.py", ["def f():\n    return 1", "def f():\n    return 2"])), ["a.py"]);
+    expect(ok.rejected).toEqual([]);
+    expect(await readFile(join(r, "a.py"), "utf8")).toBe("def f():\n    return 2\n");
+    const bad = await applyBlocks(r, parseBlocks(edit("a.py", ["  return 2", "  return 3"])), ["a.py"]);
+    expect(bad).toEqual({ written: [], rejected: [{ path: "a.py", reason: "the SEARCH text isn't in a.py", search: "  return 2" }] });
+  });
+
+  it("zero or two matches reject the answer and write nothing, a new file included", async () => {
+    const r = await root();
+    await writeFile(join(r, "a.txt"), "x\ny\nx\n");
+    const text = `=== FILE: new.txt ===\nnew\n=== END FILE ===\n${edit("a.txt", ["x", "z"])}${edit("a.txt", ["nope", "z"])}`;
+    const res = await applyBlocks(r, parseBlocks(text), ["a.txt", "new.txt"]);
+    expect(res.written).toEqual([]);
+    expect(res.rejected).toEqual([
+      { path: "a.txt", reason: "the SEARCH text appears 2 times in a.txt; include more surrounding lines", search: "x" },
+      { path: "a.txt", reason: "the SEARCH text isn't in a.txt", search: "nope" },
+    ]);
+    expect(await readFile(join(r, "a.txt"), "utf8")).toBe("x\ny\nx\n");
+    expect(await exists(join(r, "new.txt"))).toBe(false);
+  });
+
+  it("a new FILE and an EDIT in one answer both apply", async () => {
+    const r = await root();
+    await writeFile(join(r, "a.txt"), "keep\nold\n");
+    const res = await applyBlocks(r, parseBlocks(`=== FILE: src/new.txt ===\nnew\n=== END FILE ===\n${edit("a.txt", ["old", "new"])}`), ["a.txt", "src/new.txt"]);
+    expect(res).toEqual({ written: ["src/new.txt", "a.txt"], rejected: [] });
+    expect(await readFile(join(r, "a.txt"), "utf8")).toBe("keep\nnew\n");
+  });
+
+  it("an empty REPLACE deletes the lines; an empty SEARCH or a missing file is refused", async () => {
+    const r = await root();
+    await writeFile(join(r, "a.txt"), "a\nb\nc\n");
+    expect((await applyBlocks(r, parseBlocks(edit("a.txt", ["b", ""])), ["a.txt"])).rejected).toEqual([]);
+    expect(await readFile(join(r, "a.txt"), "utf8")).toBe("a\nc\n");
+    const empty = await applyBlocks(r, parseBlocks(edit("a.txt", ["", "x"])), ["a.txt"]);
+    expect(empty.rejected).toEqual([{ path: "a.txt", reason: "an empty SEARCH; copy the lines to change from a.txt", search: "" }]);
+    const missing = await applyBlocks(r, parseBlocks(edit("nope.txt", ["a", "b"])), ["nope.txt"]);
+    expect(missing.rejected).toEqual([{ path: "nope.txt", reason: "nope.txt doesn't exist; create it with a FILE block" }]);
+  });
+
+  it("an EDIT is refused exactly as a FILE is: not allowed, marked refused, .git, outside the root", async () => {
+    const r = await root();
+    await writeFile(join(r, "big.txt"), "a\n");
+    const paths = ["other.txt", "big.txt", ".git/config", "../x.txt"];
+    const asEdit = await applyBlocks(r, parseBlocks(paths.map((p) => edit(p, ["a", "b"])).join("")), ["big.txt", ".git/config", "../x.txt"], new Map([["big.txt", "too big"]]));
+    const asFile = await applyBlocks(r, paths.map((path) => ({ path, content: "b" })), ["big.txt", ".git/config", "../x.txt"], new Map([["big.txt", "too big"]]));
+    expect(asEdit.rejected).toEqual(asFile.rejected);
+    expect(asEdit.rejected.map((x) => x.reason)).toEqual(["not in the allowed paths", "too big", "protected directory .git/", "outside the project root"]);
+    expect(await readFile(join(r, "big.txt"), "utf8")).toBe("a\n");
+  });
+});
+

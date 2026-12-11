@@ -81,17 +81,36 @@ With no `agent`, pairloop calls the endpoint itself: `/chat/completions` for `ap
 
 For a read-only role pairloop sends the context and reads back the reply. A planner endpoint also gets the project's file list (tracked and untracked files that git doesn't ignore, up to 2,000 of them), since it can't look around for itself.
 
-For an edit role the model cannot run anything, so it returns whole files in a fixed block:
+For an edit role the model cannot run anything, so it answers in blocks that pairloop applies. To change a file that exists, it sends only the lines that change:
+
+```
+=== EDIT: src/server.ts ===
+<<<<<<< SEARCH
+app.get("/", home);
+app.listen(port);
+=======
+app.get("/", home);
+app.get("/health", health);
+app.listen(port);
+>>>>>>> REPLACE
+=== END EDIT ===
+```
+
+One EDIT block can hold several SEARCH/REPLACE pairs, applied in order, and an empty REPLACE deletes the lines. A new file, or one being rewritten almost completely, comes whole:
 
 ```
 === FILE: src/health.ts ===
-<the full new content of the file>
+<the full content of the file>
 === END FILE ===
 ```
 
-Before it asks, pairloop sends the current text of every path the model may write, so it rewrites files it has seen. A path that doesn't exist yet is marked as a new file. A file over 200,000 characters isn't sent, and a block for it is refused.
+This keeps a local model from retyping thousands of unchanged lines to add twenty, which is slow and leaves room for accidental changes.
 
-pairloop writes each block as the whole file and keeps the file's permissions. It writes only paths the plan lists under Files (plus paths named by findings in later rounds). It refuses `.git` anywhere in a path, the `.pairloop` folder, paths that leave the project and links that point outside it. If the reply uses Windows line ends, they come back as plain line ends. A malformed or refused block is reported and not written. If nothing could be written, the step fails.
+Before it asks, pairloop sends the current text of every path the model may write, so it can copy the lines it changes. A path that doesn't exist yet is marked as a new file. A file over 200,000 characters isn't sent, and a block for it is refused.
+
+A SEARCH has to match exactly one place in the file. Windows line ends in the file don't matter, and if nothing matches exactly pairloop tries once more ignoring spaces at the ends of lines. Nothing looser than that: a different indentation doesn't match. The file keeps its own line ends, its permissions and its final newline.
+
+pairloop writes only paths the plan lists under Files (plus paths named by findings in later rounds), whether the block is EDIT or FILE. It refuses `.git` anywhere in a path, the `.pairloop` folder, paths that leave the project and links that point outside it. An answer is applied whole or not at all: if any block is malformed, refused, or has a SEARCH that matches nowhere or more than once, nothing is written. pairloop then asks the model once more, saying exactly what failed, and applies the second answer the same way. If that one fails too, the step fails and the error lists each reason. Both answers and the follow-up are in the step's `<step>-<n>.out.txt`.
 
 An endpoint cannot run the tests or the shell, so for hard work pick a tool that can, or use the endpoint as a planner or reviewer.
 

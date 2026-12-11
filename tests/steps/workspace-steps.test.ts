@@ -337,6 +337,8 @@ describe("workspace steps: file access", () => {
     await writeFile(join(root, "strapi", "a.ts"), "old\n");
     const blocks = ["strapi/a.ts", "web/new.ts", "../x", "other/y.ts", "top.ts", "web/.env"].map((p) => `=== FILE: ${p} ===\nnew ${p}\n=== END FILE ===`);
     replies.push(blocks.join("\n"));
+    // the first answer is refused whole; the retry, without the refused paths, applies (one EDIT, one new FILE)
+    replies.push("=== EDIT: strapi/a.ts ===\n<<<<<<< SEARCH\nold\n=======\nnew strapi/a.ts\n>>>>>>> REPLACE\n=== END EDIT ===\n=== FILE: web/new.ts ===\nnew web/new.ts\n=== END FILE ===");
     const r = await new EndpointAgent({ endpoint: base(), model: "m" }).run(
       await task({ allowedPaths: ["strapi/a.ts", "web/new.ts", "../x", "other/y.ts", "top.ts", "web/.env"] }),
     );
@@ -347,16 +349,28 @@ describe("workspace steps: file access", () => {
     expect(existsSync(join(root, "other"))).toBe(false);
     expect(existsSync(join(root, "..", "x"))).toBe(false);
     expect(await readFile(join(root, "web", ".env"), "utf8")).toBe("SECRET=1\n");
-    expect(r.error).toContain("../x (not in a workspace member)");
-    expect(r.error).toContain("other/y.ts (not in a workspace member)");
-    expect(r.error).toContain("top.ts (not in a workspace member)");
-    expect(r.error).toContain("web/.env (ignored by git)");
+    const retry = userText(1);
+    expect(retry).toContain("- ../x: not in a workspace member");
+    expect(retry).toContain("- other/y.ts: not in a workspace member");
+    expect(retry).toContain("- top.ts: not in a workspace member");
+    expect(retry).toContain("- web/.env: ignored by git");
+    expect(retry).not.toContain("- strapi/a.ts:");
     // the model saw the member file's text under its prefixed path, and never the ignored file
     const sent = userText(0);
     expect(sent).toContain("### strapi/a.ts\n\n<<<<<<< current text\nold\n>>>>>>> end of strapi/a.ts");
     expect(sent).toContain("### web/new.ts\n(new file; it doesn't exist yet)");
     expect(sent).not.toContain("SECRET=1");
     expect(sent).toMatch(/Only these paths may be written:\nstrapi\/a\.ts\nweb\/new\.ts\n/);
+  });
+
+  it("ws steps: an EDIT for a path in no member is refused as a FILE is, before any other check", async () => {
+    const editOf = (p: string) => `=== EDIT: ${p} ===\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\n=== END EDIT ===`;
+    replies.push(["other/y.ts", "../x", "top.ts"].map(editOf).join("\n"), ["other/y.ts", "../x", "top.ts"].map(editOf).join("\n"));
+    const r = await new EndpointAgent({ endpoint: base(), model: "m" }).run(await task({ allowedPaths: ["other/y.ts", "../x", "top.ts"] }));
+    expect(r.ok).toBe(false);
+    expect(r.error).toBe(
+      "the edits could not be applied after one retry, so nothing was written:\n- other/y.ts: not in a workspace member\n- ../x: not in a workspace member\n- top.ts: not in a workspace member",
+    );
   });
 
   it("ws steps: an endpoint planner gets every member's files with the member prefix, and nothing at the top", async () => {
@@ -394,7 +408,9 @@ describe("workspace steps: file access", () => {
   it("ws steps: the editor follows no link out of a member, to another member or outside", async () => {
     const outside = await links();
     try {
+      // as FILE blocks, then (the retry) as EDIT blocks: refused the same way both times
       replies.push(LINKED.map((p) => `=== FILE: ${p} ===\nchanged\n=== END FILE ===`).join("\n"));
+      replies.push(LINKED.map((p) => `=== EDIT: ${p} ===\n<<<<<<< SEARCH\nWEB TEXT\n=======\nchanged\n>>>>>>> REPLACE\n=== END EDIT ===`).join("\n"));
       const r = await new EndpointAgent({ endpoint: base(), model: "m" }).run(await task({ allowedPaths: LINKED }));
       expect(r.ok).toBe(false);
       for (const p of LINKED) expect(r.error).toContain(p);

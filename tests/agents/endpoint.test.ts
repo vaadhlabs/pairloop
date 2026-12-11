@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { execa } from "execa";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -105,19 +105,103 @@ describe("endpoint agent", () => {
     expect(r3.error).toBe("environment variable PAIRLOOP_TEST_KEY is not set");
   });
 
-  it("endpoint: edit mode applies blocks and lists rejected paths", async () => {
-    const reply = "=== FILE: a.txt ===\nnew a\n=== END FILE ===\n=== FILE: evil.txt ===\nx\n=== END FILE ===";
-    const s = await stub(() => openai(reply));
+  it("endpoint: edit mode writes nothing when a block is rejected, retries once with the reason, and applies the second answer", async () => {
+    const bad = "=== FILE: a.txt ===\nnew a\n=== END FILE ===\n=== FILE: evil.txt ===\nx\n=== END FILE ===";
+    const s = await stub((seen) => openai(s.seen.length === 1 ? bad : "=== FILE: a.txt ===\nnew a\n=== END FILE ==="));
     const t = await gitTask({ mode: "edit", allowedPaths: ["a.txt", "sub/b.txt"] });
     const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
     expect(r.ok).toBe(true);
+    expect(r.error).toBeUndefined();
     expect(await readFile(join(t.cwd, "a.txt"), "utf8")).toBe("new a\n");
-    expect(r.error).toContain("evil.txt");
+    await expect(readFile(join(t.cwd, "evil.txt"), "utf8")).rejects.toThrow();
     const user = s.seen[0]!.body.messages[1].content as string;
     expect(user).toContain("PROMPT");
     expect(user).toContain("=== FILE: <path> ===");
     expect(user).toContain("=== END FILE ===");
     expect(user).toContain("a.txt\nsub/b.txt");
+    // the retry: same system prompt, the original prompt, the first answer's headers and exactly what failed
+    expect(s.seen).toHaveLength(2);
+    expect(s.seen[1]!.body.messages[0]).toEqual(s.seen[0]!.body.messages[0]);
+    const again = s.seen[1]!.body.messages[1].content as string;
+    expect(again.startsWith(user)).toBe(true);
+    expect(again.slice(user.length)).toBe(
+      "\n\n---\nYour previous answer had these blocks:\n=== FILE: a.txt ===\n=== FILE: evil.txt ===\n\nNone of them were written, because:\n- evil.txt: not in the allowed paths\n\nSend the corrected blocks again; blocks that were fine must be sent again too.\n",
+    );
+    // the step's output keeps both answers and the retry
+    expect(r.stdout).toContain(bad);
+    expect(r.stdout).toContain("## retry");
+    expect(r.stdout).toContain("## second answer");
+  });
+
+  it("endpoint: a SEARCH that matches nowhere or twice writes nothing, the retry names it, and the second answer applies", async () => {
+    const editOf = (search: string, replace: string) => `=== EDIT: a.ts ===\n<<<<<<< SEARCH\n${search}\n=======\n${replace}\n>>>>>>> REPLACE\n=== END EDIT ===`;
+    const answers = [`${editOf("x = 1;", "x = 9;")}\n${editOf("  missing();", "y")}\n=== FILE: b.ts ===\nnew\n=== END FILE ===`, editOf("x = 1;\nend();", "x = 9;\nend();")];
+    const s = await stub(() => openai(answers[s.seen.length - 1]!));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["a.ts", "b.ts"] });
+    await writeFile(join(t.cwd, "a.ts"), "x = 1;\nmid();\nx = 1;\nend();\n");
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    const again = s.seen[1]!.body.messages[1].content as string;
+    expect(again).toContain("Your previous answer had these blocks:\n=== EDIT: a.ts ===\n=== EDIT: a.ts ===\n=== FILE: b.ts ===\n");
+    expect(again).toContain(
+      '- a.ts: the SEARCH text appears 2 times in a.ts; include more surrounding lines (SEARCH starting "x = 1;")\n- a.ts: the SEARCH text isn\'t in a.ts (SEARCH starting "missing();")\n',
+    );
+    expect(r.ok).toBe(true);
+    expect(await readFile(join(t.cwd, "a.ts"), "utf8")).toBe("x = 1;\nmid();\nx = 9;\nend();\n");
+    // b.ts came only with the refused first answer, so it was never written
+    await expect(readFile(join(t.cwd, "b.ts"), "utf8")).rejects.toThrow();
+  });
+
+  it("endpoint: a second bad answer fails the step, writes nothing and lists the reasons", async () => {
+    const s = await stub(() => openai("=== EDIT: a.ts ===\n<<<<<<< SEARCH\nnope\n=======\ny\n>>>>>>> REPLACE\n=== END EDIT ===\n=== EDIT: a.ts ===\n<<<<<<< SEARCH\n=======\ny\n>>>>>>> REPLACE\n=== END EDIT ==="));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["a.ts"] });
+    await writeFile(join(t.cwd, "a.ts"), "a\n");
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    expect(s.seen).toHaveLength(2);
+    expect(r.ok).toBe(false);
+    expect(r.error).toBe(
+      'the edits could not be applied after one retry, so nothing was written:\n- a.ts: the SEARCH text isn\'t in a.ts (SEARCH starting "nope")\n- a.ts: an empty SEARCH; copy the lines to change from a.ts',
+    );
+    expect(await readFile(join(t.cwd, "a.ts"), "utf8")).toBe("a\n");
+  });
+
+  it("endpoint: the edit instructions describe EDIT and FILE blocks and list the writable paths", async () => {
+    const s = await stub(() => openai("=== FILE: a.ts ===\nx\n=== END FILE ==="));
+    await new EndpointAgent({ endpoint: s.base, model: "m" }).run(await gitTask({ mode: "edit", allowedPaths: ["a.ts", "src/b.ts"] }));
+    const user = s.seen[0]!.body.messages[1].content as string;
+    const help = user.slice(user.indexOf("Editing instructions."));
+    for (const marker of ["=== EDIT: <path> ===", "<<<<<<< SEARCH", "=======", ">>>>>>> REPLACE", "=== END EDIT ===", "=== FILE: <path> ===", "=== END FILE ==="]) {
+      expect(help).toContain(marker);
+    }
+    expect(help).toMatch(/file that already exists, write an EDIT block/);
+    expect(help).toMatch(/create a new file, or to rewrite a file almost completely, write a FILE block/);
+    expect(help).toMatch(/SEARCH must copy the current lines exactly, indentation included/);
+    expect(help).toContain("Only these paths may be written:\na.ts\nsrc/b.ts\n\nAnything outside the blocks is ignored.");
+  });
+
+  it("endpoint: the retry gets only the time the role has left", async () => {
+    const s = await stub(() => (s.seen.length === 1 ? openai("=== FILE: nope.txt ===\nx\n=== END FILE ===") : "hang"));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["a.txt"], timeoutMs: 600 });
+    const began = Date.now();
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    expect(Date.now() - began).toBeLessThan(1100);
+    expect(r).toMatchObject({ ok: false, timedOut: true, error: "timed out after 0.6 s" });
+    expect(r.stdout).toContain("## retry");
+  });
+
+  it("endpoint: a write that fails after others were written ends the step without a retry", async () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    const s = await stub(() => openai("=== FILE: a.txt ===\nA\n=== END FILE ===\n=== FILE: ro/b.txt ===\nB\n=== END FILE ==="));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["a.txt", "ro/b.txt"] });
+    await mkdir(join(t.cwd, "ro"));
+    await chmod(join(t.cwd, "ro"), 0o555);
+    try {
+      const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+      expect(s.seen).toHaveLength(1);
+      expect(r.ok).toBe(false);
+      expect(r.error).toMatch(/^some files could not be written:\n- ro\/b\.txt: write failed: .*\nwritten: a\.txt$/);
+    } finally {
+      await chmod(join(t.cwd, "ro"), 0o755);
+    }
   });
 
   it("endpoint: edit with no blocks is not ok", async () => {
@@ -278,10 +362,10 @@ describe("endpoint agent", () => {
     const t = await gitTask({ mode: "edit", allowedPaths: ["secrets/new.txt", "ok.txt"] });
     await writeFile(join(t.cwd, ".gitignore"), "secrets/\n");
     const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
-    expect(r.ok).toBe(true);
-    expect(r.error).toContain("secrets/new.txt (ignored by git)");
+    expect(r.ok).toBe(false);
+    expect(r.error).toBe("the edits could not be applied after one retry, so nothing was written:\n- secrets/new.txt: ignored by git");
     await expect(readFile(join(t.cwd, "secrets/new.txt"), "utf8")).rejects.toThrow();
-    expect(await readFile(join(t.cwd, "ok.txt"), "utf8")).toBe("y\n");
+    await expect(readFile(join(t.cwd, "ok.txt"), "utf8")).rejects.toThrow();
   });
 
   it("editor prompt: total size capped at 400000 characters", async () => {
@@ -295,7 +379,7 @@ describe("endpoint agent", () => {
     expect(user).toMatch(/### f3\.txt\n\(not shown: over the size limit/);
     expect(user).not.toMatch(/Only these paths may be written:[\s\S]*f3\.txt/);
     expect(r.ok).toBe(false);
-    expect(r.error).toContain("f3.txt (over the size limit)");
+    expect(r.error).toContain("- f3.txt: over the size limit");
   });
 
   it("editor prompt: the base prompt counts toward the 400000 cap", async () => {
@@ -321,15 +405,15 @@ describe("endpoint agent", () => {
     await expect(readFile(join(t.cwd, "secrets/new.txt"), "utf8")).rejects.toThrow();
   });
 
-  it("editor: a new path under a symlinked directory is refused alone, not the whole edit", async () => {
+  it("editor: a new path under a symlinked directory is refused, and the retry without it applies", async () => {
     const reply = "=== FILE: link/new ===\nx\n=== END FILE ===\n=== FILE: ok.txt ===\ny\n=== END FILE ===";
-    const s = await stub(() => openai(reply));
+    const s = await stub(() => openai(s.seen.length === 1 ? reply : "=== FILE: ok.txt ===\ny\n=== END FILE ==="));
     const t = await gitTask({ mode: "edit", allowedPaths: ["link/new", "ok.txt"] });
     await mkdir(join(t.cwd, "secrets"));
     await symlink("secrets", join(t.cwd, "link"));
     const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
     expect(r.ok).toBe(true);
-    expect(r.error).toContain("link/new (under a symlinked directory)");
+    expect(s.seen[1]!.body.messages[1].content).toContain("- link/new: under a symlinked directory");
     const user = s.seen[0]!.body.messages[1].content as string;
     expect(user).toMatch(/link\/new\s*\(not shown: under a symlinked directory\)/);
     await expect(readFile(join(t.cwd, "secrets/new"), "utf8")).rejects.toThrow();

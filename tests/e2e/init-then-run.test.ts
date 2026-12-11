@@ -1,4 +1,7 @@
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { parse, stringify } from "yaml";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,6 +55,35 @@ describe("e2e: init, then a run", () => {
     const r = await run("write a file please");
     expect(r.exitCode, r.all).toBe(0);
     expect(r.all).toMatch(/accepted/);
+  });
+
+  it("an endpoint implementer that answers with an EDIT block changes only those lines, and the run is accepted", async () => {
+    const plan = "## Goal\nSay hello in the README.\n\n## Files\n- `README.md`\n\n## Steps\n1. Add a line\n\n## Acceptance checks\n- `node -v`\n\n## Difficulty\neasy\n";
+    const { root, run } = await setup({ planner: [{ output: plan }], reviewer: [{ output: ACCEPT }] });
+    const prompts: string[] = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        prompts.push(JSON.parse(body).messages.at(-1).content);
+        const answer = "Here is the change.\n=== EDIT: README.md ===\n<<<<<<< SEARCH\n# test\n=======\n# test\n\nhello\n>>>>>>> REPLACE\n=== END EDIT ===\n";
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: { content: answer }, finish_reason: "stop" }] }));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    cleanups.push(() => new Promise((r) => server.close(() => r())));
+    // init wrote whatever it found on this machine; the implementer becomes the stub endpoint
+    const file = join(root, ".pairloop", "config.yaml");
+    const config = parse(await readFile(file, "utf8"));
+    config.roles.implementer = { endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, model: "stub" };
+    await writeFile(file, stringify(config));
+    const r = await run("say hello in the readme");
+    expect(r.exitCode, r.all).toBe(0);
+    expect(r.all).toMatch(/accepted/);
+    expect(await readFile(join(root, "README.md"), "utf8")).toBe("# test\n\nhello\n");
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("=== EDIT: <path> ===");
   });
 
   it("a step that fails prints its cause, where its output is, and how to resume", async () => {

@@ -21,7 +21,7 @@ One tool can fill every role. A role can be `none` only for escalation.
 
 An **agent** is a program that reads and edits files and runs commands itself (Claude Code, Codex CLI, Cursor's CLI, Gemini CLI, aider, opencode, or any command the user describes). pairloop starts it in the project folder with a prompt and waits for it to exit.
 
-An **endpoint** is a model behind an OpenAI-compatible or Anthropic-compatible HTTP API, local or hosted. It only returns text. For the read-only roles pairloop sends it the context and reads back its answer. For the edit roles pairloop gives it hands with a built-in editor: the model returns whole files in a fixed block format and pairloop writes them, limited to paths the plan names.
+An **endpoint** is a model behind an OpenAI-compatible or Anthropic-compatible HTTP API, local or hosted. It only returns text. For the read-only roles pairloop sends it the context and reads back its answer. For the edit roles pairloop gives it hands with a built-in editor: the model returns search-and-replace edits for files that exist and whole files for new ones, in a fixed block format, and pairloop applies them all or none, limited to paths the plan names, with one retry that says what failed.
 
 ## Files are the interface
 

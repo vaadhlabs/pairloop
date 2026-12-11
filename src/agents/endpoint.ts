@@ -7,7 +7,7 @@ import { visibleFiles } from "../git/git.js";
 import type { Agent, AgentResult, AgentTask } from "./types.js";
 import { splitUserinfo } from "../detect/detect.js";
 import { seconds } from "../util/time.js";
-import { applyFileBlocks, parseFileBlocks } from "./editor.js";
+import { applyBlocks, isEdit, parseBlocks, type Block, type Rejected } from "./editor.js";
 import { splitMemberPath } from "../run/members.js";
 import { FILE_CAP, NOT_A_MEMBER, readMemberFiles, readVisibleFiles, TOTAL_CAP } from "./visible.js";
 
@@ -36,19 +36,60 @@ type EndpointConfig = RoleConfig & { endpoint: string; model: string };
 const EDIT_HELP = (paths: string[]) => `
 
 ---
-Editing instructions. You cannot run tools; reply with whole files.
-For each file you change or create, write a block in exactly this format:
+Editing instructions. You cannot run tools; reply with blocks that change the files.
+
+To change a file that already exists, write an EDIT block:
+
+=== EDIT: <path> ===
+<<<<<<< SEARCH
+<lines copied exactly from the current file>
+=======
+<the lines that replace them>
+>>>>>>> REPLACE
+=== END EDIT ===
+
+- SEARCH must copy the current lines exactly, indentation included, with just enough lines around the change to
+  match one place in the file (usually 2 to 5).
+- One EDIT block may hold several SEARCH/REPLACE pairs; they apply in order. Keep each pair small.
+- An empty REPLACE deletes the lines.
+- Never write out parts of the file you are not changing, except inside a SEARCH.
+
+To create a new file, or to rewrite a file almost completely, write a FILE block with the whole content:
 
 === FILE: <path> ===
-<the full new content of the file>
+<the full content of the file>
 === END FILE ===
 
-Each block replaces the whole file, so include the entire file, not a diff.
+If any block can't be applied, nothing is written.
 Only these paths may be written:
 ${paths.join("\n")}
 
 Anything outside the blocks is ignored.
 `;
+
+/** A rejected block as one line, with the first line of its SEARCH when it has one. */
+const rejectedLine = (r: Rejected) => `- ${r.path}: ${r.reason}${r.search ? ` (SEARCH starting "${r.search.trim().slice(0, 120)}")` : ""}`;
+
+/**
+ * The follow-up after an answer whose blocks couldn't all be applied: its block headers (not their text, which the
+ * model has), exactly what failed, and the ask to send every block again.
+ */
+function retryNote(blocks: Block[], rejected: Rejected[]): string {
+  const headers = blocks.map((b) => (isEdit(b) ? `=== EDIT: ${b.path} ===` : `=== FILE: ${b.path} ===`));
+  return [
+    "",
+    "",
+    "---",
+    "Your previous answer had these blocks:",
+    ...headers,
+    "",
+    "None of them were written, because:",
+    ...rejected.map(rejectedLine),
+    "",
+    "Send the corrected blocks again; blocks that were fine must be sent again too.",
+    "",
+  ].join("\n");
+}
 
 /** The first line of why git couldn't list a folder's files: git's own error when it gave one. */
 function listFailure(e: unknown): string {
@@ -393,20 +434,41 @@ export class EndpointAgent implements Agent {
       }
       return done({});
     }
-    let blocks = parseFileBlocks(text);
-    const outside: Array<{ path: string; reason: string }> = [];
-    if (task.members) {
-      // a block for a path in no member is refused in the helper's words, before any other check
-      const members = task.members;
-      outside.push(...blocks.filter((b) => !splitMemberPath(members, b.path)).map((b) => ({ path: b.path, reason: NOT_A_MEMBER })));
-      blocks = blocks.filter((b) => splitMemberPath(members, b.path));
+    const members = task.members;
+    // in a workspace run, a block for a path in no member is refused in the helper's words, before any other check
+    const first = members ? (path: string) => (splitMemberPath(members, path) ? undefined : NOT_A_MEMBER) : undefined;
+    const apply = async (answer: string) => {
+      const blocks = parseBlocks(answer);
+      return { blocks, ...(await applyBlocks(task.cwd, blocks, allowed, refuse, first ? { first } : {})) };
+    };
+    // every block passed and a write still failed (disk full, permissions): some files are written, so no retry
+    const writeFailed = (a: { written: string[]; rejected: Rejected[] }, stdout: string) =>
+      fail(`some files could not be written:\n${a.rejected.map(rejectedLine).join("\n")}\nwritten: ${a.written.join(", ")}`, { stdout });
+    let applied = await apply(text);
+    let log = text;
+    if (applied.written.length && applied.rejected.length) return writeFailed(applied, log);
+    if (applied.rejected.length) {
+      // one more try, with exactly what failed, in the time the role has left; applied the same way, all or nothing
+      const note = retryNote(applied.blocks, applied.rejected);
+      const left = task.timeoutMs - (Date.now() - start);
+      const again = left > 0
+        ? await chat(rc, key, task.model ?? rc.model, task.systemText, prompt + note, { timeoutMs: left, signal: task.signal })
+        : ({ ok: false, error: "", timedOut: true } as const);
+      log = `${text}\n\n## retry\n${note}\n## second answer\n\n${again.ok ? again.text : ""}`;
+      if (!again.ok) {
+        if (again.timedOut) return fail(`timed out after ${seconds(task.timeoutMs)} s`, { stdout: log, timedOut: true });
+        return fail(again.error, { stdout: log, ...(again.stderr ? { stderr: again.stderr } : {}) });
+      }
+      if (again.truncated) return fail("the model stopped at its output limit before finishing", { stdout: log });
+      const firstTry = applied.rejected;
+      applied = await apply(again.text);
+      if (applied.written.length && applied.rejected.length) return writeFailed(applied, log);
+      // a second answer with no blocks leaves the first answer's reasons as the ones to fix
+      const reasons = applied.rejected.length ? applied.rejected.map(rejectedLine) : applied.blocks.length ? [] : [...firstTry.map(rejectedLine), "- the second answer had no FILE or EDIT blocks"];
+      if (reasons.length) return fail(`the edits could not be applied after one retry, so nothing was written:\n${reasons.join("\n")}`, { stdout: log });
     }
-    const applied = await applyFileBlocks(task.cwd, blocks, allowed, refuse);
-    const written = applied.written;
-    const rejected = [...outside, ...applied.rejected];
-    const rejectedNote = rejected.length ? `rejected: ${rejected.map((r) => `${r.path} (${r.reason})`).join("; ")}` : undefined;
-    if (!written.length) return fail(rejectedNote ?? "no file blocks in reply", { stdout: text });
-    return done({ error: rejectedNote });
+    if (!applied.written.length) return fail("no FILE or EDIT blocks in the reply", { stdout: log });
+    return done({ stdout: log });
   }
 }
 
