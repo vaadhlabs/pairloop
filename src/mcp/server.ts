@@ -84,9 +84,10 @@ export async function startMcpServer(opts: { root: string; transport?: Transport
     const lines: string[] = [];
     const lead = picked ? [picked] : [];
     let sending: Promise<unknown> = Promise.resolve();
-    const log = (m: string) => {
-      lines.push(m);
-      const progress = lines.length;
+    let sent = 0;
+    // a live progress line goes out like a log line but stays out of the result, which keeps what happened
+    const notify = (m: string) => {
+      const progress = ++sent;
       sending = sending
         .then(() => server.server.sendLoggingMessage({ level: "info", logger: NAME, data: m }))
         .catch(() => {})
@@ -97,8 +98,12 @@ export async function startMcpServer(opts: { root: string; transport?: Transport
         )
         .catch(() => {});
     };
+    const log = (m: string) => {
+      lines.push(m);
+      notify(m);
+    };
     try {
-      const result = await start({ signal: ac.signal, log });
+      const result = await start({ signal: ac.signal, log, progress: { line: notify } });
       await sending;
       // the same file list the CLI prints after a run
       const files = await filesChangedText(top, result).catch(() => null);

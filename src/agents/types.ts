@@ -22,6 +22,8 @@ export type AgentTask = {
   members?: ReadonlyArray<{ name: string; tree: string; links?: readonly string[] }>;
   /** Set by the command agent for a workspace run: the Read rules for the folders the agent may read (claude-code passes them as --allowedTools). */
   readRoots?: { rules: string[] };
+  /** Called as an endpoint's answer streams in: the tokens it has written so far, and whether that is an estimate. */
+  onTokens?: (tokens: number, approx: boolean) => void;
 };
 
 export type AgentResult = {
@@ -40,6 +42,10 @@ export type AgentResult = {
 
 export interface Agent {
   name: string;
+  /** What the progress line calls the agent when that isn't its name (an endpoint shows its model). */
+  label?: string;
+  /** True when the agent reports the tokens it receives through the task's onTokens. */
+  countsTokens?: true;
   run(task: AgentTask): Promise<AgentResult>;
   /** True when the agent is handed the output file's path and writes its answer there itself. */
   writesOutput?(mode: AgentTask["mode"]): boolean;

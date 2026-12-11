@@ -733,3 +733,66 @@ describe("endpoint chat: streamed answers", () => {
   });
 });
 
+
+describe("endpoint chat: token counts for progress", () => {
+  it("counts characters / 4 while the server sends no usage, reasoning included, and says it is an estimate", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "thinking" } }] })}\n\n`);
+      res.write(oaChunk("12345678"));
+      res.end("data: [DONE]\n\n");
+    });
+    const seen: Array<[number, boolean]> = [];
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 5000, onTokens: (n, a) => seen.push([n, a]) });
+    expect(r).toEqual({ ok: true, text: "12345678" });
+    expect(seen.at(-1)).toEqual([4, true]);
+    expect(seen.map(([n]) => n)).toEqual([...seen.map(([n]) => n)].sort((a, b) => a - b));
+  });
+
+  it("uses the server's own count once it sends one", async () => {
+    const oa = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.write(oaChunk("abcdabcd"));
+      res.write(`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":7}}\n\n`);
+      res.end("data: [DONE]\n\n");
+    });
+    const seen: Array<[number, boolean]> = [];
+    await chat({ endpoint: oa.base }, "", "m", undefined, "hi", { timeoutMs: 5000, onTokens: (n, a) => seen.push([n, a]) });
+    // the server's count replaces the estimate (chunks may arrive together, so only the last report is fixed)
+    expect(seen.at(-1)).toEqual([7, false]);
+
+    const an = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.write(`event: message_start\ndata: {"type":"message_start","message":{"usage":{"output_tokens":1}}}\n\n`);
+      res.write(anChunk("abcdabcdabcd"));
+      res.write(`event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}\n\n`);
+      res.end(`event: message_stop\ndata: {"type":"message_stop"}\n\n`);
+    });
+    const seen2: Array<[number, boolean]> = [];
+    await chat({ endpoint: an.base, api: "anthropic" }, "k", "m", undefined, "hi", { timeoutMs: 5000, onTokens: (n, a) => seen2.push([n, a]) });
+    // message_start's 1 is the answer's first token, not its count; message_delta's total wins
+    expect(seen2.at(-1)).toEqual([5, false]);
+    expect(seen2.some(([n, a]) => n === 1 && !a)).toBe(false);
+  });
+
+  it("the agent's count adds a retry's tokens to the first answer's", async () => {
+    let calls = 0;
+    const FIRST = "=== FILE: evil.txt ===\nx\n=== END FILE ===\n";
+    const SECOND = "=== FILE: a.txt ===\nok\n=== END FILE ===\n";
+    const s = await raw((_req, res) => {
+      calls++;
+      res.writeHead(200, sse);
+      // the first answer writes a path it may not; the second is fine
+      res.write(oaChunk(calls === 1 ? FIRST : SECOND));
+      res.end("data: [DONE]\n\n");
+    });
+    const seen: number[] = [];
+    const agent = new EndpointAgent({ endpoint: s.base, model: "qwen", timeout_s: 30 });
+    expect(agent.label).toBe("qwen");
+    expect(agent.countsTokens).toBe(true);
+    const r = await agent.run(await gitTask({ mode: "edit", allowedPaths: ["a.txt"], onTokens: (n) => seen.push(n) }));
+    expect(r.ok).toBe(true);
+    expect(calls).toBe(2);
+    expect(seen.at(-1)).toBe(Math.ceil(FIRST.length / 4) + Math.ceil(SECOND.length / 4));
+  });
+});

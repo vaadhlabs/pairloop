@@ -5,7 +5,7 @@ import { runLoop, type LoopResult } from "../loop/orchestrator.js";
 import { latestRun, latestRunIn } from "../run/store.js";
 import type { Workspace } from "../workspace/file.js";
 import { runTreeAlive } from "../worktree/tree.js";
-import { guard, runLogPath, withInterrupt } from "./common.js";
+import { consoleProgress, guard, runLogPath, withInterrupt } from "./common.js";
 
 /**
  * What the run changed since its start snapshot, as the CLI and the MCP result show it; null without a start
@@ -85,7 +85,7 @@ export async function runCommand(root: string, prompt: string, opts: { fromFile?
       finish(
         root,
         await withInterrupt((signal) =>
-          runLoop(root, prompt, { signal, log: (m) => console.log(m), ...(opts.worktree !== undefined ? { worktree: opts.worktree } : {}), ...(ws ? { workspace: ws } : {}) }),
+          runLoop(root, prompt, { signal, log: (m) => console.log(m), progress: consoleProgress(), ...(opts.worktree !== undefined ? { worktree: opts.worktree } : {}), ...(ws ? { workspace: ws } : {}) }),
         ),
       ),
     async () => {

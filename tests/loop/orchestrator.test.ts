@@ -102,6 +102,34 @@ async function entries(runId: string): Promise<LogEntry[]> {
 const count = (es: LogEntry[], role: string) => es.filter((e) => e.role === role).length;
 
 describe("loop", () => {
+  it("loop: every agent step reports through the progress reporter and ends with its totals line", async () => {
+    // an endpoint-like agent: it reports the tokens it writes through the task
+    const counting: Agent = {
+      name: "endpoint",
+      label: "qwen3.8-27b",
+      countsTokens: true,
+      async run(task: AgentTask) {
+        task.onTokens?.(1234, false);
+        return new FakeAgent([score(3, 0)]).run(task);
+      },
+    };
+    const writes: string[] = [];
+    const r = await runLoop(root, "make the tests pass", {
+      agents: agents({ planner: [{ output: PLAN() }], implementer: counting, reviewer: [review("accept")] }),
+      log: (m) => logs.push(m),
+      progress: { tty: { write: (s) => writes.push(s) } },
+    });
+    expect(r.exitCode).toBe(0);
+    expect(logs.filter((l) => / done in /.test(l)).map((l) => l.replace(/\d+m\d\ds/, "T"))).toEqual([
+      "[plan] done in T",
+      "[build] done in T · 1,234 tokens",
+      "[review] done in T",
+    ]);
+    expect(writes).toContain("\r\x1b[2K[build] qwen3.8-27b · 0m00s");
+    // the reporter's wrapper keeps the agent's own name in the run's log
+    expect((await entries(r.runId)).map((e) => e.agent)).toContain("endpoint");
+  });
+
   it("loop: happy path accepts in round 1", async () => {
     const r = await run({ planner: [{ output: PLAN() }], implementer: [score(3, 0)], reviewer: [review("accept")] });
     expect(r.exitCode).toBe(0);

@@ -232,19 +232,38 @@ type Answer = { text: string; finished: boolean; truncated: boolean };
 class EventReader {
   readonly answer: Answer = { text: "", finished: false, truncated: false };
   private pending = "";
+  /** Characters the model has written, its reasoning included: the estimate when the server sends no usage. */
+  private chars = 0;
+  /** Output tokens as the server counted them, once it says. */
+  private usage: number | null = null;
+  private reported = -1;
+
+  constructor(private onTokens?: (tokens: number, approx: boolean) => void) {}
+
+  /** Tells onTokens the count so far when it has moved: the server's own when it sent one, else characters / 4. */
+  private report(): void {
+    if (!this.onTokens) return;
+    const n = this.usage ?? Math.ceil(this.chars / 4);
+    if (n === this.reported) return;
+    this.reported = n;
+    this.onTokens(n, this.usage === null);
+  }
 
   /** Takes the next piece of the stream; true once the answer has ended. */
   feed(chunk: string): boolean {
     this.pending += chunk;
     const blocks = this.pending.split(/\r?\n\r?\n/);
     this.pending = blocks.pop()!;
-    return blocks.some((b) => this.event(b));
+    const ended = blocks.some((b) => this.event(b));
+    this.report();
+    return ended;
   }
 
   /** The stream closed: reads what is left. */
   end(): Answer {
     if (this.pending.trim()) this.event(this.pending);
     this.pending = "";
+    this.report();
     return this.answer;
   }
 
@@ -269,9 +288,17 @@ class EventReader {
     }
     if (json?.type === "message_stop") return (a.finished = true);
     if (json?.type === "message_delta" && json.delta?.stop_reason === "max_tokens") a.truncated = true;
-    if (json?.type === "content_block_delta" && typeof json.delta?.text === "string") a.text += json.delta.text;
+    // message_start's count is the answer's first token only; message_delta carries the total
+    if (json?.type === "message_delta" && typeof json.usage?.output_tokens === "number") this.usage = json.usage.output_tokens;
+    if (typeof json?.usage?.completion_tokens === "number" && json.usage.completion_tokens > 0) this.usage = json.usage.completion_tokens;
+    if (json?.type === "content_block_delta") {
+      if (typeof json.delta?.text === "string") a.text += json.delta.text;
+      // thinking is written too; without it a reasoning model looks idle for minutes
+      for (const k of ["text", "thinking"]) if (typeof json.delta?.[k] === "string") this.chars += json.delta[k].length;
+    }
     const choice = json?.choices?.[0];
     if (typeof choice?.delta?.content === "string") a.text += choice.delta.content;
+    for (const k of ["content", "reasoning_content", "reasoning"]) if (typeof choice?.delta?.[k] === "string") this.chars += choice.delta[k].length;
     if (choice?.finish_reason) {
       a.finished = true;
       if (choice.finish_reason === "length") a.truncated = true;
@@ -280,8 +307,8 @@ class EventReader {
   }
 }
 
-async function readEvents(res: IncomingMessage): Promise<Answer> {
-  const reader = new EventReader();
+async function readEvents(res: IncomingMessage, onTokens?: (tokens: number, approx: boolean) => void): Promise<Answer> {
+  const reader = new EventReader(onTokens);
   res.setEncoding("utf8");
   for await (const chunk of res as AsyncIterable<string>) if (reader.feed(chunk)) return reader.answer;
   return reader.end();
@@ -324,7 +351,7 @@ export async function chat(
   model: string,
   system: string | undefined,
   user: string,
-  opts: { timeoutMs: number; signal?: AbortSignal },
+  opts: { timeoutMs: number; signal?: AbortSignal; onTokens?: (tokens: number, approx: boolean) => void },
 ): Promise<ChatResult> {
   // user:pass@host sends Basic auth; the userinfo is cut from the URL so it is never fetched, logged or echoed
   const { clean, basic, secrets, fragments, names } = splitUserinfo(rc.endpoint);
@@ -351,12 +378,12 @@ export async function chat(
       return { ok: false, error: `HTTP ${status}${line ? `: ${line}` : ""}${location}`, stderr: shown };
     }
     let answer: Answer;
-    if (/^text\/event-stream\b/i.test(res.headers["content-type"] ?? "")) answer = await readEvents(res);
+    if (/^text\/event-stream\b/i.test(res.headers["content-type"] ?? "")) answer = await readEvents(res, opts.onTokens);
     else {
       const raw = await readAll(res);
       if (/^\s*data:/.test(raw)) {
         // an event stream sent under another content type
-        const reader = new EventReader();
+        const reader = new EventReader(opts.onTokens);
         reader.feed(raw);
         answer = reader.end();
       } else {
@@ -369,6 +396,8 @@ export async function chat(
         }
         const truncated = anthropic ? json?.stop_reason === "max_tokens" : json?.choices?.[0]?.finish_reason === "length";
         answer = { text: extractText(json, anthropic), finished: true, truncated };
+        const used = anthropic ? json?.usage?.output_tokens : json?.usage?.completion_tokens;
+        opts.onTokens?.(typeof used === "number" ? used : Math.ceil(answer.text.length / 4), typeof used !== "number");
       }
     }
     // a clean close before the stream said it was done is still an answer cut short
@@ -388,7 +417,11 @@ export async function chat(
 
 export class EndpointAgent implements Agent {
   name = "endpoint";
-  constructor(private rc: EndpointConfig) {}
+  readonly countsTokens = true as const;
+  readonly label: string;
+  constructor(private rc: EndpointConfig) {
+    this.label = rc.model;
+  }
 
   async run(task: AgentTask): Promise<AgentResult> {
     const start = Date.now();
@@ -417,7 +450,12 @@ export class EndpointAgent implements Agent {
       if (task.members) allowed = [...cur.writable, ...cur.refuse.keys()];
       prompt += cur.text + EDIT_HELP(cur.writable);
     } else if (task.role === "planner") prompt += await fileList(task.cwd, task.members);
-    const sent = await chat(rc, key, task.model ?? rc.model, task.systemText, prompt, { timeoutMs: task.timeoutMs, signal: task.signal });
+    // a retry's tokens add to the first answer's, so the step's count only grows
+    let before = 0;
+    let last = 0;
+    const onTokens = task.onTokens ? (n: number, approx: boolean) => task.onTokens!(before + (last = n), approx) : undefined;
+    const tokenOpt = onTokens ? { onTokens } : {};
+    const sent = await chat(rc, key, task.model ?? rc.model, task.systemText, prompt, { timeoutMs: task.timeoutMs, signal: task.signal, ...tokenOpt });
     if (!sent.ok) return fail(sent.error, { ...(sent.stderr ? { stderr: sent.stderr } : {}), ...(sent.timedOut ? { timedOut: true } : {}) });
     const text = sent.text;
     // half a file block would be written as the whole file; a read-only step keeps what it got
@@ -451,8 +489,10 @@ export class EndpointAgent implements Agent {
       // one more try, with exactly what failed, in the time the role has left; applied the same way, all or nothing
       const note = retryNote(applied.blocks, applied.rejected);
       const left = task.timeoutMs - (Date.now() - start);
+      before += last;
+      last = 0;
       const again = left > 0
-        ? await chat(rc, key, task.model ?? rc.model, task.systemText, prompt + note, { timeoutMs: left, signal: task.signal })
+        ? await chat(rc, key, task.model ?? rc.model, task.systemText, prompt + note, { timeoutMs: left, signal: task.signal, ...tokenOpt })
         : ({ ok: false, error: "", timedOut: true } as const);
       log = `${text}\n\n## retry\n${note}\n## second answer\n\n${again.ok ? again.text : ""}`;
       if (!again.ok) {

@@ -7,6 +7,7 @@ import { RunRefused } from "../loop/orchestrator.js";
 import { LockError, ParallelLimitError, runDirIn } from "../run/store.js";
 import { killAllGroups } from "../agents/groups.js";
 import { abandonActiveRunSync } from "../run/active.js";
+import type { ProgressSink } from "../loop/progress.js";
 
 /** A problem the user can fix; the message is all they need. */
 export class UserError extends Error {
@@ -105,3 +106,6 @@ export async function withInterrupt<T>(fn: (signal: AbortSignal) => Promise<T>):
     process.off("exit", hardStop);
   }
 }
+
+/** A run's live progress on the console: redrawn in place on a terminal, a plain line a minute when piped. */
+export const consoleProgress = (): ProgressSink => (process.stdout.isTTY ? { tty: process.stdout } : { line: (m) => console.log(m) });

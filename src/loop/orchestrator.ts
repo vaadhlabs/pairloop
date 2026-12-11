@@ -27,6 +27,7 @@ import { Aborted, assertMembersUnmoved, headState, readOnly, requireGreenTests, 
 import { createRunTree, keepRunTree, keptTreesWarning, removeRunTree } from "../worktree/tree.js";
 import type { Workspace } from "../workspace/file.js";
 import { shellPath, workspaceArg } from "../util/shell.js";
+import { Progress, type ProgressSink } from "./progress.js";
 
 export { RunRefused };
 
@@ -52,6 +53,11 @@ export type LoopOptions = {
    * folder and locks in the state folder. The workspace's config applies; `root` is not used.
    */
   workspace?: Workspace;
+  /**
+   * Where a running agent step's live progress goes: redrawn in place on a terminal, or a plain line every
+   * minute. Left out: a plain line through `log`.
+   */
+  progress?: ProgressSink;
 };
 export type LoopResult = { runId: string; exitCode: 0 | 1 | 3; status: Status };
 
@@ -84,8 +90,13 @@ function resolveAgents(config: Config, override: LoopOptions["agents"] = {}): Re
 type MemberCommands = Record<string, string | null>;
 
 /** A run works in `status.worktree` when it has one, otherwise in the project itself. */
-function makeRun(project: string, dir: string, config: Config, agents: Run["agents"], status: Status, opts: LoopOptions, tests: MemberCommands = {}): Run {
-  const log = opts.log ?? (() => {});
+function makeRun(project: string, dir: string, config: Config, bare: Run["agents"], status: Status, opts: LoopOptions, tests: MemberCommands = {}): Run {
+  const plainLog = opts.log ?? (() => {});
+  const progress = new Progress(opts.progress ?? { line: plainLog }, plainLog);
+  // every line goes through the reporter, so a live progress line is never torn by one
+  const log = (m: string) => progress.say(m);
+  const stepName = () => (status.step === "final_review" ? "final review" : status.step);
+  const agents = Object.fromEntries(ROLES.map((r) => [r, bare[r] ? progress.wrap(bare[r], stepName) : null])) as Run["agents"];
   const root = status.worktree ?? project;
   const links = status.links ?? [];
   const worktree = status.worktree !== undefined;
