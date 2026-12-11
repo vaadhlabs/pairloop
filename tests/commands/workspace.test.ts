@@ -153,6 +153,7 @@ describe("workspace commands", () => {
     await writeFile(join(ws.stateDir, "runs", "r1", "status.json"), "{}");
     const st = (await execa("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: r.root })).stdout;
     expect(st).toContain("docs/.pairloop/ws-w/config.yaml");
+    expect(out().at(-1)).toBe(`Next: pairloop doctor --workspace ${ws.file} checks each tool; then pairloop --workspace ${ws.file} "what you want built". From Cursor or Claude Code: pairloop install cursor (or claude).`);
     expect(st).not.toContain("runs/");
   });
 });

@@ -43,7 +43,7 @@ export async function finish(root: string, result: LoopResult): Promise<number> 
   return result.exitCode;
 }
 
-const COMMANDS = ["init", "run", "doctor", "status", "resume", "restore", "install", "ui", "mcp", "queue"];
+const COMMANDS = ["init", "run", "runs", "doctor", "status", "resume", "restore", "install", "ui", "mcp", "queue"];
 
 function distance(a: string, b: string): number {
   let prev = Array.from({ length: b.length + 1 }, (_, j) => j);

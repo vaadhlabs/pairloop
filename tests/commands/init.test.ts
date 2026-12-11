@@ -84,6 +84,7 @@ describe("init", () => {
     expect(lines).toContain("wrote .pairloop/.gitignore");
     expect(lines).toContain("commit .pairloop/config.yaml and .pairloop/rules/ so your team gets the same setup");
     expect(lines.filter((l) => l.includes("ignores all of"))).toEqual([]);
+    expect(lines.at(-1)).toBe('Next: pairloop doctor checks each tool; then pairloop "what you want built". From Cursor or Claude Code: pairloop install cursor (or claude).');
   });
 
   it("init: never touches the project's own .gitignore", async () => {

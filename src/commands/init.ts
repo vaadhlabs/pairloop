@@ -9,6 +9,7 @@ import { detectAgents, detectEndpoints, endpointBase, probeEndpoint, suggest, ty
 import { ensureExcludes, ignoredAmong, ignoredByGitignore, isRepo, assertTopLevel, repoTopLevel } from "../git/git.js";
 import type { Workspace } from "../workspace/file.js";
 import { STARTER_RULES, RULE_NAMES } from "../rules/templates.js";
+import { workspaceArg } from "../util/shell.js";
 
 const exists = (p: string) => readFile(p).then(() => true, () => false);
 
@@ -167,6 +168,13 @@ export async function initCommand(root: string, opts: { detectors?: Detectors; e
   if (await writeStateIgnore(join(root, DIR))) console.log(`wrote ${DIR}/.gitignore`);
   await ensureExcludes(root);
   await sharingNote(root, DIR, DIR);
+  console.log(nextLine());
+}
+
+/** What to do after init: check the tools, then run; or set an editor up to call pairloop. */
+export function nextLine(workspace?: string): string {
+  const ws = workspaceArg(workspace);
+  return `Next: ${NAME} doctor${ws} checks each tool; then ${NAME}${ws} "what you want built". From Cursor or Claude Code: ${NAME} install cursor (or claude).`;
 }
 
 /**
@@ -174,13 +182,14 @@ export async function initCommand(root: string, opts: { detectors?: Detectors; e
  * `.pairloop/.gitignore` beside the workspace file ignores the state folder's run state, so when the workspace
  * folder is in a git repo its config and rules can be committed there.
  */
-export async function initWorkspaceCommand(ws: Pick<Workspace, "folder" | "stem" | "stateDir">, opts: { detectors?: Detectors; endpoint?: string } = {}): Promise<void> {
+export async function initWorkspaceCommand(ws: Pick<Workspace, "folder" | "stem" | "stateDir"> & { file?: string }, opts: { detectors?: Detectors; endpoint?: string } = {}): Promise<void> {
   await refuseOldDir(ws.folder, `ws-${ws.stem}`);
   const label = `${DIR}/ws-${ws.stem}`;
   await writeStarter(ws.stateDir, label, null, opts);
   if (await writeStateIgnore(join(ws.folder, DIR))) console.log(`wrote ${DIR}/.gitignore`);
   const top = await repoTopLevel(ws.folder);
   if (top !== null) await sharingNote(top, relative(top, ws.stateDir), label);
+  console.log(nextLine(ws.file));
 }
 
 /**

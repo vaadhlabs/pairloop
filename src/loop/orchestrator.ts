@@ -22,7 +22,7 @@ import { AgentFailure, agentFailure } from "../steps/output.js";
 import { stuckSignals } from "../steps/stuck.js";
 import { runTests } from "../steps/tests.js";
 import { loadPlan, readReview, readReviewIfAny, testResult } from "./files.js";
-import { bestRoundMessage, patchFiles, summaryLines, workspaceLines, worktreeLines, writeResultPatches } from "./finish.js";
+import { bestRoundMessage, nextLines, patchFiles, summaryLines, workspaceLines, worktreeLines, writeResultPatches } from "./finish.js";
 import { Aborted, assertMembersUnmoved, headState, readOnly, requireGreenTests, Stop, unverifiedOf, verifyOrRestore, type TreeOpts } from "./guard.js";
 import { createRunTree, keepRunTree, keptTreesWarning, removeRunTree } from "../worktree/tree.js";
 import type { Workspace } from "../workspace/file.js";
@@ -340,7 +340,7 @@ async function handBack(run: Run): Promise<void> {
   };
   const written = await writeResultPatches(run.dir, run.status, run.members, say);
   const lines = run.status.members ? workspaceLines(run.status, written) : worktreeLines(run.status, written[0]?.file ?? null);
-  for (const line of lines) say(line);
+  for (const line of [...lines, ...nextLines(run.status)]) say(line);
 }
 
 /** An edit step that was cut short starts again from the tree it began with; the half-done tree is kept. */
@@ -350,7 +350,7 @@ async function restartEditStep(run: Run): Promise<void> {
   if ((await diffAt(run, label)) === "") return;
   const kept = await keepTree(run, "before-resume");
   await restoreMembers(run.members, refs(run, label));
-  run.log(`[resume] ${status.step} starts again from ${label}; the tree it left is kept: ${NAME} restore ${status.id} ${kept}${workspaceArg(status.workspace)}`);
+  run.log(`Retrying ${status.step}. Your files from the failed attempt are saved; to get them back: ${NAME} restore ${status.id} ${kept}${workspaceArg(status.workspace)}`);
 }
 
 /**
@@ -450,6 +450,8 @@ async function end(run: Run, state: Status["state"], exitCode: LoopResult["exitC
     if (best) run.log(best);
     const last = status.last_review_round ? await readReview(run.dir, status.last_review_round) : null;
     for (const line of await summaryLines(run.dir, status, last)) run.log(line);
+    // a worktree run says what to do next after where its work is, when it hands the work back
+    if (!run.worktree) for (const line of nextLines(status)) run.log(line);
   }
   return { runId: status.id, exitCode, status };
 }

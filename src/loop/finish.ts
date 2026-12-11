@@ -79,11 +79,30 @@ export async function summaryLines(runDir: string, s: Status, last: Review | nul
  */
 export function worktreeLines(s: Status, patch: string | null): string[] {
   if (s.worktree === undefined) return [];
-  return [
-    `Worktree: ${s.worktree}`,
-    patch ? `Patch: ${patch}` : "Patch: not written (see above)",
-    `${NAME} apply ${s.id} puts it in your working tree; ${NAME} discard ${s.id} drops it.`,
-  ];
+  const lines = [`Worktree: ${s.worktree}`, patch ? `Patch: ${patch}` : "Patch: not written (see above)"];
+  if (!nextLines(s).length) lines.push(`${NAME} apply ${s.id} puts it in your working tree; ${NAME} discard ${s.id} drops it.`);
+  return lines;
+}
+
+/**
+ * The run's last line: what to do next. An accepted run says how to look at the changes and keep them; a run that
+ * stopped for you says what needs deciding and the commands that act on it. Nothing for an error or an interrupt,
+ * whose own lines already say how to resume.
+ */
+export function nextLines(s: Status): string[] {
+  const ws = workspaceArg(s.workspace);
+  const inTree = s.worktree !== undefined;
+  if (s.state === "accepted") {
+    return [inTree ? `Take the changes: ${NAME} apply ${s.id}${ws} · drop them: ${NAME} discard ${s.id}${ws}` : "Review the changes with git diff, then commit when you're happy."];
+  }
+  if (s.state !== "stopped") return [];
+  const reason = (s.reason ?? "the run stopped").trim();
+  const said = /[.?!]$/.test(reason) ? reason : `${reason}.`;
+  const resume = `${NAME} resume ${s.id}${ws} carries on`;
+  const then = inTree
+    ? `${resume}, ${NAME} restore ${s.id} <round>${ws} goes back to a round, or ${NAME} discard ${s.id}${ws} drops it.`
+    : `${resume}, or ${NAME} restore ${s.id} start undoes the run's changes.`;
+  return [`Needs your decision: ${said} Then ${then}`];
 }
 
 /**
@@ -98,7 +117,7 @@ export function workspaceLines(s: Status, patches: Array<{ name: string; file: s
   const same = (s.members ?? []).filter((m) => !changed.has(m.name)).map((m) => m.name);
   if (same.length) lines.push(`No changes in ${same.join(", ")}`);
   const ws = workspaceArg(s.workspace);
-  lines.push(`${NAME} apply ${s.id}${ws} puts them in your working trees; ${NAME} discard ${s.id}${ws} drops them.`);
+  if (!nextLines(s).length) lines.push(`${NAME} apply ${s.id}${ws} puts them in your working trees; ${NAME} discard ${s.id}${ws} drops them.`);
   return lines;
 }
 

@@ -486,8 +486,8 @@ describe("workspace runs", () => {
     const resumed = await runHint(interrupted, { PAIRLOOP_FAKE_SCRIPT: script });
     expect(resumed.exitCode, resumed.stderr).toBe(0);
     expect(resumed.stdout).toContain(`Run ${first.runId} accepted`);
-    const restart = resumed.stdout.split("\n").find((l) => l.startsWith("[resume] build starts again"))!;
-    expect(restart).toContain(`pairloop restore ${first.runId} before-resume ${flag}`);
+    const restart = resumed.stdout.split("\n").find((l) => l.startsWith("Retrying build."))!;
+    expect(restart).toBe(`Retrying build. Your files from the failed attempt are saved; to get them back: pairloop restore ${first.runId} before-resume ${flag}`);
     const restored = await runHint(restart);
     expect(restored.exitCode, restored.stderr).toBe(0);
     expect(restored.stdout).toContain(`restored before-resume of run ${first.runId}`);

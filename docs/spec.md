@@ -145,6 +145,7 @@ Delivery: an agent with a system-prompt option gets rules there; otherwise rules
 - `pairloop init` finds installed agents and local model servers, writes `config.yaml`, starter rules and git excludes. Never overwrites existing files.
 - `pairloop "<prompt>"` or `pairloop run -f prompt.md` runs the loop.
 - `pairloop doctor` checks each role: program on PATH, endpoint answers, key variable set.
+- `pairloop runs [--all]` lists the last 20 runs (or every run), newest first: id, state, age, worktree or in place, and the prompt's first line, in lines of at most 100 columns.
 - `pairloop status [run]` shows the latest or a named run.
 - `pairloop resume [run]` continues a stopped run from its last completed step.
 - `pairloop restore <run> <round>` puts a round's snapshot back.

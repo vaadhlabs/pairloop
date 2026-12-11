@@ -102,6 +102,20 @@ async function entries(runId: string): Promise<LogEntry[]> {
 const count = (es: LogEntry[], role: string) => es.filter((e) => e.role === role).length;
 
 describe("loop", () => {
+  it("loop: an accepted in-place run ends by saying how to review and commit; a stopped one says what needs deciding and how to act on it", async () => {
+    const ok = await run({ planner: [{ output: PLAN() }], implementer: [score(3, 0)], reviewer: [review("accept")] });
+    expect(ok.exitCode).toBe(0);
+    expect(logs.at(-1)).toBe("Review the changes with git diff, then commit when you're happy.");
+    await git("checkout", "--", ".");
+    await git("clean", "-fdq", "-e", ".pairloop");
+    logs = [];
+    const stopped = await run({ planner: [{ output: PLAN() }], implementer: [score(3, 0)], reviewer: [review("ask_human")] });
+    expect(stopped.exitCode).toBe(3);
+    expect(logs.at(-1)).toBe(
+      `Needs your decision: the reviewer asks for a human: reviewer said ask_human. Then pairloop resume ${stopped.runId} carries on, or pairloop restore ${stopped.runId} start undoes the run's changes.`,
+    );
+  });
+
   it("loop: every agent step reports through the progress reporter and ends with its totals line", async () => {
     // an endpoint-like agent: it reports the tokens it writes through the task
     const counting: Agent = {

@@ -16,6 +16,7 @@ import { resumeCommand } from "./commands/resume.js";
 import { promptFrom, runCommand } from "./commands/run.js";
 import { queueAddCommand, queueListCommand, queueRemoveCommand, queueWorkCommand } from "./commands/queue.js";
 import { statusCommand } from "./commands/status.js";
+import { RECENT, runsCommand } from "./commands/runs.js";
 import { uiCommand } from "./commands/ui.js";
 import { NAME } from "./constants.js";
 import { VERSION } from "./version.js";
@@ -144,6 +145,12 @@ program
   .description("show the latest run or a named one")
   .argument("[run]")
   .action((run?: string) => execWs((root, ws) => statusCommand(root, run, ws)));
+
+program
+  .command("runs")
+  .description("list the latest runs, newest first: id, state, age, worktree or not, and the prompt")
+  .option("--all", `every run, not just the last ${RECENT}`)
+  .action((o: { all?: boolean }) => execWs((root, ws) => runsCommand(root, o.all ? { all: true } : {}, ws)));
 
 program
   .command("resume")
