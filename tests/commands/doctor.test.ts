@@ -377,4 +377,18 @@ describe("doctor", () => {
       "warn git: your .gitignore ignores all of .pairloop/, so config and rules aren't shared; remove that line to share them",
     ]);
   });
+
+  it("doctor: a config that doesn't set worktree.default gets one note about in-place runs; one that sets it, none", async () => {
+    await writeConfig(repo.root);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await doctorCommand(repo.root);
+    const note = "warn worktree: in-place runs: set worktree.default: true to work in a worktree and keep your own files free";
+    expect(log.mock.calls.flat().filter((l) => String(l).includes("in-place"))).toEqual([note]);
+    for (const v of ["true", "false"]) {
+      await writeConfig(repo.root, `worktree: { default: ${v} }`);
+      log.mockClear();
+      await doctorCommand(repo.root);
+      expect(log.mock.calls.flat().filter((l) => String(l).includes("in-place"))).toEqual([]);
+    }
+  });
 });

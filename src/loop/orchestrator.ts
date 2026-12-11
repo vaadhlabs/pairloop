@@ -159,7 +159,9 @@ export async function runLoop(root: string, prompt: string, opts: LoopOptions = 
     await sweepTempIndexes(root);
     const changed = config.git.require_clean ? await uncommittedChanges(root) : [];
     if (changed.length) {
-      throw new RunRefused(`the working tree has uncommitted changes (${listChanges(changed)}); commit or stash them, or set git.require_clean to false`);
+      throw new RunRefused(
+        `the working tree has uncommitted changes (${listChanges(changed)}); commit or stash them, or set git.require_clean to false; or run it in a worktree, which leaves your files alone: ${NAME} run --worktree ${promptArg(prompt)}`,
+      );
     }
     // snapshot first: if it fails there is no run folder without a status.json to explain it
     const start = await snapshot(root, id, "start");
@@ -236,7 +238,7 @@ async function runInWorkspace(
   opts: LoopOptions,
   tests: MemberCommands,
 ): Promise<LoopResult> {
-  if (opts.worktree === false) throw new RunRefused("a workspace run always works in worktrees of its members; leave out --no-worktree");
+  if (opts.worktree === false) throw new RunRefused("a workspace run always works in worktrees of its members; leave out --here");
   const id = await unusedRunId(ws, drawn, opts.runId !== undefined);
   const release = await acquireLockIn(ws.stateDir, id, { worktree: true, max: config.parallel.max });
   let run: Run | undefined;
@@ -416,6 +418,13 @@ async function runStep(run: Run): Promise<Step> {
     case "done":
       return "done";
   }
+}
+
+/** The prompt as it can be pasted after `run`: itself, quoted, when it is one short line; else a placeholder to fill in. */
+function promptArg(prompt: string): string {
+  const p = prompt.trim();
+  if (p.length > 80 || /[\r\n"$`\\!]/.test(p)) return '"…"';
+  return `"${p}"`;
 }
 
 /** A path as the person running pairloop can open it: relative to where they are when it lies below, else whole. */

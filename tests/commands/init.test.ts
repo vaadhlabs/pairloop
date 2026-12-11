@@ -109,6 +109,40 @@ describe("init", () => {
     }
   });
 
+  it("init: a new config runs in a worktree, links the ignored dependency folders it finds, and suggests setup in a comment", async () => {
+    const root = await repo();
+    await writeFile(join(root, ".gitignore"), "node_modules/\n.venv\nvendor/\n");
+    for (const d of ["node_modules", ".venv", "venv"]) await mkdir(join(root, d));
+    await writeFile(join(root, "package-lock.json"), "{}");
+    await writeFile(join(root, "requirements.txt"), "");
+    quiet();
+    await initCommand(root, { detectors: none });
+    const cfg = await loadConfig(root);
+    // venv is there but not ignored, vendor is ignored but not there: neither is linked
+    expect(cfg.worktree).toMatchObject({ default: true, link: ["node_modules", ".venv"], setup: null });
+    const text = await readFile(join(root, ".pairloop", "config.yaml"), "utf8");
+    expect(text).toMatch(/^\s*# setup: npm ci$/m);
+    expect(text).not.toMatch(/pip install/);
+  });
+
+  it("init: with no dependency folders or lockfile, a worktree run by default and nothing to link or set up", async () => {
+    const root = await repo();
+    quiet();
+    await initCommand(root, { detectors: none });
+    expect((await loadConfig(root)).worktree).toMatchObject({ default: true, link: [], setup: null });
+    expect(await readFile(join(root, ".pairloop", "config.yaml"), "utf8")).not.toMatch(/setup:/);
+  });
+
+  it("init: suggests the setup command for the lockfile it finds", async () => {
+    for (const [file, cmd] of [["pnpm-lock.yaml", "pnpm install --frozen-lockfile"], ["uv.lock", "uv sync"], ["requirements.txt", "pip install -r requirements.txt"]] as const) {
+      const root = await repo();
+      await writeFile(join(root, file), "");
+      quiet();
+      await initCommand(root, { detectors: none });
+      expect(await readFile(join(root, ".pairloop", "config.yaml"), "utf8"), file).toContain(`# setup: ${cmd}`);
+    }
+  });
+
   it("init: does not overwrite existing config", async () => {
     const root = await repo();
     await mkdir(join(root, ".pairloop", "rules"), { recursive: true });

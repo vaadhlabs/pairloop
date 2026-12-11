@@ -1,6 +1,6 @@
 # Worktree runs
 
-`pairloop run --worktree "<prompt>"` runs the loop in its own git worktree, so you can keep editing your own files while it works. Set `worktree.default: true` to make that the default, and use `--no-worktree` to run in your own tree for one run.
+A run works in its own git worktree, so you can keep editing your own files while it works and a run never refuses because of them. `pairloop init` writes `worktree.default: true` into a new config, so this is how runs start. To work in your own tree for one run, add `--here` (`pairloop run --here "<prompt>"` or `pairloop "<prompt>" --here`; `--no-worktree` does the same). A config from before 0.1.2 has no `worktree.default`, so it runs in place unless you pass `--worktree`; `pairloop doctor` says so once.
 
 ## What happens
 
@@ -10,7 +10,7 @@ The run folder stays in your project (`.pairloop/runs/<run-id>/`), so `status`, 
 
 ## Link and setup
 
-A fresh worktree has no `node_modules` or build output. Two settings in `.pairloop/config.yaml` deal with that:
+A fresh worktree has no `node_modules` or build output, and none of your ignored files: a `.env`, local certificates or anything else `.gitignore` covers is not copied. Link what the tests need, or have setup make it. `init` links the dependency folders it finds that git ignores (`node_modules`, `.venv`, `venv`, `vendor`) and, when it sees a lockfile, writes a matching setup command into config.yaml as a comment (`npm ci`, `pnpm install --frozen-lockfile`, `uv sync`, `pip install -r requirements.txt`). It is left commented because setup runs for every worktree and is slow; linking is usually enough. Two settings in `.pairloop/config.yaml` deal with all this:
 
 - `worktree.link`: ignored folders to symlink from your project, for example `[node_modules]`. They are your own folders, not copies, so parallel runs share them and nothing in them is part of the run's result.
 - `worktree.setup`: one shell command that runs in the worktree before planning, such as `npm run build`. A non-zero exit stops the run and shows the end of its output.

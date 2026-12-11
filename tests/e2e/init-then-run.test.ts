@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -39,17 +40,22 @@ async function setup(script: Record<string, unknown[]>) {
 }
 
 describe("e2e: init, then a run", () => {
-  it("a fresh repo: init, then a run with scripted agents ends accepted, exit 0", async () => {
+  it("a fresh repo: init, then a run (a worktree run, init's default) ends accepted, exit 0, and apply brings the change in", async () => {
     const { root, run } = await setup({ planner: [{ output: PLAN }], implementer: [{ write: { "out.txt": "hello\n" } }], reviewer: [{ output: ACCEPT }] });
     const r = await run("write a file please");
     expect(r.exitCode, r.all).toBe(0);
     expect(r.all).toMatch(/accepted/);
-    expect(await readFile(join(root, "out.txt"), "utf8")).toBe("hello\n");
+    expect(r.all).toMatch(/^\[worktree\] /m);
+    // the project's own files are left alone until the change is taken
+    expect(existsSync(join(root, "out.txt"))).toBe(false);
     const [id] = await readdir(join(root, ".pairloop", "runs"));
     const status = JSON.parse(await readFile(join(root, ".pairloop", "runs", id!, "status.json"), "utf8"));
     expect(status.state).toBe("accepted");
     const files = (await execa("git", ["ls-tree", "-r", "--name-only", `refs/pairloop/${id}/start`], { cwd: root })).stdout;
     expect(files).not.toContain(".pairloop");
+    const applied = await run("apply", id!);
+    expect(applied.exitCode, applied.all).toBe(0);
+    expect(await readFile(join(root, "out.txt"), "utf8")).toBe("hello\n");
   });
 
   it("with init's config and rules committed, a run (whose snapshots meet the ignored run state) ends accepted", async () => {
@@ -82,7 +88,7 @@ describe("e2e: init, then a run", () => {
     const config = parse(await readFile(file, "utf8"));
     config.roles.implementer = { endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, model: "stub" };
     await writeFile(file, stringify(config));
-    const r = await run("say hello in the readme");
+    const r = await run("say hello in the readme", "--here");
     expect(r.exitCode, r.all).toBe(0);
     expect(r.all).toMatch(/accepted/);
     expect(await readFile(join(root, "README.md"), "utf8")).toBe("# test\n\nhello\n");

@@ -1,12 +1,12 @@
 import { isAllowedCheck } from "../steps/verify.js";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { Document, isMap } from "yaml";
 import { DEFAULTS } from "../config/schema.js";
 import { DIR, NAME } from "../constants.js";
 import { refuseOldDir } from "./common.js";
 import { detectAgents, detectEndpoints, endpointBase, probeEndpoint, suggest, type Endpoint } from "../detect/detect.js";
-import { ensureExcludes, ignoredByGitignore, isRepo, assertTopLevel, repoTopLevel } from "../git/git.js";
+import { ensureExcludes, ignoredAmong, ignoredByGitignore, isRepo, assertTopLevel, repoTopLevel } from "../git/git.js";
 import type { Workspace } from "../workspace/file.js";
 import { STARTER_RULES, RULE_NAMES } from "../rules/templates.js";
 
@@ -26,6 +26,32 @@ async function detectTestCommand(root: string): Promise<string | null> {
   if ((await exists(join(root, "pyproject.toml"))) || (await exists(join(root, "pytest.ini")))) return "pytest";
   if (await exists(join(root, "go.mod"))) return "go test ./...";
   if (await exists(join(root, "Cargo.toml"))) return "cargo test";
+  return null;
+}
+
+/** Dependency folders a worktree run links from the project when they are ignored and present at its top. */
+const DEP_FOLDERS = ["node_modules", ".venv", "venv", "vendor"];
+
+/** The dependency folders at `root` that git ignores, for `worktree.link`: a worktree run's tests need them. */
+async function detectLinks(root: string): Promise<string[]> {
+  const present: string[] = [];
+  for (const d of DEP_FOLDERS) if (await stat(join(root, d)).then((s) => s.isDirectory(), () => false)) present.push(d);
+  if (!present.length) return [];
+  const { ignored } = await ignoredAmong(root, present);
+  return present.filter((d) => ignored.has(d));
+}
+
+/** Install commands by lockfile, in the order they are looked for. */
+const SETUPS: ReadonlyArray<[string, string]> = [
+  ["package-lock.json", "npm ci"],
+  ["pnpm-lock.yaml", "pnpm install --frozen-lockfile"],
+  ["uv.lock", "uv sync"],
+  ["requirements.txt", "pip install -r requirements.txt"],
+];
+
+/** A `worktree.setup` for the first lockfile found, suggested in a comment only: setup is slow and linking usually does. */
+async function detectSetup(root: string): Promise<string | null> {
+  for (const [file, cmd] of SETUPS) if (await exists(join(root, file))) return cmd;
   return null;
 }
 
@@ -49,6 +75,9 @@ async function configText(root: string | null, d: Detectors): Promise<string> {
   const s = suggest(await (d.agents ?? detectAgents)(), await (d.endpoints ?? detectEndpoints)());
   // a workspace has no test command of its own: each member's repo brings its own
   const testCmd = root === null ? null : await (d.testCommand ?? detectTestCommand)(root);
+  // a workspace run always works in worktrees, and links per member, so only a single repo gets this section
+  const links = root === null ? [] : await detectLinks(root);
+  const setup = root === null ? null : await detectSetup(root);
   const roles = s.config.roles;
   const prefix = testCmd ? testPrefix(testCmd) : "";
   // a reviewer's check that reruns the tests must be allowed to run
@@ -65,6 +94,7 @@ async function configText(root: string | null, d: Detectors): Promise<string> {
     },
     tests: { command: testCmd },
     ...(allow ? { verify: { allow } } : {}),
+    ...(root === null ? {} : { worktree: { default: true, ...(links.length ? { link: links } : {}) } }),
   });
   const rolesNode = doc.get("roles", true);
   if (isMap(rolesNode)) {
@@ -80,6 +110,17 @@ async function configText(root: string | null, d: Detectors): Promise<string> {
       : root === null
         ? ` each member repo's own tests.command is used; set one here to run the same command in every member`
         : ` no test setup found; set this to the command that runs your tests`;
+  }
+  const worktreeNode = doc.get("worktree", true);
+  if (isMap(worktreeNode)) {
+    (worktreeNode.items[0]!.key as { commentBefore?: string }).commentBefore =
+      ` runs work in a worktree, so your own files stay free; ${NAME} run --here works in place for one run`;
+    if (links.length) {
+      (worktreeNode.items[1]!.key as { commentBefore?: string }).commentBefore = " ignored folders the tests need, linked into each worktree";
+    }
+    if (setup) {
+      worktreeNode.comment = ` linking is usually enough; to install in each new worktree instead (slower), uncomment:\n setup: ${setup}`;
+    }
   }
   return String(doc);
 }

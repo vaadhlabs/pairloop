@@ -61,6 +61,24 @@ describe("run", () => {
     vi.stubEnv("PAIRLOOP_FAKE_SCRIPT", await writeScript(scratch));
     expect(await runCommand(repo.root, "write a file")).toBe(1);
     expect(out.join("\n")).toContain("the working tree has uncommitted changes (.gitignore, a.txt, b.txt, c.txt, d.txt and 2 more); commit or stash them");
+    expect(out.join("\n")).toMatch(/; or run it in a worktree, which leaves your files alone: pairloop run --worktree "write a file"$/m);
+  });
+
+  it("run: --here (either place on the line) and --no-worktree run in place when worktree.default is true", async () => {
+    await writeConfig(repo.root, "worktree: { default: true }");
+    const env = { NODE_ENV: "test", PAIRLOOP_FAKE_SCRIPT: await writeScript(scratch) };
+    for (const args of [["run", "--here", "write a file"], ["write a file", "--here"], ["run", "--no-worktree", "write a file"]]) {
+      const r = await execa("node", [cli, ...args], { cwd: repo.root, reject: false, env, all: true });
+      expect(r.exitCode, `${args.join(" ")}\n${r.all}`).toBe(0);
+      expect(r.all).not.toMatch(/\[worktree\]/);
+      expect(await readFile(join(repo.root, "out.txt"), "utf8")).toBe("hello\n");
+      await rm(join(repo.root, "out.txt"));
+    }
+    // without it, the config's default holds: the file lands in the run's worktree
+    const r = await execa("node", [cli, "write a file"], { cwd: repo.root, reject: false, env, all: true });
+    expect(r.exitCode, r.all).toBe(0);
+    expect(r.all).toMatch(/\[worktree\]/);
+    expect(existsSync(join(repo.root, "out.txt"))).toBe(false);
   });
 
   it("run: an empty prompt exits 1 with a usage hint", async () => {

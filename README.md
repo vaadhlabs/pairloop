@@ -42,7 +42,7 @@ Exit code 0 means accepted. 3 means it stopped for you: the reviewer asked for a
 
 Ctrl-C once stops the run after cutting the current step short, and saves it so `pairloop resume` can pick it up. Closing the terminal counts as a Ctrl-C. A second Ctrl-C kills every agent and test command pairloop started at once, saves the run as interrupted and frees the lock.
 
-To keep working while it runs, add `--worktree` (or set `worktree.default: true`; `--no-worktree` turns it off for one run). The run happens in its own git worktree and your tree isn't touched until you take the result with `pairloop apply`. See [docs/worktrees.md](docs/worktrees.md).
+A run made with init's config works in its own git worktree, so you can keep working while it runs and your tree isn't touched until you take the result with `pairloop apply`. Add `--here` to work in your own tree for one run (it then needs a clean tree). Ignored files such as `.env` aren't copied into the worktree: link them with `worktree.link` or make them in `worktree.setup`. See [docs/worktrees.md](docs/worktrees.md).
 
 Other commands:
 

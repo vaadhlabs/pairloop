@@ -62,7 +62,7 @@ If you keep worktree runs, make sure this command doesn't also collect the tests
 
 | Key | Default | Meaning |
 |---|---|---|
-| `default` | false | Run every `pairloop run` in its own git worktree under `.pairloop/worktrees/<run-id>`, as if `--worktree` were given. |
+| `default` | false | Run every `pairloop run` in its own git worktree under `.pairloop/worktrees/<run-id>`, as if `--worktree` were given; `--here` runs in place for one run. `init` writes `true` into a new config. |
 | `setup` | `null` | One shell command, run in the new worktree before planning (install dependencies, build). A non-zero exit, or running longer than `tests.timeout_s`, stops the run with the last lines of the command's output. It inherits your environment, like `tests.command`. Don't reinstall into a linked folder from here. |
 | `link` | `[]` | Paths of ignored folders, such as `node_modules`, to symlink from your project into the worktree. A path must be relative, inside the project and not tracked by git; a path under `.pairloop` or `.git`, or one that doesn't exist or isn't ignored, is refused or skipped with a note. A linked folder is your project's own folder, not a copy: agents and `setup` can write to it, parallel runs share it, and removing the worktree only removes the link. |
 

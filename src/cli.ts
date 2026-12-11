@@ -24,6 +24,17 @@ import { VERSION } from "./version.js";
 const program = new Command();
 program.name(NAME).version(VERSION).showHelpAfterError();
 program.option("--workspace <file>", "work across the repos listed in a .code-workspace file (every command but bench, install, mcp and workspace new takes it)");
+program.option("--here", "a run: work in your own tree for this run, even when worktree.default is true");
+
+/**
+ * Where a run works, from --here, --worktree and --no-worktree: false is in place, true a worktree, undefined the
+ * config's worktree.default. --here is the program's option, so it works before or after the prompt.
+ */
+function worktreeChoice(worktree?: boolean): boolean | undefined {
+  const here = program.opts<{ here?: boolean }>().here === true;
+  if (here && worktree === true) throw new UserError("--here and --worktree pick opposite places; use one");
+  return here ? false : worktree;
+}
 
 /** The `--workspace` file, parsed once here and handed to the commands that take it. */
 const workspaceFlag = () => program.opts<{ workspace?: string }>().workspace;
@@ -71,7 +82,10 @@ program
       process.exitCode = 0;
       return;
     }
-    return execWs(async (root, ws) => runCommand(root, await promptFrom(words), ws ? { workspace: ws } : {}));
+    return execWs(async (root, ws) => {
+      const worktree = worktreeChoice();
+      return runCommand(root, await promptFrom(words), { ...(worktree !== undefined ? { worktree } : {}), ...(ws ? { workspace: ws } : {}) });
+    });
   });
 
 program
@@ -80,15 +94,17 @@ program
   .argument("[prompt...]", "what to build")
   .option("-f, --file <path>", "read the prompt from a file")
   .option("--worktree", "work in a worktree of your current tree and hand back a patch, so you can keep editing")
-  .option("--no-worktree", "work in your own tree even when worktree.default is true")
+  .option("--here", "work in your own tree for this run, even when worktree.default is true")
+  .option("--no-worktree", "the same as --here")
   .action((words: string[], opts: { file?: string; worktree?: boolean }) =>
-    execWs(async (root, ws) =>
-      runCommand(root, await promptFrom(words, opts.file), {
+    execWs(async (root, ws) => {
+      const worktree = worktreeChoice(opts.worktree);
+      return runCommand(root, await promptFrom(words, opts.file), {
         fromFile: Boolean(opts.file),
-        ...(opts.worktree !== undefined ? { worktree: opts.worktree } : {}),
+        ...(worktree !== undefined ? { worktree } : {}),
         ...(ws ? { workspace: ws } : {}),
-      }),
-    ),
+      });
+    }),
   );
 
 program

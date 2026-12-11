@@ -1,7 +1,9 @@
 import { authHeaders } from "../agents/endpoint.js";
 import { runProcess } from "../agents/process.js";
 import { PRESETS, type Preset } from "../agents/presets.js";
+import { readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
+import { parse } from "yaml";
 import { loadConfigWithWarnings, loadWorkspaceConfigWithWarnings, memberTests, type Config, type RoleName } from "../config/load.js";
 import { ROLES } from "../config/schema.js";
 import { findOnPath, hideUserinfo, splitUserinfo } from "../detect/detect.js";
@@ -196,10 +198,20 @@ export async function doctorCommand(root: string, ws?: Workspace): Promise<numbe
       }
       return failed ? 1 : 0;
     }
+    if (!(await setsWorktreeDefault(root))) console.log(`warn worktree: ${IN_PLACE_NOTE}`);
     const kept = await keptTreesWarning(root, config.tests.command);
     if (kept) console.log(`warn tests: ${kept}`);
     return failed ? 1 : 0;
   });
+}
+
+export const IN_PLACE_NOTE = "in-place runs: set worktree.default: true to work in a worktree and keep your own files free";
+
+/** True when the project's config says worktree.default itself; a config from before 0.1.2 leaves it out and runs in place. */
+async function setsWorktreeDefault(root: string): Promise<boolean> {
+  const raw = await readFile(join(root, DIR, "config.yaml"), "utf8").then((t) => parse(t) as unknown, () => null);
+  const wt = (raw as { worktree?: unknown } | null)?.worktree;
+  return typeof wt === "object" && wt !== null && "default" in wt;
 }
 
 /**
