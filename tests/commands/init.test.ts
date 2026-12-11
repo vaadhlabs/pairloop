@@ -70,7 +70,9 @@ describe("init", () => {
     const log = quiet();
     await initCommand(root, { detectors: none });
     expect(await readFile(join(root, ".gitignore"), "utf8")).toBe(".pairloop/\n");
-    expect(log.mock.calls.map((c) => String(c[0]))).toContain("added .pairloop/ to .gitignore");
+    const lines = log.mock.calls.map((c) => String(c[0]));
+    expect(lines).toContain("added .pairloop/ to .gitignore");
+    expect(lines[lines.indexOf("added .pairloop/ to .gitignore") + 1]).toBe(`commit it when you're ready: git add .gitignore && git commit -m "Ignore .pairloop"`);
   });
 
   it("init: appends to an existing .gitignore without a final newline and never twice", async () => {
@@ -86,9 +88,10 @@ describe("init", () => {
     for (const line of [".pairloop", "/.pairloop/", ".pairloop/"]) {
       const root = await repo();
       await writeFile(join(root, ".gitignore"), `${line}\n`);
-      quiet();
+      const log = quiet();
       await initCommand(root, { detectors: none });
       expect(await readFile(join(root, ".gitignore"), "utf8")).toBe(`${line}\n`);
+      expect(log.mock.calls.map((c) => String(c[0])).filter((l) => l.includes(".gitignore"))).toEqual([]);
     }
   });
 

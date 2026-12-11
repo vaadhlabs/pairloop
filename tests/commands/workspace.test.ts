@@ -77,6 +77,8 @@ describe("workspace commands", () => {
     await gitIn(join(root, "b"));
     await mkdir(join(root, "docs"));
     await writeFile(join(root, "b", "dirty.txt"), "y\n");
+    // a member whose only change is init's .pairloop/ line is clean
+    await writeFile(join(root, "a", ".gitignore"), ".pairloop/\n");
     await writeFile(join(root, "w.code-workspace"), '{"folders":[{"path":"a"},{"path":"b","name":"bee"},{"path":"docs"}]}');
     const out = logs();
     const home = join(root, "cfg");

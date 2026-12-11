@@ -7,7 +7,7 @@ import type { Agent, AgentResult } from "../agents/types.js";
 import { loadConfigWithWarnings, loadWorkspaceConfigWithWarnings, memberTests } from "../config/load.js";
 import { ROLES, type Config, type RoleName } from "../config/schema.js";
 import { DIR, NAME } from "../constants.js";
-import { assertTopLevel, headCommit, isClean, isRepo, snapshot, snapshotRef, sweepTempIndexes } from "../git/git.js";
+import { assertTopLevel, headCommit, isRepo, listChanges, snapshot, snapshotRef, sweepTempIndexes, uncommittedChanges } from "../git/git.js";
 import { inspectLevel } from "../rules/load.js";
 import { personalRulesDir } from "../rules/personal.js";
 import { clearActiveRun, setActiveRun, updateActiveStatus } from "../run/active.js";
@@ -146,8 +146,9 @@ export async function runLoop(root: string, prompt: string, opts: LoopOptions = 
     await opts.onStart?.();
     await warnKeptTrees(root, config, opts.log);
     await sweepTempIndexes(root);
-    if (config.git.require_clean && !(await isClean(root))) {
-      throw new RunRefused("the working tree has uncommitted changes; commit or stash them, or set git.require_clean to false");
+    const changed = config.git.require_clean ? await uncommittedChanges(root) : [];
+    if (changed.length) {
+      throw new RunRefused(`the working tree has uncommitted changes (${listChanges(changed)}); commit or stash them, or set git.require_clean to false`);
     }
     // snapshot first: if it fails there is no run folder without a status.json to explain it
     const start = await snapshot(root, id, "start");

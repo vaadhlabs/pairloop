@@ -9,6 +9,8 @@ import { runCommand } from "../../src/commands/run.js";
 import { resumeCommand } from "../../src/commands/resume.js";
 import { latestRun, readStatus } from "../../src/run/store.js";
 import { makeRepo } from "../helpers/repo.js";
+import { initCommand } from "../../src/commands/init.js";
+import { writeFile } from "node:fs/promises";
 import { PLAN, writeConfig, writeScript } from "./helpers.js";
 
 const cli = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
@@ -44,6 +46,21 @@ describe("run", () => {
     expect(text).toMatch(/Known cost/);
     expect(text).toMatch(/Files changed:\n[^\n]*out\.txt/);
     expect(await readFile(join(repo.root, "out.txt"), "utf8")).toBe("hello\n");
+  });
+
+  it("run: right after init, init's own .gitignore line doesn't make the run refuse", async () => {
+    await initCommand(repo.root, { detectors: { agents: async () => [], endpoints: async () => [] } });
+    expect(await readFile(join(repo.root, ".gitignore"), "utf8")).toBe(".pairloop/\n");
+    vi.stubEnv("PAIRLOOP_FAKE_SCRIPT", await writeScript(scratch));
+    expect(await runCommand(repo.root, "write a file"), out.join("\n")).toBe(0);
+  });
+
+  it("run: any other change is refused, and the refusal names the changed files", async () => {
+    await writeFile(join(repo.root, ".gitignore"), ".pairloop/\ndist/\n");
+    for (const f of ["a", "b", "c", "d", "e", "f"]) await writeFile(join(repo.root, `${f}.txt`), f);
+    vi.stubEnv("PAIRLOOP_FAKE_SCRIPT", await writeScript(scratch));
+    expect(await runCommand(repo.root, "write a file")).toBe(1);
+    expect(out.join("\n")).toContain("the working tree has uncommitted changes (.gitignore, a.txt, b.txt, c.txt, d.txt and 2 more); commit or stash them");
   });
 
   it("run: an empty prompt exits 1 with a usage hint", async () => {

@@ -1,0 +1,56 @@
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { execa } from "execa";
+import { makeRepo } from "../helpers/repo.js";
+import { ACCEPT, PLAN } from "../commands/helpers.js";
+
+// What a new user does first, through the built CLI: init, then a run, with scripted agents in place of real tools.
+// It catches what each step alone misses: init's .gitignore line refusing the run (dirty tree), the ignored
+// .pairloop folder breaking every snapshot, and a failing step hiding its cause.
+const cli = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()!();
+});
+
+async function setup(script: Record<string, unknown[]>) {
+  const repo = await makeRepo();
+  cleanups.push(repo.cleanup);
+  const scratch = await mkdtemp(join(tmpdir(), "pairloop-e2e-"));
+  cleanups.push(() => rm(scratch, { recursive: true, force: true }));
+  const file = join(scratch, "script.json");
+  await writeFile(file, JSON.stringify(script));
+  const env = { NODE_ENV: "test", PAIRLOOP_FAKE_SCRIPT: file };
+  const init = await execa("node", [cli, "init"], { cwd: repo.root, reject: false, env });
+  expect(init.exitCode, init.stderr).toBe(0);
+  expect(init.stdout).toContain("added .pairloop/ to .gitignore");
+  const run = (...args: string[]) => execa("node", [cli, ...args], { cwd: repo.root, reject: false, env, all: true });
+  return { root: repo.root, run };
+}
+
+describe("e2e: init, then a run", () => {
+  it("a fresh repo: init, then a run with scripted agents ends accepted, exit 0", async () => {
+    const { root, run } = await setup({ planner: [{ output: PLAN }], implementer: [{ write: { "out.txt": "hello\n" } }], reviewer: [{ output: ACCEPT }] });
+    const r = await run("write a file please");
+    expect(r.exitCode, r.all).toBe(0);
+    expect(r.all).toMatch(/accepted/);
+    expect(await readFile(join(root, "out.txt"), "utf8")).toBe("hello\n");
+    const [id] = await readdir(join(root, ".pairloop", "runs"));
+    const status = JSON.parse(await readFile(join(root, ".pairloop", "runs", id!, "status.json"), "utf8"));
+    expect(status.state).toBe("accepted");
+    const files = (await execa("git", ["ls-tree", "-r", "--name-only", `refs/pairloop/${id}/start`], { cwd: root })).stdout;
+    expect(files).not.toContain(".pairloop");
+  });
+
+  it("with init's .gitignore committed, a run (whose snapshots meet the ignored .pairloop) ends accepted", async () => {
+    const { root, run } = await setup({ planner: [{ output: PLAN }], implementer: [{ write: { "out.txt": "hello\n" } }], reviewer: [{ output: ACCEPT }] });
+    await execa("git", ["add", ".gitignore"], { cwd: root });
+    await execa("git", ["commit", "-q", "-m", "Ignore .pairloop"], { cwd: root });
+    const r = await run("write a file please");
+    expect(r.exitCode, r.all).toBe(0);
+    expect(r.all).toMatch(/accepted/);
+  });
+});

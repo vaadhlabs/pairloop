@@ -1,6 +1,6 @@
 import { isAllowedCheck } from "../steps/verify.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { Document, isMap } from "yaml";
 import { DEFAULTS } from "../config/schema.js";
 import { DIR } from "../constants.js";
@@ -8,6 +8,7 @@ import { refuseOldDir } from "./common.js";
 import { detectAgents, detectEndpoints, endpointBase, probeEndpoint, suggest, type Endpoint } from "../detect/detect.js";
 import { ensureExcludes, isRepo, assertTopLevel, repoTopLevel } from "../git/git.js";
 import type { Workspace } from "../workspace/file.js";
+import { shellPath } from "../util/shell.js";
 import { STARTER_RULES, RULE_NAMES } from "../rules/templates.js";
 
 const exists = (p: string) => readFile(p).then(() => true, () => false);
@@ -124,7 +125,7 @@ export async function initCommand(root: string, opts: { detectors?: Detectors; e
   await refuseOldDir(root);
   await writeStarter(join(root, DIR), DIR, root, opts);
   await ensureExcludes(root);
-  if (await ignoreDir(root)) console.log(`added ${DIR}/ to .gitignore`);
+  if (await ignoreDir(root)) ignoredNote(".gitignore");
 }
 
 /**
@@ -135,7 +136,13 @@ export async function initWorkspaceCommand(ws: Pick<Workspace, "folder" | "stem"
   await refuseOldDir(ws.folder, `ws-${ws.stem}`);
   await writeStarter(ws.stateDir, `${DIR}/ws-${ws.stem}`, null, opts);
   const top = await repoTopLevel(ws.folder);
-  if (top !== null && (await ignoreDir(top))) console.log(`added ${DIR}/ to .gitignore`);
+  if (top !== null && (await ignoreDir(top))) ignoredNote(relative(ws.folder, join(top, ".gitignore")) || ".gitignore");
+}
+
+/** Says init changed .gitignore, and how to commit it: until it is committed a run sees a changed tree. */
+function ignoredNote(file: string): void {
+  console.log(`added ${DIR}/ to .gitignore`);
+  console.log(`commit it when you're ready: git add ${shellPath(file)} && git commit -m "Ignore ${DIR}"`);
 }
 
 /** Adds `.pairloop/` to the project's .gitignore unless a line there already ignores it. True when it wrote. */

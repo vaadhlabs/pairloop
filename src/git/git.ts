@@ -47,21 +47,78 @@ export async function assertTopLevel(root: string): Promise<void> {
 }
 
 /**
- * True when the working tree matches HEAD. Both checks must pass: git's own status (which sees edits inside a
- * submodule, where the snapshot tree only records the submodule's commit) and the tree comparison snapshots use
- * (which sees edits to files flagged assume-unchanged or skip-worktree, which status hides).
+ * True when the working tree matches HEAD, as `uncommittedChanges` sees it.
  */
 export async function isClean(root: string, links: readonly string[] = []): Promise<boolean> {
+  return (await uncommittedChanges(root, links)).length === 0;
+}
+
+/**
+ * The paths whose state differs from HEAD, sorted; empty when the tree is clean. Both checks count: git's own status
+ * (which sees edits inside a submodule, where the snapshot tree only records the submodule's commit) and the tree
+ * comparison snapshots use (which sees edits to files flagged assume-unchanged or skip-worktree, which status hides).
+ * A `.gitignore` whose only change adds lines that ignore `.pairloop` (what `init` writes) is not a change.
+ */
+export async function uncommittedChanges(root: string, links: readonly string[] = []): Promise<string[]> {
   await assertTopLevel(root);
-  const status = await git(root, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=untracked", "--", ".", ...notOurs(links)]);
-  if (status.trim() !== "") return false;
-  return withTempIndex(root, async (env, seeded) => {
+  const paths = new Set<string>();
+  const status = (await git(root, ["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=untracked", "--", ".", ...notOurs(links)])).split("\0");
+  for (let i = 0; i < status.length; i++) {
+    const entry = status[i]!;
+    if (entry.length < 4) continue;
+    paths.add(entry.slice(3));
+    // a rename or copy is followed by the path it came from
+    if (/[RC]/.test(entry.slice(0, 2))) paths.add(status[++i]!);
+  }
+  const head = (await headCommit(root))
+    ? (await git(root, ["rev-parse", "HEAD^{tree}"])).trim()
+    : (await execa("git", ["mktree"], { cwd: root, input: "" })).stdout.trim();
+  await withTempIndex(root, async (env, seeded) => {
     const current = await workTree(root, env, seeded, links);
-    const head = (await headCommit(root))
-      ? (await git(root, ["rev-parse", "HEAD^{tree}"])).trim()
-      : (await execa("git", ["mktree"], { cwd: root, input: "" })).stdout.trim();
-    return current === head;
+    if (current === head) return;
+    for (const p of (await git(root, ["diff-tree", "-r", "-z", "--name-only", "--no-renames", head, current])).split("\0")) if (p) paths.add(p);
   });
+  if (paths.has(".gitignore") && (await onlyOwnIgnoreLines(root))) paths.delete(".gitignore");
+  return [...paths].sort();
+}
+
+/** Changed paths for a message: up to five, then how many more. */
+export function listChanges(paths: readonly string[]): string {
+  const shown = paths.slice(0, 5).join(", ");
+  return paths.length > 5 ? `${shown} and ${paths.length - 5} more` : shown;
+}
+
+/** The lines that ignore pairloop's folder, as `init` (or a person) writes them. */
+const OWN_IGNORE = new Set([DIR, `${DIR}/`, `/${DIR}`, `/${DIR}/`]);
+
+/** True when `now` is `before` with only blank lines and lines ignoring `.pairloop` added. */
+function addsOnlyOwnLines(before: string, now: string): boolean {
+  const lines = (t: string) => t.split(/\r?\n/).filter((l) => l.trim() !== "");
+  const was = lines(before);
+  let i = 0;
+  for (const l of lines(now)) {
+    if (i < was.length && l === was[i]) i++;
+    else if (!OWN_IGNORE.has(l.trim())) return false;
+  }
+  return i === was.length;
+}
+
+/**
+ * True when the top-level `.gitignore` differs from HEAD only by lines that ignore `.pairloop`, in the index and on
+ * disk alike. A new, untracked `.gitignore` holding only such lines counts too; a deleted one never does.
+ */
+async function onlyOwnIgnoreLines(root: string): Promise<boolean> {
+  const show = (spec: string) => git(root, ["show", spec]).catch(() => null);
+  const before = (await headCommit(root)) ? await show("HEAD:.gitignore") : null;
+  const staged = (await git(root, ["ls-files", "--cached", "--", ".gitignore"])).trim() !== "";
+  if (before !== null && !staged) return false;
+  const onDisk = await readFile(join(root, ".gitignore"), "utf8").catch(() => null);
+  if (onDisk === null) return false;
+  if (staged) {
+    const index = await show(":.gitignore");
+    if (index === null || !addsOnlyOwnLines(before ?? "", index)) return false;
+  }
+  return addsOnlyOwnLines(before ?? "", onDisk);
 }
 
 const STALE_MS = 3600_000;
@@ -151,8 +208,22 @@ async function workTree(root: string, env: Record<string, string>, seeded: boole
   // Tracked files that .gitignore matches (force-added) stay in, whether seeded from the index or HEAD.
   if (!seeded && (await headCommit(root))) await git(root, ["read-tree", "HEAD"], env);
   await git(root, ["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--", DIR, ...links.map((l) => `:(literal)${l}`)], env);
-  await git(root, ["add", "-A", "--", ".", ...notOurs(links)], env);
+  await git(root, ["add", "-A", "--", ".", ...(await addExcludes(root, env, links))], env);
   return (await git(root, ["write-tree"], env)).trim();
+}
+
+/**
+ * The exclude pathspecs for `git add -A`, without the ones git already ignores: add refuses a pathspec that names an
+ * ignored path ("The following paths are ignored…"), and it skips ignored paths on its own anyway. So a project whose
+ * .gitignore has `.pairloop/` (as init writes it), or ignores a linked `node_modules`, still snapshots.
+ */
+async function addExcludes(root: string, env: Record<string, string>, links: readonly string[]): Promise<string[]> {
+  const paths = [DIR, ...links];
+  const r = await execa("git", ["check-ignore", "-z", "--stdin"], { cwd: root, env, input: paths.join("\0") + "\0", reject: false, stripFinalNewline: false });
+  // git can't say (a path beyond a symlink): keep every exclude, as before
+  if (r.exitCode !== 0 && r.exitCode !== 1) return notOurs(links);
+  const ignored = new Set(String(r.stdout).split("\0").filter(Boolean));
+  return [...(ignored.has(DIR) ? [] : NOT_OWN), ...links.filter((l) => !ignored.has(l)).map((l) => `:(exclude,literal)${l}`)];
 }
 
 export async function headCommit(root: string): Promise<string | null> {

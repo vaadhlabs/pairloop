@@ -3,7 +3,7 @@ import { mkdir, writeFile, readFile, rm, access, chmod, readdir, utimes, stat } 
 import { join } from "node:path";
 import { execa } from "execa";
 import { makeRepo } from "../helpers/repo.js";
-import { assertTopLevel, isRepo, isClean, snapshot, diffSince, restore, ensureExcludes, sweepTempIndexes, deleteRunRefs, hasRunRefs } from "../../src/git/git.js";
+import { assertTopLevel, isRepo, isClean, snapshot, diffSince, restore, ensureExcludes, sweepTempIndexes, deleteRunRefs, hasRunRefs, uncommittedChanges, listChanges, patchSince } from "../../src/git/git.js";
 
 let cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -388,4 +388,96 @@ describe("git", () => {
     expect(await exists(dead)).toBe(false);
   });
 
+
+  // ---- .pairloop/ in .gitignore, as init writes it ------------------------------------------------
+
+  const treeFiles = async (root: string, ref: string) => (await git(root, "ls-tree", "-r", "--name-only", ref)).stdout.split("\n").filter(Boolean);
+  async function commitIgnore(root: string, text: string) {
+    await writeFile(join(root, ".gitignore"), text);
+    await git(root, "add", ".gitignore");
+    await git(root, "commit", "-q", "-m", "ignore");
+  }
+
+  for (const ignored of [true, false]) {
+    it(`git: with .pairloop ${ignored ? "" : "not "}ignored, snapshot, diff, restore and the clean check work and .pairloop never enters a snapshot`, async () => {
+      const root = await repo();
+      if (ignored) await commitIgnore(root, "dist/\n.pairloop/\n");
+      await mkdir(join(root, ".pairloop", "runs", "r1"), { recursive: true });
+      await writeFile(join(root, ".pairloop", "runs", "r1", "status.json"), "{}");
+      await writeFile(join(root, ".pairloop", "config.yaml"), "version: 1\n");
+      expect(await isClean(root)).toBe(true);
+      const start = await snapshot(root, "run1", "start");
+      await writeFile(join(root, "a.txt"), "new\n");
+      const after = await snapshot(root, "run1", "after");
+      for (const ref of [start, after]) expect((await treeFiles(root, ref)).filter((f) => f.startsWith(".pairloop"))).toEqual([]);
+      expect(await diffSince(root, start)).toContain("a.txt");
+      expect(await diffSince(root, start)).not.toContain(".pairloop");
+      expect(Buffer.from(await patchSince(root, start)).toString()).toContain("a.txt");
+      expect(await isClean(root)).toBe(false);
+      await restore(root, start);
+      expect(await exists(join(root, "a.txt"))).toBe(false);
+      expect(await exists(join(root, ".pairloop", "runs", "r1", "status.json"))).toBe(true);
+      expect(await isClean(root)).toBe(true);
+    });
+  }
+
+  it("git: a linked folder that .gitignore ignores doesn't break a snapshot and never enters it", async () => {
+    const root = await repo();
+    await commitIgnore(root, "node_modules\n");
+    const target = join(root, "..", `pairloop-link-target-${Date.now()}`);
+    await mkdir(target, { recursive: true });
+    cleanups.push(() => rm(target, { recursive: true, force: true }));
+    await writeFile(join(target, "x.js"), "x");
+    await execa("ln", ["-s", target, join(root, "node_modules")]);
+    const ref = await snapshot(root, "run1", "start", ["node_modules"]);
+    expect(await treeFiles(root, ref)).not.toContain("node_modules");
+    expect(await isClean(root, ["node_modules"])).toBe(true);
+    expect(await diffSince(root, ref, ["node_modules"])).toBe("");
+  });
+
+  // ---- the clean check forgives pairloop's own .gitignore line -------------------------------------
+
+  it("git: a .gitignore whose only change is init's .pairloop/ line is clean", async () => {
+    const root = await repo();
+    await commitIgnore(root, "dist/");
+    for (const line of [".pairloop/", ".pairloop", "/.pairloop", "/.pairloop/"]) {
+      await writeFile(join(root, ".gitignore"), `dist/\n\n${line}\n`);
+      expect(await uncommittedChanges(root), line).toEqual([]);
+      expect(await isClean(root)).toBe(true);
+    }
+    // staged as well as on disk
+    await git(root, "add", ".gitignore");
+    expect(await isClean(root)).toBe(true);
+  });
+
+  it("git: any other change to .gitignore, or to another file, is dirty and named", async () => {
+    const root = await repo();
+    await commitIgnore(root, "dist/\nbuild/\n");
+    await writeFile(join(root, ".gitignore"), "dist/\nbuild/\n.pairloop/\ncoverage/\n");
+    expect(await uncommittedChanges(root)).toEqual([".gitignore"]);
+    // a removed line is a change too, even with the .pairloop line added
+    await writeFile(join(root, ".gitignore"), "dist/\n.pairloop/\n");
+    expect(await uncommittedChanges(root)).toEqual([".gitignore"]);
+    await writeFile(join(root, ".gitignore"), "dist/\nbuild/\n.pairloop/\n");
+    await writeFile(join(root, "README.md"), "changed\n");
+    await writeFile(join(root, "new.txt"), "x");
+    expect(await uncommittedChanges(root)).toEqual(["README.md", "new.txt"]);
+    expect(await isClean(root)).toBe(false);
+  });
+
+  it("git: a new, untracked .gitignore holding only the .pairloop line is clean; with anything else it is not", async () => {
+    const root = await repo();
+    await writeFile(join(root, ".gitignore"), ".pairloop/\n");
+    expect(await isClean(root)).toBe(true);
+    await writeFile(join(root, ".gitignore"), ".pairloop/\nnode_modules/\n");
+    expect(await uncommittedChanges(root)).toEqual([".gitignore"]);
+  });
+
+  it("git: listChanges names up to five files, then how many more", () => {
+    expect(listChanges(["a"])).toBe("a");
+    expect(listChanges(["a", "b"])).toBe("a, b");
+    expect(listChanges(["a", "b", "c", "d", "e"])).toBe("a, b, c, d, e");
+    expect(listChanges(["a", "b", "c", "d", "e", "f", "g"])).toBe("a, b, c, d, e and 2 more");
+  });
 });
+

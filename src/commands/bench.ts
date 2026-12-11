@@ -8,7 +8,7 @@ import { loadTasks } from "../bench/tasks.js";
 import { ConfigError } from "../config/load.js";
 import { configSchema } from "../config/schema.js";
 import { DIR } from "../constants.js";
-import { ensureExcludes, headCommit, isClean, sweepBenchWorktrees } from "../git/git.js";
+import { ensureExcludes, headCommit, listChanges, sweepBenchWorktrees, uncommittedChanges } from "../git/git.js";
 import type { LoopOptions } from "../loop/orchestrator.js";
 import { acquireLock, newRunId } from "../run/store.js";
 import { writeAtomic } from "../util/fs.js";
@@ -63,8 +63,9 @@ export async function benchCommand(root: string, tasksDir: string, opts: BenchOp
     const head = await headCommit(root);
     if (!head) throw new UserError("bench needs a commit to test; make one first");
     console.log(`Bench tests the last commit (HEAD ${head.slice(0, 7)}); uncommitted changes are not included.`);
-    if (cleanNeeded && !(await isClean(root))) {
-      throw new UserError("the working tree has uncommitted changes; commit or stash them, or set git.require_clean to false in the configs");
+    const changed = cleanNeeded ? await uncommittedChanges(root) : [];
+    if (changed.length) {
+      throw new UserError(`the working tree has uncommitted changes (${listChanges(changed)}); commit or stash them, or set git.require_clean to false in the configs`);
     }
 
     const bad = [...names.map((n) => `config ${n}`), ...tasks.map((t) => `task ${t.name}`)].filter((l) => badName(l.slice(l.indexOf(" ") + 1)));
