@@ -96,7 +96,7 @@ This repo is a Claude Code plugin marketplace with one plugin, `pairloop`. It ad
 /plugin install pairloop@pairloop
 ```
 
-While the repo is private, the first line works only for people who have access to it. Then run `/pairloop add a --dry-run flag to the export command`. To try it from a checkout, use `claude --plugin-dir plugins/pairloop`. The plugin starts the server with `npx -y @tensorcost/pairloop@0 mcp`, so pairloop has to be installable by npx on that machine; it stays on the 0.x line until the plugin moves to a new major version.
+Then run `/pairloop add a --dry-run flag to the export command`. To try it from a checkout, use `claude --plugin-dir plugins/pairloop`. The plugin starts the server with `npx -y @tensorcost/pairloop@0 mcp`, and it stays on the 0.x line until the plugin moves to a new major version.
 
 ## Example configs
 
