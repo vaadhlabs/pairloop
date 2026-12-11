@@ -57,7 +57,7 @@ export async function isClean(root: string, links: readonly string[] = []): Prom
  * The paths whose state differs from HEAD, sorted; empty when the tree is clean. Both checks count: git's own status
  * (which sees edits inside a submodule, where the snapshot tree only records the submodule's commit) and the tree
  * comparison snapshots use (which sees edits to files flagged assume-unchanged or skip-worktree, which status hides).
- * A `.gitignore` whose only change adds lines that ignore `.pairloop` (what `init` writes) is not a change.
+ * A `.gitignore` whose only change adds lines that ignore `.pairloop` (what `init` wrote before 0.1.2) is not a change.
  */
 export async function uncommittedChanges(root: string, links: readonly string[] = []): Promise<string[]> {
   await assertTopLevel(root);
@@ -70,9 +70,7 @@ export async function uncommittedChanges(root: string, links: readonly string[] 
     // a rename or copy is followed by the path it came from
     if (/[RC]/.test(entry.slice(0, 2))) paths.add(status[++i]!);
   }
-  const head = (await headCommit(root))
-    ? (await git(root, ["rev-parse", "HEAD^{tree}"])).trim()
-    : (await execa("git", ["mktree"], { cwd: root, input: "" })).stdout.trim();
+  const head = (await headCommit(root)) ? await headTreeWithoutOwn(root) : (await execa("git", ["mktree"], { cwd: root, input: "" })).stdout.trim();
   await withTempIndex(root, async (env, seeded) => {
     const current = await workTree(root, env, seeded, links);
     if (current === head) return;
@@ -82,13 +80,25 @@ export async function uncommittedChanges(root: string, links: readonly string[] 
   return [...paths].sort();
 }
 
+/**
+ * HEAD's tree without `.pairloop`, to compare with a working tree built the same way: a project that commits its
+ * config and rules (as init now suggests) must not read as changed because the comparison leaves them out.
+ */
+async function headTreeWithoutOwn(root: string): Promise<string> {
+  const top = await git(root, ["ls-tree", "-z", "HEAD"]);
+  const entries = top.split("\0").filter(Boolean);
+  const kept = entries.filter((e) => e.slice(e.indexOf("\t") + 1) !== DIR);
+  if (kept.length === entries.length) return (await git(root, ["rev-parse", "HEAD^{tree}"])).trim();
+  return (await execa("git", ["mktree", "-z"], { cwd: root, input: kept.map((e) => `${e}\0`).join("") })).stdout.trim();
+}
+
 /** Changed paths for a message: up to five, then how many more. */
 export function listChanges(paths: readonly string[]): string {
   const shown = paths.slice(0, 5).join(", ");
   return paths.length > 5 ? `${shown} and ${paths.length - 5} more` : shown;
 }
 
-/** The lines that ignore pairloop's folder, as `init` (or a person) writes them. */
+/** The lines that ignore all of pairloop's folder, as `init` wrote them before 0.1.2 (or a person does). */
 const OWN_IGNORE = new Set([DIR, `${DIR}/`, `/${DIR}`, `/${DIR}/`]);
 
 /** True when `now` is `before` with only blank lines and lines ignoring `.pairloop` added. */
@@ -215,7 +225,7 @@ async function workTree(root: string, env: Record<string, string>, seeded: boole
 /**
  * The exclude pathspecs for `git add -A`, without the ones git already ignores: add refuses a pathspec that names an
  * ignored path ("The following paths are ignored…"), and it skips ignored paths on its own anyway. So a project whose
- * .gitignore has `.pairloop/` (as init writes it), or ignores a linked `node_modules`, still snapshots.
+ * .gitignore has `.pairloop/` (as init wrote it before 0.1.2), or ignores a linked `node_modules`, still snapshots.
  */
 async function addExcludes(root: string, env: Record<string, string>, links: readonly string[]): Promise<string[]> {
   const paths = [DIR, ...links];
@@ -472,6 +482,19 @@ export async function ensureExcludes(root: string): Promise<void> {
   if (want.length === 0) return;
   const lead = existing === "" || existing.endsWith("\n") ? "" : "\n";
   await appendFile(file, lead + want.join("\n") + "\n");
+}
+
+/**
+ * True when a `.gitignore` in the repo at `root` ignores `file` (a path relative to `root`), the way a line ignoring
+ * all of `.pairloop` ignores the config. Only the repo's own .gitignore files count: info/exclude and a global
+ * excludes file are the user's, and say nothing about what the team gets.
+ */
+export async function ignoredByGitignore(root: string, file: string): Promise<boolean> {
+  const out = await git(root, ["check-ignore", "-v", "--no-index", "--", file]).catch(() => "");
+  const m = /^(.*?):\d+:(.*)\t/.exec(out);
+  if (!m) return false;
+  const [, source, pattern] = m;
+  return !isAbsolute(source!) && basename(source!) === ".gitignore" && !pattern!.startsWith("!");
 }
 
 /** realpath of the nearest existing ancestor of `p`, with the missing tail appended. */

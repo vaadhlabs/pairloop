@@ -48,9 +48,9 @@ describe("run", () => {
     expect(await readFile(join(repo.root, "out.txt"), "utf8")).toBe("hello\n");
   });
 
-  it("run: right after init, init's own .gitignore line doesn't make the run refuse", async () => {
+  it("run: right after init, the new config, rules and .pairloop/.gitignore don't make the run refuse", async () => {
     await initCommand(repo.root, { detectors: { agents: async () => [], endpoints: async () => [] } });
-    expect(await readFile(join(repo.root, ".gitignore"), "utf8")).toBe(".pairloop/\n");
+    expect(existsSync(join(repo.root, ".pairloop", ".gitignore"))).toBe(true);
     vi.stubEnv("PAIRLOOP_FAKE_SCRIPT", await writeScript(scratch));
     expect(await runCommand(repo.root, "write a file"), out.join("\n")).toBe(0);
   });

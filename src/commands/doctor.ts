@@ -1,7 +1,7 @@
 import { authHeaders } from "../agents/endpoint.js";
 import { runProcess } from "../agents/process.js";
 import { PRESETS, type Preset } from "../agents/presets.js";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { loadConfigWithWarnings, loadWorkspaceConfigWithWarnings, memberTests, type Config, type RoleName } from "../config/load.js";
 import { ROLES } from "../config/schema.js";
 import { findOnPath, hideUserinfo, splitUserinfo } from "../detect/detect.js";
@@ -9,7 +9,8 @@ import { helperIgnoredNote, roleHelper } from "../helper/wire.js";
 import { inspectLevel, loadRules, singleRepoSources, type RuleSources } from "../rules/load.js";
 import { personalRulesDir } from "../rules/personal.js";
 import { DIR, NAME } from "../constants.js";
-import { currentBranch, isClean } from "../git/git.js";
+import { currentBranch, isClean, repoTopLevel } from "../git/git.js";
+import { sharingProblem } from "./init.js";
 import type { Workspace } from "../workspace/file.js";
 import { keptTreesWarning } from "../worktree/tree.js";
 import { guard } from "./common.js";
@@ -183,6 +184,9 @@ export async function doctorCommand(root: string, ws?: Workspace): Promise<numbe
         if (rules.warning) console.log(`warn ${role}: ${rules.warning}`);
       }
     }
+    const top = ws ? await repoTopLevel(ws.folder) : root;
+    const share = top === null ? null : await sharingProblem(top, ws ? relative(top, ws.stateDir) : DIR);
+    if (share) console.log(`warn git: ${share}`);
     if (ws) {
       await memberLines(ws, config);
       const unchecked = uncheckedOutsideRepo(config);

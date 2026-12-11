@@ -363,4 +363,18 @@ describe("doctor", () => {
     const lines = log.mock.calls.flat().filter((l) => String(l).includes("kept worktree"));
     expect(lines).toEqual(["warn tests: 2 kept worktrees under .pairloop/worktrees; if your test runner scans dot-folders, exclude .pairloop (docs/worktrees.md)"]);
   });
+
+  it("doctor: a .gitignore that ignores all of .pairloop gets one note; one that doesn't, none", async () => {
+    vi.unstubAllEnvs(); // git is needed here
+    await writeConfig(repo.root);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await doctorCommand(repo.root);
+    expect(log.mock.calls.flat().filter((l) => String(l).includes(".gitignore"))).toEqual([]);
+    await writeFile(join(repo.root, ".gitignore"), "node_modules\n.pairloop/\n");
+    log.mockClear();
+    await doctorCommand(repo.root);
+    expect(log.mock.calls.flat().filter((l) => String(l).includes(".gitignore"))).toEqual([
+      "warn git: your .gitignore ignores all of .pairloop/, so config and rules aren't shared; remove that line to share them",
+    ]);
+  });
 });

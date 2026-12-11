@@ -3,7 +3,9 @@ import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { initCommand } from "../../src/commands/init.js";
+import { ALL_IGNORED_NOTE, initCommand, STATE_IGNORE } from "../../src/commands/init.js";
+import { existsSync } from "node:fs";
+import { execa } from "execa";
 import { loadConfig } from "../../src/config/load.js";
 import { makeRepo } from "../helpers/repo.js";
 import { RULE_NAMES } from "../../src/rules/templates.js";
@@ -65,33 +67,45 @@ describe("init", () => {
     expect(log.mock.calls.map((c) => String(c[0])).join("\n")).toMatch(/config\.yaml exists, so --endpoint wasn't used/);
   });
 
-  it("init: adds .pairloop/ to .gitignore, creating it when missing", async () => {
+  it("init: ignores only run state, in .pairloop/.gitignore, so config and rules show up to commit", async () => {
     const root = await repo();
     const log = quiet();
     await initCommand(root, { detectors: none });
-    expect(await readFile(join(root, ".gitignore"), "utf8")).toBe(".pairloop/\n");
+    expect(existsSync(join(root, ".gitignore"))).toBe(false);
+    expect(await readFile(join(root, ".pairloop", ".gitignore"), "utf8")).toBe(STATE_IGNORE);
+    // run state as a run leaves it, in a single-repo project and in a workspace's state folder
+    for (const f of ["runs/r1/status.json", "lock", "locks/x.lock", "worktrees/r1/a.txt", "bench/b.json", "queue/q.json", "ws-w/runs/r/s.json", "ws-w/locks/l", "ws-w/worktrees/r/a", "ws-w/queue/q.json"]) {
+      await mkdir(join(root, ".pairloop", f, ".."), { recursive: true });
+      await writeFile(join(root, ".pairloop", f), "x");
+    }
+    const st = (await execa("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: root })).stdout.split("\n").map((l) => l.slice(3)).sort();
+    expect(st).toEqual([".pairloop/.gitignore", ".pairloop/config.yaml", ...RULE_NAMES.map((n) => `.pairloop/rules/${n}.md`)].sort());
     const lines = log.mock.calls.map((c) => String(c[0]));
-    expect(lines).toContain("added .pairloop/ to .gitignore");
-    expect(lines[lines.indexOf("added .pairloop/ to .gitignore") + 1]).toBe(`commit it when you're ready: git add .gitignore && git commit -m "Ignore .pairloop"`);
+    expect(lines).toContain("wrote .pairloop/.gitignore");
+    expect(lines).toContain("commit .pairloop/config.yaml and .pairloop/rules/ so your team gets the same setup");
+    expect(lines.filter((l) => l.includes("ignores all of"))).toEqual([]);
   });
 
-  it("init: appends to an existing .gitignore without a final newline and never twice", async () => {
+  it("init: never touches the project's own .gitignore", async () => {
     const root = await repo();
     await writeFile(join(root, ".gitignore"), "node_modules\ndist");
     quiet();
     await initCommand(root, { detectors: none });
     await initCommand(root, { detectors: none });
-    expect(await readFile(join(root, ".gitignore"), "utf8")).toBe("node_modules\ndist\n.pairloop/\n");
+    expect(await readFile(join(root, ".gitignore"), "utf8")).toBe("node_modules\ndist");
   });
 
-  it("init: a .gitignore that already ignores .pairloop is left alone", async () => {
+  it("init: a .gitignore that ignores all of .pairloop is left alone, with one note saying config and rules aren't shared", async () => {
     for (const line of [".pairloop", "/.pairloop/", ".pairloop/"]) {
       const root = await repo();
       await writeFile(join(root, ".gitignore"), `${line}\n`);
       const log = quiet();
+      log.mockClear();
       await initCommand(root, { detectors: none });
       expect(await readFile(join(root, ".gitignore"), "utf8")).toBe(`${line}\n`);
-      expect(log.mock.calls.map((c) => String(c[0])).filter((l) => l.includes(".gitignore"))).toEqual([]);
+      const lines = log.mock.calls.map((c) => String(c[0]));
+      expect(lines.filter((l) => l.includes(".gitignore") && !l.startsWith("wrote"))).toEqual([ALL_IGNORED_NOTE]);
+      expect(lines.filter((l) => l.startsWith("commit "))).toEqual([]);
     }
   });
 

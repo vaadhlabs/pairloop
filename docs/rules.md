@@ -1,6 +1,6 @@
 # Rules
 
-Rules are plain Markdown files in `.pairloop/rules/`. They are yours: edit them, commit them, share them with the team.
+Rules are plain Markdown files in `.pairloop/rules/`. They are meant to be committed with the project, so the whole team's runs follow the same rules: edit them and commit them like any other file. Rules that are only yours (how you like things explained, your own habits) go in your personal rules folder instead, described below, which applies to every project and is never committed.
 
 | File | Goes to |
 |---|---|

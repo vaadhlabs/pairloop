@@ -9,10 +9,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { execa } from "execa";
 import { makeRepo } from "../helpers/repo.js";
 import { ACCEPT, PLAN } from "../commands/helpers.js";
+import { RULE_NAMES } from "../../src/rules/templates.js";
 
 // What a new user does first, through the built CLI: init, then a run, with scripted agents in place of real tools.
-// It catches what each step alone misses: init's .gitignore line refusing the run (dirty tree), the ignored
-// .pairloop folder breaking every snapshot, and a failing step hiding its cause.
+// It catches what each step alone misses: what init writes refusing the run (dirty tree), the .pairloop folder
+// breaking every snapshot, and a failing step hiding its cause.
 const cli = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -29,7 +30,10 @@ async function setup(script: Record<string, unknown[]>) {
   const env = { NODE_ENV: "test", PAIRLOOP_FAKE_SCRIPT: file };
   const init = await execa("node", [cli, "init"], { cwd: repo.root, reject: false, env });
   expect(init.exitCode, init.stderr).toBe(0);
-  expect(init.stdout).toContain("added .pairloop/ to .gitignore");
+  expect(init.stdout).toContain("commit .pairloop/config.yaml and .pairloop/rules/ so your team gets the same setup");
+  // init leaves the project's own files alone: only its config, its rules and the run-state .gitignore are new
+  const st = (await execa("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: repo.root })).stdout.split("\n").map((l) => l.slice(3)).sort();
+  expect(st).toEqual([".pairloop/.gitignore", ".pairloop/config.yaml", ...RULE_NAMES.map((n) => `.pairloop/rules/${n}.md`)].sort());
   const run = (...args: string[]) => execa("node", [cli, ...args], { cwd: repo.root, reject: false, env, all: true });
   return { root: repo.root, run };
 }
@@ -48,10 +52,10 @@ describe("e2e: init, then a run", () => {
     expect(files).not.toContain(".pairloop");
   });
 
-  it("with init's .gitignore committed, a run (whose snapshots meet the ignored .pairloop) ends accepted", async () => {
+  it("with init's config and rules committed, a run (whose snapshots meet the ignored run state) ends accepted", async () => {
     const { root, run } = await setup({ planner: [{ output: PLAN }], implementer: [{ write: { "out.txt": "hello\n" } }], reviewer: [{ output: ACCEPT }] });
-    await execa("git", ["add", ".gitignore"], { cwd: root });
-    await execa("git", ["commit", "-q", "-m", "Ignore .pairloop"], { cwd: root });
+    await execa("git", ["add", ".pairloop"], { cwd: root });
+    await execa("git", ["commit", "-q", "-m", "Add pairloop config and rules"], { cwd: root });
     const r = await run("write a file please");
     expect(r.exitCode, r.all).toBe(0);
     expect(r.all).toMatch(/accepted/);

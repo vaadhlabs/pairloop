@@ -435,6 +435,25 @@ describe("git", () => {
     expect(await diffSince(root, ref, ["node_modules"])).toBe("");
   });
 
+  it("git: committed .pairloop config and rules are not uncommitted changes, edited or not, and a snapshot round trip keeps them", async () => {
+    const root = await repo();
+    await mkdir(join(root, ".pairloop", "rules"), { recursive: true });
+    await writeFile(join(root, ".pairloop", "config.yaml"), "version: 1\n");
+    await writeFile(join(root, ".pairloop", "rules", "shared.md"), "be kind\n");
+    await git(root, "add", ".pairloop");
+    await git(root, "commit", "-q", "-m", "pairloop setup");
+    expect(await uncommittedChanges(root)).toEqual([]);
+    await writeFile(join(root, ".pairloop", "rules", "shared.md"), "be kinder\n");
+    expect(await uncommittedChanges(root)).toEqual([]);
+    await writeFile(join(root, "README.md"), "changed\n");
+    expect(await uncommittedChanges(root)).toEqual(["README.md"]);
+    const ref = await snapshot(root, "run1", "start");
+    await writeFile(join(root, "README.md"), "changed again\n");
+    await restore(root, ref);
+    expect(await readFile(join(root, ".pairloop", "rules", "shared.md"), "utf8")).toBe("be kinder\n");
+    expect(await readFile(join(root, ".pairloop", "config.yaml"), "utf8")).toBe("version: 1\n");
+  });
+
   // ---- the clean check forgives pairloop's own .gitignore line -------------------------------------
 
   it("git: a .gitignore whose only change is init's .pairloop/ line is clean", async () => {

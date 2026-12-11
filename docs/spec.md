@@ -43,7 +43,7 @@ Everything lives under `.pairloop/` in the project:
   lock             present while a run is active
 ```
 
-`pairloop init` adds `.pairloop/` to the project's `.gitignore` (once; a line that already ignores it is left alone), and the run folders and locks to `.git/info/exclude`, so they stay out of git even if the user removes the `.gitignore` line to commit `config.yaml` and `rules/` for a team.
+`pairloop init` writes `.pairloop/.gitignore`, which ignores run state only (`runs/`, `lock`, `locks/`, `worktrees/`, `bench/`, `queue/`, and the same under `ws-*/`), and adds the run folders and locks to `.git/info/exclude` as well. It never edits the project's own `.gitignore`, so `config.yaml` and `rules/` show up to be committed and shared with the team. A project whose `.gitignore` already ignores all of `.pairloop` is left alone; `init` and `doctor` print one note that config and rules aren't shared.
 
 ## Config
 

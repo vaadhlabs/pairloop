@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeAgent } from "../../src/agents/fake.js";
 import { runLoop } from "../../src/loop/orchestrator.js";
 import { STARTER_RULES } from "../../src/rules/templates.js";
+import { STATE_IGNORE } from "../../src/commands/init.js";
 import { readStatus } from "../../src/run/store.js";
 import { startUiServer } from "../../src/ui/server.js";
 import type { Workspace } from "../../src/workspace/file.js";
@@ -76,11 +77,12 @@ describe("settings page for a workspace", () => {
     expect(await readFile(join(ws.stateDir, "rules", "planner.md"), "utf8")).toBe("whole product\n");
     expect((await put("shared", "repo:web", "web only\n")).status).toBe(200);
     expect(await readFile(join(ws.folder, "web", ".pairloop", "rules", "shared.md"), "utf8")).toBe("web only\n");
-    // the save made web's .pairloop, so web's .gitignore keeps it out of a commit, as init does
-    expect(await readFile(join(ws.folder, "web", ".gitignore"), "utf8")).toBe(".pairloop/\n");
-    expect((await execa("git", ["status", "--porcelain"], { cwd: join(ws.folder, "web") })).stdout).toBe("?? .gitignore");
+    // the save made web's .pairloop, so it gets init's run-state .gitignore; the rule itself is there to commit
+    expect(await readFile(join(ws.folder, "web", ".pairloop", ".gitignore"), "utf8")).toBe(STATE_IGNORE);
+    expect(existsSync(join(ws.folder, "web", ".gitignore"))).toBe(false);
+    expect((await execa("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: join(ws.folder, "web") })).stdout).toBe("?? .pairloop/.gitignore\n?? .pairloop/rules/shared.md");
     expect((await put("planner", "repo:web", "web planner\n")).status).toBe(200);
-    expect(await readFile(join(ws.folder, "web", ".gitignore"), "utf8")).toBe(".pairloop/\n");
+    expect(await readFile(join(ws.folder, "web", ".pairloop", ".gitignore"), "utf8")).toBe(STATE_IGNORE);
     expect(existsSync(join(ws.folder, "api", ".pairloop"))).toBe(false);
     expect(existsSync(join(ws.folder, "api", ".gitignore"))).toBe(false);
     expect(existsSync(join(ws.folder, ".pairloop", "rules"))).toBe(false);
@@ -100,11 +102,12 @@ describe("settings page for a workspace", () => {
     expect((await put("nope", "workspace", "x")).status).toBe(404);
   });
 
-  it("ws ui: saving a member's rules where its .pairloop already exists leaves its .gitignore alone", async () => {
+  it("ws ui: saving a member's rules where its .pairloop already exists leaves its .gitignore files alone", async () => {
     await start();
     await mkdir(join(ws.folder, "api", ".pairloop"));
     expect((await api("PUT", "/api/rules/shared", { level: "repo:api", text: "api\n" })).status).toBe(200);
     expect(existsSync(join(ws.folder, "api", ".gitignore"))).toBe(false);
+    expect(existsSync(join(ws.folder, "api", ".pairloop", ".gitignore"))).toBe(false);
   });
 
   it("ws ui: a member's rules are never written through a link out of its repo, nor into a repo that is gone", async () => {

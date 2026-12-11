@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execa } from "execa";
-import { initWorkspaceCommand } from "../../src/commands/init.js";
+import { STATE_IGNORE, initWorkspaceCommand } from "../../src/commands/init.js";
+import { existsSync } from "node:fs";
 import { workspaceNewCommand, workspaceShowCommand } from "../../src/commands/workspace.js";
 import { readWorkspace } from "../../src/workspace/file.js";
 import { RULE_NAMES } from "../../src/rules/templates.js";
@@ -130,20 +131,28 @@ describe("workspace commands", () => {
     // a second run keeps what is there
     await initWorkspaceCommand(ws, { detectors: none });
     expect(out()).toContain("kept .pairloop/ws-w/config.yaml (exists)");
-    expect(out().some((l) => l.includes(".gitignore"))).toBe(false);
+    // the run-state .gitignore beside the workspace file is written once; with no repo around it there is nothing to commit
+    expect(out().filter((l) => l.includes(".gitignore"))).toEqual(["wrote .pairloop/.gitignore"]);
+    expect(out().some((l) => l.startsWith("commit "))).toBe(false);
   });
 
-  it("init --workspace: when the workspace folder is inside a git repo, adds .pairloop/ to that repo's .gitignore the way single-repo init does", async () => {
+  it("init --workspace: the state folder's run state is ignored by .pairloop/.gitignore beside the workspace file; the enclosing repo's .gitignore is left alone", async () => {
     const r = await makeRepo();
     cleanups.push(r.cleanup);
     await gitIn(join(r.root, "docs/repo-a"));
     await mkdir(join(r.root, "docs"), { recursive: true });
     await writeFile(join(r.root, "docs", "w.code-workspace"), '{"folders":[{"path":"repo-a"}]}');
     const out = logs();
-    await initWorkspaceCommand(await readWorkspace(join(r.root, "docs", "w.code-workspace")), { detectors: none });
-    expect(await readFile(join(r.root, ".gitignore"), "utf8")).toBe(".pairloop/\n");
-    expect(out()).toContain("added .pairloop/ to .gitignore");
+    const ws = await readWorkspace(join(r.root, "docs", "w.code-workspace"));
+    await initWorkspaceCommand(ws, { detectors: none });
+    expect(existsSync(join(r.root, ".gitignore"))).toBe(false);
+    expect(await readFile(join(r.root, "docs", ".pairloop", ".gitignore"), "utf8")).toBe(STATE_IGNORE);
+    expect(out()).toContain("wrote .pairloop/.gitignore");
+    expect(out()).toContain("commit .pairloop/ws-w/config.yaml and .pairloop/ws-w/rules/ so your team gets the same setup");
+    await mkdir(join(ws.stateDir, "runs", "r1"), { recursive: true });
+    await writeFile(join(ws.stateDir, "runs", "r1", "status.json"), "{}");
     const st = (await execa("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: r.root })).stdout;
-    expect(st).not.toContain(".pairloop");
+    expect(st).toContain("docs/.pairloop/ws-w/config.yaml");
+    expect(st).not.toContain("runs/");
   });
 });

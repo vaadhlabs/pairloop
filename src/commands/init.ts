@@ -3,12 +3,11 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { Document, isMap } from "yaml";
 import { DEFAULTS } from "../config/schema.js";
-import { DIR } from "../constants.js";
+import { DIR, NAME } from "../constants.js";
 import { refuseOldDir } from "./common.js";
 import { detectAgents, detectEndpoints, endpointBase, probeEndpoint, suggest, type Endpoint } from "../detect/detect.js";
-import { ensureExcludes, isRepo, assertTopLevel, repoTopLevel } from "../git/git.js";
+import { ensureExcludes, ignoredByGitignore, isRepo, assertTopLevel, repoTopLevel } from "../git/git.js";
 import type { Workspace } from "../workspace/file.js";
-import { shellPath } from "../util/shell.js";
 import { STARTER_RULES, RULE_NAMES } from "../rules/templates.js";
 
 const exists = (p: string) => readFile(p).then(() => true, () => false);
@@ -124,34 +123,67 @@ export async function initCommand(root: string, opts: { detectors?: Detectors; e
   await assertTopLevel(root);
   await refuseOldDir(root);
   await writeStarter(join(root, DIR), DIR, root, opts);
+  if (await writeStateIgnore(join(root, DIR))) console.log(`wrote ${DIR}/.gitignore`);
   await ensureExcludes(root);
-  if (await ignoreDir(root)) ignoredNote(".gitignore");
+  await sharingNote(root, DIR, DIR);
 }
 
 /**
  * `init --workspace`: the workspace's starter config and rules in its state folder, nothing in the member repos.
- * When the workspace folder is inside a git repo, that repo ignores `.pairloop/` the way single-repo init makes it.
+ * `.pairloop/.gitignore` beside the workspace file ignores the state folder's run state, so when the workspace
+ * folder is in a git repo its config and rules can be committed there.
  */
 export async function initWorkspaceCommand(ws: Pick<Workspace, "folder" | "stem" | "stateDir">, opts: { detectors?: Detectors; endpoint?: string } = {}): Promise<void> {
   await refuseOldDir(ws.folder, `ws-${ws.stem}`);
-  await writeStarter(ws.stateDir, `${DIR}/ws-${ws.stem}`, null, opts);
+  const label = `${DIR}/ws-${ws.stem}`;
+  await writeStarter(ws.stateDir, label, null, opts);
+  if (await writeStateIgnore(join(ws.folder, DIR))) console.log(`wrote ${DIR}/.gitignore`);
   const top = await repoTopLevel(ws.folder);
-  if (top !== null && (await ignoreDir(top))) ignoredNote(relative(ws.folder, join(top, ".gitignore")) || ".gitignore");
+  if (top !== null) await sharingNote(top, relative(top, ws.stateDir), label);
 }
 
-/** Says init changed .gitignore, and how to commit it: until it is committed a run sees a changed tree. */
-function ignoredNote(file: string): void {
-  console.log(`added ${DIR}/ to .gitignore`);
-  console.log(`commit it when you're ready: git add ${shellPath(file)} && git commit -m "Ignore ${DIR}"`);
+/**
+ * Run state, as `.pairloop/.gitignore` ignores it: everything a run, the queue or bench leaves, in a single-repo
+ * project and in a workspace's state folders. Config and rules are left out, so a team shares them through git.
+ */
+export const STATE_IGNORE = `# ${NAME}'s run state; config.yaml and rules/ are meant to be committed
+/runs/
+/lock
+/locks/
+/worktrees/
+/bench/
+/queue/
+/ws-*/runs/
+/ws-*/locks/
+/ws-*/worktrees/
+/ws-*/queue/
+`;
+
+/** Writes `<dir>/.gitignore` (dir is a `.pairloop` folder) with STATE_IGNORE unless one is there. True when it wrote. */
+export async function writeStateIgnore(dir: string): Promise<boolean> {
+  await mkdir(dir, { recursive: true });
+  return writeFile(join(dir, ".gitignore"), STATE_IGNORE, { flag: "wx" }).then(
+    () => true,
+    (e: NodeJS.ErrnoException) => {
+      if (e.code === "EEXIST") return false;
+      throw e;
+    },
+  );
 }
 
-/** Adds `.pairloop/` to the project's .gitignore unless a line there already ignores it. True when it wrote. */
-export async function ignoreDir(root: string): Promise<boolean> {
-  const file = join(root, ".gitignore");
-  const text = await readFile(file, "utf8").catch(() => "");
-  const lines = text.split(/\r?\n/).map((l) => l.trim());
-  if ([DIR, `${DIR}/`, `/${DIR}`, `/${DIR}/`].some((l) => lines.includes(l))) return false;
-  const lead = text === "" || text.endsWith("\n") ? "" : "\n";
-  await writeFile(file, `${text}${lead}${DIR}/\n`);
-  return true;
+/** Said when a project's .gitignore ignores all of `.pairloop` (as init wrote it before 0.1.2). */
+export const ALL_IGNORED_NOTE = `your .gitignore ignores all of ${DIR}/, so config and rules aren't shared; remove that line to share them`;
+
+/**
+ * The note for a `.gitignore` in `top` that ignores all of `.pairloop` (`state` is the state folder relative to
+ * `top`), or null when config and rules can be committed.
+ */
+export async function sharingProblem(top: string, state: string): Promise<string | null> {
+  return (await ignoredByGitignore(top, join(state, "config.yaml"))) ? ALL_IGNORED_NOTE : null;
+}
+
+/** After init: what to commit so the team gets the same setup, or why that can't happen yet. */
+async function sharingNote(top: string, state: string, label: string): Promise<void> {
+  const problem = await sharingProblem(top, state);
+  console.log(problem ?? `commit ${label}/config.yaml and ${label}/rules/ so your team gets the same setup`);
 }

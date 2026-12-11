@@ -36,7 +36,7 @@ Rules. One tab per level: Personal, Workspace, and one per member. Each level ha
 
 - Personal saves to your own rules folder (`PAIRLOOP_CONFIG_DIR/rules` when that is set) and makes the folder if it is missing, readable only by you. A file there that is a link (from a dotfiles setup, say) is written through the link, so the link stays.
 - Workspace saves to `.pairloop/ws-<name>/rules/`, with the same rule as a member's: nothing is written or shown through a link that leads out of `.pairloop/ws-<name>/`.
-- A member's tab saves to that repo's `.pairloop/rules/`, and only while the repo is there. When the save makes the repo's `.pairloop/`, `.pairloop/` is added to that repo's `.gitignore`, as `init` does. Nothing is written through a link that leads out of the repo, and the page doesn't show the text of such a file; the skipped file is named above the editor instead, the same way a run skips it.
+- A member's tab saves to that repo's `.pairloop/rules/`, and only while the repo is there. When the save makes the repo's `.pairloop/`, it also writes the `.pairloop/.gitignore` that `init` writes, which ignores run state only; the rules are there to commit. Nothing is written through a link that leads out of the repo, and the page doesn't show the text of such a file; the skipped file is named above the editor instead, the same way a run skips it.
 
 Queue. The same as for a repo, with the items in `.pairloop/ws-<name>/queue/`. Start working runs `pairloop --workspace <file> queue work`; there is one worker per workspace.
 

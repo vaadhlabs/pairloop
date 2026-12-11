@@ -20,7 +20,7 @@ A workspace is a `.code-workspace` file, the one Cursor, VS Code and Windsurf op
 - Every member must be the top level of a git repo. A folder that isn't (a notes folder, say) is skipped with one line naming it, and the rest of the workspace runs.
 - A folder with a `uri` instead of a `path` is a remote folder, and the workspace is refused. So is a workspace with no git repo left.
 
-pairloop keeps its files for the workspace in `.pairloop/ws-<name>/` next to the file, where `<name>` is the file name without `.code-workspace`: `config.yaml`, `rules/`, `runs/`, `worktrees/`, `locks/` and `queue/`. Two workspace files in one folder each get their own. If that folder is inside a git repo, `init --workspace` adds `.pairloop/` to that repo's `.gitignore`.
+pairloop keeps its files for the workspace in `.pairloop/ws-<name>/` next to the file, where `<name>` is the file name without `.code-workspace`: `config.yaml`, `rules/`, `runs/`, `worktrees/`, `locks/` and `queue/`. Two workspace files in one folder each get their own. `init --workspace` writes `.pairloop/.gitignore` beside the file, which ignores each workspace's run state (`ws-*/runs/`, `ws-*/locks/`, `ws-*/worktrees/`, `ws-*/queue/`). If that folder is inside a git repo, commit the workspace's `config.yaml` and `rules/` there to share them; that repo's own `.gitignore` is left alone.
 
 ## Making one
 

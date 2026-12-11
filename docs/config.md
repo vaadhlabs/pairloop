@@ -1,6 +1,6 @@
 # Config
 
-The file is `.pairloop/config.yaml`. Only `version` and the first three roles are required. A key you leave out takes the default below. An unknown agent name or an out-of-range value is an error, and the message names the key. An unknown key, such as a misspelling, is ignored; `pairloop run` and `pairloop doctor` print a warning that names it.
+The file is `.pairloop/config.yaml`. Commit it with the project so your team gets the same setup; `init` writes `.pairloop/.gitignore` so only run state stays out of git. Only `version` and the first three roles are required. A key you leave out takes the default below. An unknown agent name or an out-of-range value is an error, and the message names the key. An unknown key, such as a misspelling, is ignored; `pairloop run` and `pairloop doctor` print a warning that names it.
 
 ```yaml
 version: 1
@@ -116,7 +116,7 @@ This list, `tests.command` and `worktree.setup` are the only things pairloop run
 
 | Key | Default | Meaning |
 |---|---|---|
-| `require_clean` | true | Refuse to start when the working tree has uncommitted changes, including modified or committed-over tracked files inside a submodule and edits to files flagged assume-unchanged or skip-worktree. Files under `.pairloop/` do not count, and neither does untracked content inside a submodule (pairloop checks with `--ignore-submodules=untracked`). Nor does the line `init` adds to `.gitignore`: a `.gitignore` whose only change adds lines that ignore `.pairloop` (`.pairloop`, `.pairloop/`, `/.pairloop`, `/.pairloop/`, and blank lines), or a new one that holds only those, is clean. The refusal names the changed files. |
+| `require_clean` | true | Refuse to start when the working tree has uncommitted changes, including modified or committed-over tracked files inside a submodule and edits to files flagged assume-unchanged or skip-worktree. Files under `.pairloop/` do not count, committed or not, and neither does untracked content inside a submodule (pairloop checks with `--ignore-submodules=untracked`). Nor does a `.gitignore` line ignoring all of `.pairloop` (what `init` added before 0.1.2): a `.gitignore` whose only change adds lines that ignore `.pairloop` (`.pairloop`, `.pairloop/`, `/.pairloop`, `/.pairloop/`, and blank lines), or a new one that holds only those, is clean. The refusal names the changed files. |
 
 ## rules
 

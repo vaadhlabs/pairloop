@@ -1,6 +1,6 @@
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
-import { ignoreDir } from "../commands/init.js";
+import { writeStateIgnore } from "../commands/init.js";
 import { DIR } from "../constants.js";
 import { writeAtomic } from "../util/fs.js";
 import type { Workspace } from "../workspace/file.js";
@@ -41,8 +41,8 @@ export async function readLevel(level: Level) {
  * Writes one rule file of a level, making its folder when missing. A contained level (the workspace's, a member's)
  * is written only inside its `within` folder: a member's repo must still be there, and no folder or file on the way
  * may be a link that leads out. A linked personal file (a dotfile manager's) is written through its link, so the link
- * stays; a personal folder the page makes is private to you (0700). When the write makes a member's `.pairloop`, that repo's
- * .gitignore gets `.pairloop/` the way `init` adds it, so the rules can't go into a commit by accident.
+ * stays; a personal folder the page makes is private to you (0700). When the write makes a member's `.pairloop`, it gets
+ * the `.gitignore` init writes there, which ignores run state only: the rules are meant to be committed.
  */
 export async function writeLevelRule(level: Level, name: string, text: string): Promise<void> {
   const shown = join(level.dir, `${name}.md`);
@@ -70,7 +70,7 @@ export async function writeLevelRule(level: Level, name: string, text: string): 
       dir = await realpath(next);
       if (!dir.startsWith(top + sep)) throw new LevelRefused(`${level.dir} resolves outside ${level.within}; nothing was written`);
     }
-    if (madeOwn) await ignoreDir(top);
+    if (madeOwn) await writeStateIgnore(join(top, DIR));
   }
   let file = join(dir, `${name}.md`);
   const st = await lstat(file).catch((e: NodeJS.ErrnoException) => {
