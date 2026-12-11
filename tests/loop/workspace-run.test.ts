@@ -58,7 +58,7 @@ describe("workspace runs", () => {
   async function member(name: string): Promise<string> {
     const dir = join(folder, name);
     await mkdir(dir);
-    await gitIn(dir, "init", "-q");
+    await gitIn(dir, "init", "-q", "-b", "main");
     await gitIn(dir, "config", "user.name", "Pairloop Test");
     await gitIn(dir, "config", "user.email", "pairloop@example.com");
     await gitIn(dir, "config", "commit.gpgsign", "false");

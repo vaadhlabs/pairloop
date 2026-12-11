@@ -8,6 +8,13 @@ import { execa } from "execa";
 
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
+/** A fresh git repo to run the CLI in, so no test ever runs it inside this checkout. */
+async function scratchRepo(): Promise<string> {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "pairloop-cli-")));
+  await execa("git", ["init", "-q", "-b", "main"], { cwd: dir });
+  return dir;
+}
+
 describe("cli", () => {
   it("--version prints package version", async () => {
     const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
@@ -76,16 +83,18 @@ describe("cli", () => {
   });
 
   it("unknown command exits 1", async () => {
-    const res = await execa("node", [cli, "nope"], { reject: false });
+    const cwd = await scratchRepo();
+    const res = await execa("node", [cli, "nope"], { cwd, reject: false });
     expect(res.exitCode).toBe(1);
     expect(res.stderr).toBe('a prompt needs more than one word, e.g. pairloop "add a health check endpoint"');
   });
 
   it("a mistyped command is suggested and nothing starts", async () => {
-    const res = await execa("node", [cli, "statsu"], { reject: false });
+    const cwd = await scratchRepo();
+    const res = await execa("node", [cli, "statsu"], { cwd, reject: false });
     expect(res.exitCode).toBe(1);
     expect(res.stderr).toBe('did you mean "pairloop status"?');
-    const run = await execa("node", [cli, "run", "hello"], { reject: false });
+    const run = await execa("node", [cli, "run", "hello"], { cwd, reject: false });
     expect(run.exitCode).toBe(1);
     expect(run.stderr).toMatch(/more than one word/);
   });
@@ -102,7 +111,8 @@ describe("cli", () => {
   });
 
   it("an empty prompt exits 1 with a usage hint", async () => {
-    const res = await execa("node", [cli, "run"], { reject: false });
+    const cwd = await scratchRepo();
+    const res = await execa("node", [cli, "run"], { cwd, reject: false });
     expect(res.exitCode).toBe(1);
     expect(res.stderr).toMatch(/usage/);
   });

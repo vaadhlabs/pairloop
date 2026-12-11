@@ -13,7 +13,7 @@ export const git = async (dir: string, ...a: string[]) => (await execa("git", a,
 export async function memberRepo(folder: string, name: string, files: Record<string, string> = {}): Promise<string> {
   const dir = join(folder, name);
   await mkdir(dir);
-  await git(dir, "init", "-q");
+  await git(dir, "init", "-q", "-b", "main");
   await git(dir, "config", "user.name", "Pairloop Test");
   await git(dir, "config", "user.email", "pairloop@example.com");
   await git(dir, "config", "commit.gpgsign", "false");

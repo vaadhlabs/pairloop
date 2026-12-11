@@ -6,7 +6,7 @@ import { execa } from "execa";
 export async function makeRepo(): Promise<{ root: string; cleanup(): Promise<void> }> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pairloop-test-")));
   const git = (...args: string[]) => execa("git", args, { cwd: root });
-  await git("init", "-q");
+  await git("init", "-q", "-b", "main");
   await git("config", "user.name", "Pairloop Test");
   await git("config", "user.email", "pairloop@example.com");
   await git("config", "commit.gpgsign", "false");
