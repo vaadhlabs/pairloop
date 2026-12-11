@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { execa } from "execa";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EndpointAgent } from "../../src/agents/endpoint.js";
+import { chat, EndpointAgent } from "../../src/agents/endpoint.js";
 import type { AgentTask } from "../../src/agents/types.js";
 
 type Seen = { url: string; headers: IncomingMessage["headers"]; body: any };
@@ -63,7 +63,7 @@ describe("endpoint agent", () => {
     expect(await readFile(t.outputFile!, "utf8")).toBe("the reply");
     expect(s.seen[0]!.url).toBe("/v1/chat/completions");
     expect(s.seen[0]!.headers.authorization).toBeUndefined();
-    expect(s.seen[0]!.body).toEqual({ model: "m1", messages: [{ role: "system", content: "SYS" }, { role: "user", content: "PROMPT" }] });
+    expect(s.seen[0]!.body).toEqual({ model: "m1", stream: true, messages: [{ role: "system", content: "SYS" }, { role: "user", content: "PROMPT" }] });
   });
 
   it("endpoint: omits the system message when systemText is empty", async () => {
@@ -83,7 +83,7 @@ describe("endpoint agent", () => {
     expect(seen.url).toBe("/v1/messages");
     expect(seen.headers["x-api-key"]).toBe("sk-secret-123");
     expect(seen.headers["anthropic-version"]).toBe("2023-06-01");
-    expect(seen.body).toEqual({ model: "claude-x", max_tokens: 16000, system: "SYS", messages: [{ role: "user", content: "PROMPT" }] });
+    expect(seen.body).toEqual({ model: "claude-x", max_tokens: 16000, stream: true, system: "SYS", messages: [{ role: "user", content: "PROMPT" }] });
   });
 
   it("endpoint: key read from env and never in output or log", async () => {
@@ -146,7 +146,7 @@ describe("endpoint agent", () => {
     const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(await task({ timeoutMs: 100 }));
     expect(r.ok).toBe(false);
     expect(r.timedOut).toBe(true);
-    expect(r.error).toBe("timed out after 100 ms");
+    expect(r.error).toBe("timed out after 0.1 s");
 
     const ac = new AbortController();
     setTimeout(() => ac.abort(), 50);
@@ -401,4 +401,146 @@ describe("endpoint agent", () => {
     expect(r2.error).toBe("HTTP 500: [redacted] wrong: [redacted]");
   });
 
+});
+
+/** A server that answers each request with `answer(req, res)`, for replies the JSON stub can't shape. */
+async function raw(answer: (req: IncomingMessage, res: import("node:http").ServerResponse, body: any) => void) {
+  const bodies: any[] = [];
+  const server = createServer((req, res) => {
+    let text = "";
+    req.on("data", (c) => (text += c));
+    req.on("end", () => {
+      const body = text ? JSON.parse(text) : null;
+      bodies.push({ headers: req.headers, body });
+      answer(req, res, body);
+    });
+  });
+  servers.push(server);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  return { bodies, base: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1` };
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const sse = { "content-type": "text/event-stream" };
+const oaChunk = (t: string) => `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: t } }] })}\n\n`;
+const anChunk = (t: string) => `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: t } })}\n\n`;
+
+describe("endpoint chat: streamed answers", () => {
+  // The bug this guards: Node's fetch (undici) gives up when no response headers arrive within 300 s, whatever the
+  // role's timeout says. chat() now uses node:http, which has no such limit; only timeout_s and the abort signal
+  // end a request. A test can't sensibly wait 300 s, so this one checks a late, slow answer is read in full.
+  it("an answer that starts late and streams slowly is read in full", async () => {
+    const s = await raw(async (_req, res) => {
+      await sleep(1000);
+      res.writeHead(200, sse);
+      for (const part of ["one ", "two ", "three ", "four"]) {
+        res.write(oaChunk(part));
+        await sleep(400);
+      }
+      res.end("data: [DONE]\n\n");
+    });
+    const r = await chat({ endpoint: s.base }, "", "m", "SYS", "hi", { timeoutMs: 20_000 });
+    expect(r).toEqual({ ok: true, text: "one two three four" });
+  });
+
+  it("a server that is slower than the role timeout gives timedOut, also mid-stream", async () => {
+    const late = await raw(() => {});
+    const r = await chat({ endpoint: late.base }, "", "m", undefined, "hi", { timeoutMs: 300 });
+    expect(r).toEqual({ ok: false, error: "timed out after 0.3 s", timedOut: true });
+
+    const slow = await raw(async (_req, res) => {
+      res.writeHead(200, sse);
+      res.write(oaChunk("partial"));
+    });
+    const r2 = await chat({ endpoint: slow.base }, "", "m", undefined, "hi", { timeoutMs: 300 });
+    expect(r2).toEqual({ ok: false, error: "timed out after 0.3 s", timedOut: true });
+  });
+
+  it("OpenAI events, Anthropic events and plain JSON give the same text", async () => {
+    const text = "héllo wörld — done";
+    const oa = await raw((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+      // events split across writes, a multi-byte character split across writes, a comment line, a usage chunk
+      const all = `: keep-alive\n\n${oaChunk("héllo ")}${oaChunk("wörld — ")}data: {"choices":[],"usage":{"total_tokens":3}}\n\n${oaChunk("done")}data: [DONE]\n\n`;
+      const bytes = Buffer.from(all);
+      const cut = bytes.indexOf(Buffer.from("ö")) + 1;
+      res.write(bytes.subarray(0, 7));
+      res.write(bytes.subarray(7, cut));
+      res.end(bytes.subarray(cut));
+    });
+    const an = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.write(`event: message_start\ndata: {"type":"message_start","message":{"content":[]}}\n\n`);
+      res.write(`event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n`);
+      res.write(`event: ping\ndata: {"type":"ping"}\n\n`);
+      for (const t of ["héllo ", "wörld — ", "done"]) res.write(anChunk(t));
+      res.end(`event: message_stop\ndata: {"type":"message_stop"}\n\n`);
+    });
+    const plainOa = await raw((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: text } }] }));
+    });
+    const plainAn = await raw((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ content: [{ type: "text", text: "héllo wörld" }, { type: "text", text: " — done" }] }));
+    });
+    const opts = { timeoutMs: 10_000 };
+    expect(await chat({ endpoint: oa.base }, "", "m", undefined, "hi", opts)).toEqual({ ok: true, text });
+    expect(await chat({ endpoint: an.base, api: "anthropic" }, "k", "m", undefined, "hi", opts)).toEqual({ ok: true, text });
+    expect(await chat({ endpoint: plainOa.base }, "", "m", undefined, "hi", opts)).toEqual({ ok: true, text });
+    expect(await chat({ endpoint: plainAn.base, api: "anthropic" }, "k", "m", undefined, "hi", opts)).toEqual({ ok: true, text });
+  });
+
+  it("asks for a stream and keeps the auth headers as they were", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.end(`${oaChunk("ok")}data: [DONE]\n\n`);
+    });
+    await chat({ endpoint: s.base }, "sk-1", "m", undefined, "hi", { timeoutMs: 5000 });
+    await chat({ endpoint: s.base.replace("http://", "http://al:pw@") }, "", "m", undefined, "hi", { timeoutMs: 5000 });
+    await chat({ endpoint: s.base.replace("http://", "http://al:pw@"), api: "anthropic" }, "sk-2", "m", undefined, "hi", { timeoutMs: 5000 });
+    expect(s.bodies.map((b) => b.body.stream)).toEqual([true, true, true]);
+    expect(s.bodies[0].headers.authorization).toBe("Bearer sk-1");
+    expect(s.bodies[1].headers.authorization).toBe(`Basic ${Buffer.from("al:pw").toString("base64")}`);
+    expect(s.bodies[2].headers["x-api-key"]).toBe("sk-2");
+    expect(s.bodies[2].headers["anthropic-version"]).toBe("2023-06-01");
+    expect(s.bodies[2].headers.authorization).toBe(`Basic ${Buffer.from("al:pw").toString("base64")}`);
+    expect(s.bodies[0].headers["content-type"]).toBe("application/json");
+  });
+
+  it("HTTP 401 with the key echoed gives the scrubbed first line, and the whole scrubbed body as stderr", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end("bad key sk-echoed-1 for this org\nsecond line sk-echoed-1");
+    });
+    const r = await chat({ endpoint: s.base }, "sk-echoed-1", "m", undefined, "hi", { timeoutMs: 5000 });
+    expect(r).toEqual({ ok: false, error: "HTTP 401: bad key [redacted] for this org", stderr: "bad key [redacted] for this org\nsecond line [redacted]" });
+  });
+
+  it("an error event in the stream is an error, scrubbed", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.write(anChunk("part"));
+      res.end(`event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded for sk-ev-22"}}\n\n`);
+    });
+    const r = await chat({ endpoint: s.base, api: "anthropic" }, "sk-ev-22", "m", undefined, "hi", { timeoutMs: 5000 });
+    expect(r.ok).toBe(false);
+    expect(JSON.stringify(r)).not.toContain("sk-ev-22");
+    expect(r.ok === false && r.error).toBe("the endpoint sent an error: Overloaded for [redacted]");
+  });
+
+  it("connection refused says so in plain words, naming the endpoint without its user and password", async () => {
+    const r = await chat({ endpoint: "http://alice:p%40ss-w0rd@127.0.0.1:1/v1/" }, "", "m", undefined, "hi", { timeoutMs: 5000 });
+    expect(r).toEqual({ ok: false, error: "no answer from http://127.0.0.1:1/v1 (connection refused)" });
+  });
+
+  it("a connection that drops mid-answer says the answer didn't finish", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.write(oaChunk("half"));
+      setTimeout(() => res.socket?.destroy(), 50);
+    });
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 5000 });
+    expect(r).toEqual({ ok: false, error: `the connection to ${s.base} closed before the answer finished` });
+  });
 });

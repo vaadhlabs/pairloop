@@ -1,4 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { request as httpRequest, type IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { dirname } from "node:path";
 import type { RoleConfig } from "../config/schema.js";
 import { visibleFiles } from "../git/git.js";
@@ -143,10 +145,115 @@ export type ChatResult =
   | { ok: true; text: string }
   | { ok: false; error: string; stderr?: string; timedOut?: boolean };
 
+/** `1800000` → `1800`, `100` → `0.1`: a timeout in seconds, as a person reads it. */
+export function seconds(ms: number): string {
+  return String(Number((ms / 1000).toFixed(3)));
+}
+
+/** The first non-empty line of a text, capped, for a one-line error. */
+function firstLine(text: string, cap = 300): string {
+  return (text.split(/\r?\n/).find((l) => l.trim()) ?? "").trim().slice(0, cap);
+}
+
+/** Why a request never got an answer, in plain words. */
+function noAnswer(e: unknown): string {
+  const code = (e as { code?: unknown }).code;
+  switch (code) {
+    case "ECONNREFUSED":
+      return "connection refused";
+    case "ENOTFOUND":
+    case "EAI_AGAIN":
+      return "host not found";
+    case "ECONNRESET":
+    case "EPIPE":
+      return "connection reset";
+    case "ETIMEDOUT":
+    case "ENETUNREACH":
+    case "EHOSTUNREACH":
+      return "network unreachable";
+    default:
+      return typeof code === "string" ? `${code}: ${(e as Error).message}` : (e as Error).message;
+  }
+}
+
+/** Thrown while reading a streamed answer: the endpoint said in an event that it failed. */
+class StreamError extends Error {
+  constructor(public data: string, message: string) {
+    super(message);
+  }
+}
+
+/**
+ * The text of a server-sent event stream, in either API shape: OpenAI-style `data: {...}` chunks
+ * (`choices[0].delta.content`, ending at `data: [DONE]`) and Anthropic-style events (`content_block_delta` with
+ * `delta.text`, ending at `message_stop`). An `error` event throws StreamError.
+ */
+async function readEvents(res: IncomingMessage): Promise<string> {
+  let text = "";
+  let pending = "";
+  const event = (block: string): boolean => {
+    const data = block
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith("data:"))
+      .map((l) => l.slice(5).replace(/^ /, ""))
+      .join("\n");
+    if (!data) return false;
+    if (data.trim() === "[DONE]") return true;
+    let json: any;
+    try {
+      json = JSON.parse(data);
+    } catch {
+      return false; // not ours to read; a stray line never ends the answer
+    }
+    if (json?.type === "error" || json?.error) {
+      const err = json.error;
+      throw new StreamError(data, typeof err?.message === "string" ? err.message : typeof err === "string" ? err : firstLine(data));
+    }
+    if (json?.type === "message_stop") return true;
+    if (json?.type === "content_block_delta" && typeof json.delta?.text === "string") text += json.delta.text;
+    const c = json?.choices?.[0]?.delta?.content;
+    if (typeof c === "string") text += c;
+    return false;
+  };
+  res.setEncoding("utf8");
+  for await (const chunk of res as AsyncIterable<string>) {
+    pending += chunk;
+    const blocks = pending.split(/\r?\n\r?\n/);
+    pending = blocks.pop()!;
+    for (const b of blocks) if (event(b)) return text;
+  }
+  // a server that closes the stream without a closing event: what came is the answer
+  if (pending.trim()) event(pending);
+  return text;
+}
+
+async function readAll(res: IncomingMessage): Promise<string> {
+  res.setEncoding("utf8");
+  let out = "";
+  for await (const chunk of res as AsyncIterable<string>) out += chunk;
+  return out;
+}
+
+/**
+ * POSTs with node:http(s), not fetch. Node's fetch (undici) gives up when no response headers arrive within 300 s,
+ * and a local model server that doesn't stream sends none until it has finished; node:http has no such limit, so the
+ * only time limits are the role's timeout and the caller's signal. `agent: false` keeps the request off the shared
+ * keep-alive agent and its socket timeout.
+ */
+function post(url: string, headers: Record<string, string>, body: string, signal: AbortSignal): Promise<IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    const send = url.startsWith("https:") ? httpsRequest : httpRequest;
+    const req = send(url, { method: "POST", headers: { ...headers, "content-length": String(Buffer.byteLength(body)) }, signal, agent: false }, resolve);
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
 /**
  * One chat request to an endpoint in either API shape, with the key (already read from its variable) sent as
- * the API expects and `user:pass@` in the address sent as Basic auth. Errors come back scrubbed of the key,
- * the password and the user name; nothing here throws for a failed request.
+ * the API expects and `user:pass@` in the address sent as Basic auth. The answer is asked for as a stream and read
+ * as it comes; a server that answers with plain JSON instead is read whole. Errors come back scrubbed of the key,
+ * the password and the user name, and say what happened in plain words; nothing here throws for a failed request.
  */
 export async function chat(
   rc: { endpoint: string; api?: "openai" | "anthropic" },
@@ -163,23 +270,40 @@ export async function chat(
   const url = anthropic ? `${base}/messages` : `${base}/chat/completions`;
   const headers: Record<string, string> = { "content-type": "application/json", ...authHeaders(rc.api, key, basic) };
   const body = anthropic
-    ? { model, max_tokens: 16000, ...(system ? { system } : {}), messages: [{ role: "user", content: user }] }
-    : { model, messages: [...(system ? [{ role: "system", content: system }] : []), { role: "user", content: user }] };
+    ? { model, max_tokens: 16000, stream: true, ...(system ? { system } : {}), messages: [{ role: "user", content: user }] }
+    : { model, stream: true, messages: [...(system ? [{ role: "system", content: system }] : []), { role: "user", content: user }] };
+  const hide = (text: string) => scrub(text, [key, ...secrets], fragments);
   const timeout = AbortSignal.timeout(opts.timeoutMs);
   const signal = opts.signal ? AbortSignal.any([timeout, opts.signal]) : timeout;
+  let answered = false;
   try {
-    const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal });
-    const raw = await res.text();
-    if (!res.ok) {
+    const res = await post(url, headers, JSON.stringify(body), signal);
+    answered = true;
+    const status = res.statusCode ?? 0;
+    if (status < 200 || status >= 300) {
       // an error body can echo the key back; it never leaves here
-      const shown = scrub(raw, [key, ...secrets], fragments);
-      return { ok: false, error: `HTTP ${res.status}: ${shown.slice(0, 300)}`, stderr: shown };
+      const shown = hide(await readAll(res));
+      return { ok: false, error: `HTTP ${status}: ${firstLine(shown)}`, stderr: shown };
     }
-    return { ok: true, text: extractText(JSON.parse(raw), anthropic) };
+    if (/^text\/event-stream\b/i.test(res.headers["content-type"] ?? "")) return { ok: true, text: await readEvents(res) };
+    const raw = await readAll(res);
+    let json: unknown;
+    try {
+      json = JSON.parse(raw);
+    } catch {
+      const shown = hide(raw);
+      return { ok: false, error: `the answer from ${base} is neither JSON nor an event stream: ${firstLine(shown, 200)}`, stderr: shown };
+    }
+    return { ok: true, text: extractText(json, anthropic) };
   } catch (e) {
-    if (timeout.aborted) return { ok: false, error: `timed out after ${opts.timeoutMs} ms`, timedOut: true };
+    if (timeout.aborted) return { ok: false, error: `timed out after ${seconds(opts.timeoutMs)} s`, timedOut: true };
     if (opts.signal?.aborted) return { ok: false, error: "aborted" };
-    return { ok: false, error: `request failed: ${scrub((e as Error).message, [key, ...secrets], fragments)}` };
+    if (e instanceof StreamError) {
+      const shown = hide(e.data);
+      return { ok: false, error: `the endpoint sent an error: ${hide(e.message)}`, stderr: shown };
+    }
+    if (answered) return { ok: false, error: `the connection to ${base} closed before the answer finished` };
+    return { ok: false, error: hide(`no answer from ${base} (${noAnswer(e)})`) };
   }
 }
 
