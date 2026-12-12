@@ -46,6 +46,17 @@ export type Preset = {
    * output `parse` reads. Absent: there is no known way, and the settings page offers a text box.
    */
   models?: { builtin: ModelEntry[] } | { argv: string[]; parse(stdout: string): ModelEntry[] };
+  /**
+   * How a call starts, resumes or forks a session. `create` is for tools that hand out their own ids; without it
+   * an id is a fresh UUID. `parseSessionId` reads the id a call ran in from its stdout (a fork's new id).
+   */
+  sessions?: {
+    start(id: string): string[];
+    resume(id: string): string[];
+    fork?(fromId: string): string[];
+    create?: { argv: string[]; parse(stdout: string): string | null };
+    parseSessionId?(stdout: string): string | null;
+  };
   /** A cheap, free command that says whether the tool is signed in. Run by doctor. */
   signIn?: {
     argv: string[];
@@ -130,6 +141,17 @@ const claudeCode: Preset = {
     return typeof v === "string" ? v : null;
   },
   parseFailure: errorResult,
+  // claude 2.1.148: `claude --help` lists --session-id <uuid>, -r/--resume [value] and --fork-session ("When resuming,
+  // create a new session ID"). A real `-p --output-format json` reply carries `session_id`, which is the new id of a fork.
+  sessions: {
+    start: (id) => ["--session-id", id],
+    resume: (id) => ["--resume", id],
+    fork: (from) => ["--resume", from, "--fork-session"],
+    parseSessionId: (s) => {
+      const v = jsonField(s, "session_id");
+      return typeof v === "string" && v ? v : null;
+    },
+  },
   // One token: --mcp-config is variadic, so a separate path would swallow a following extra_args value.
   // MCP calls are denied under -p unless allowed; the server-level rule allows every tool of the helper.
   helperArgs: (path) => [`--mcp-config=${path}`, "--allowedTools=mcp__pairloop-helper"],
@@ -209,6 +231,14 @@ const cursorAgent: Preset = {
     return typeof v === "string" ? v : null;
   },
   parseFailure: errorResult,
+  // cursor-agent 2026.04.17-787b533: `--help` lists `create-chat` ("Create a new empty chat and return its ID") and
+  // `--resume [chatId]`. `cursor-agent create-chat` makes no model call and prints just the id on one line, e.g.
+  // 6e0b6868-4fe5-4125-9680-707af638f135. There is no fork.
+  sessions: {
+    create: { argv: ["create-chat"], parse: (s) => s.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? null },
+    start: (id) => ["--resume", id],
+    resume: (id) => ["--resume", id],
+  },
   // `cursor-agent --list-models` prints "Available models", a blank line, then one `id - Label` line per model,
   // starting with `auto - Auto (default)`. Free; checked on a machine.
   models: { argv: ["--list-models"], parse: parseDashList },

@@ -25,6 +25,12 @@ export type AgentTask = {
   readRoots?: { rules: string[] };
   /** What this call is, when it isn't the step's plain first try: the progress lines say it after the step's name. */
   progressNote?: string;
+  /**
+   * The conversation this call belongs to. `resume: false` starts session `id`; `resume: true` continues it;
+   * `forkFrom` starts a new session from another's history (claude only), and the new id comes back on the result.
+   * Ignored by agents that have no sessions.
+   */
+  session?: { id: string; resume: boolean; forkFrom?: string };
   /** Called as an endpoint's answer streams in: the tokens it has written so far, and whether that is an estimate. */
   onTokens?: (tokens: number, approx: boolean) => void;
 };
@@ -42,6 +48,8 @@ export type AgentResult = {
   /** The model the call actually used, when known. */
   model?: string;
   durationMs: number;
+  /** The session the call actually used. `fellBack`: the one asked for was gone, so the call ran again in a new one. */
+  session?: { id: string; resumed: boolean; fellBack?: true };
   error?: string;
   /**
    * The agent answered, but its answer held no edits that could be applied (no blocks, or blocks still refused after
@@ -58,6 +66,8 @@ export interface Agent {
   label?: string;
   /** True when the agent reports the tokens it receives through the task's onTokens. */
   countsTokens?: true;
+  /** Present when the agent can start, resume and fork sessions. `newId` makes an id to start one with. */
+  sessions?: { newId(cwd: string): Promise<string> };
   run(task: AgentTask): Promise<AgentResult>;
   /** True when the agent is handed the output file's path and writes its answer there itself. */
   writesOutput?(mode: AgentTask["mode"]): boolean;

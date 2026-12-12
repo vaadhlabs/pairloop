@@ -14,13 +14,20 @@ export type FakeStep = {
   costUsd?: number;
   usage?: Usage;
   model?: string;
+  /** the session the scripted call reports, when it isn't simply the one it was given */
+  session?: AgentResult["session"];
 };
 
 /** Scripted agent for tests: each run consumes the next step. */
 export class FakeAgent implements Agent {
   readonly name = "fake";
   private i = 0;
-  constructor(private readonly script: FakeStep[]) {}
+  private ids = 0;
+  /** Scripted sessions: with `sessions` on, new ids are fake-1, fake-2, ... and a call reports the session it was given. */
+  readonly sessions?: Agent["sessions"];
+  constructor(private readonly script: FakeStep[], opts: { sessions?: boolean } = {}) {
+    if (opts.sessions) this.sessions = { newId: async () => `fake-${++this.ids}` };
+  }
 
   async run(task: AgentTask): Promise<AgentResult> {
     const start = Date.now();
@@ -58,6 +65,7 @@ export class FakeAgent implements Agent {
       ...(step.costUsd !== undefined ? { costUsd: step.costUsd } : {}),
       ...(step.usage ? { usage: step.usage } : {}),
       ...(step.model ? { model: step.model } : {}),
+      ...(step.session ? { session: step.session } : this.sessions && task.session ? { session: { id: task.session.id, resumed: task.session.resume } } : {}),
       ...(exitCode === 0 ? {} : { error: `exited with code ${exitCode}` }),
     };
   }

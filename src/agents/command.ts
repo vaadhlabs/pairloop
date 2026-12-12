@@ -2,6 +2,9 @@ import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative } from "node:path";
 import { DIR } from "../constants.js";
 import type { RoleConfig } from "../config/schema.js";
+import { randomUUID } from "node:crypto";
+import { addUsage } from "../cost/usage.js";
+import { SESSION_GONE } from "./session.js";
 import { finishResult, runProcess, type RawResult } from "./process.js";
 import type { Preset } from "./presets.js";
 import { readRules, warnOnce, workspaceReadRoots } from "./scope.js";
@@ -120,11 +123,61 @@ export class CommandAgent implements Agent {
     private readonly platform: string = process.platform,
   ) {}
 
+  get sessions(): Agent["sessions"] {
+    const s = this.preset.sessions;
+    if (!s) return undefined;
+    const bin = this.binOverride ?? [this.preset.bin];
+    return {
+      newId: async (cwd) => {
+        if (!s.create) return randomUUID();
+        const raw = await runProcess([...bin, ...s.create.argv], { cwd, timeoutMs: 30000 });
+        const id = raw.exitCode === 0 ? s.create.parse(raw.stdout) : null;
+        if (!id) throw new Error(`${this.preset.bin} ${s.create.argv.join(" ")} gave no id${raw.stderr.trim() ? `: ${raw.stderr.trim()}` : ""}`);
+        return id;
+      },
+    };
+  }
+
   async run(task: AgentTask): Promise<AgentResult> {
-    return hideSecrets(await this.attempt(task), this.rc);
+    let res = await this.attempt(task);
+    if (task.session?.resume && !res.ok && this.sessions && SESSION_GONE.test(`${res.stdout}\n${res.stderr}`)) {
+      // The session is gone (cleaned up, or another machine): run the same task once in a new one. Both calls were paid for.
+      const id = await this.sessions.newId(task.cwd).catch(() => null);
+      if (id) {
+        const again = await this.attempt({ ...task, session: { id, resume: false } });
+        const usage = addUsage(res.usage, again.usage);
+        const costs = [res.costUsd, again.costUsd].filter((c): c is number => typeof c === "number");
+        res = {
+          ...again,
+          durationMs: res.durationMs + again.durationMs,
+          ...(usage ? { usage } : {}),
+          ...(costs.length ? { costUsd: costs.reduce((a, b) => a + b, 0) } : {}),
+          session: { id, resumed: false, fellBack: true },
+        };
+      }
+    }
+    return hideSecrets(res, this.rc);
+  }
+
+  /** The session flags for this call, and the session the result will name. */
+  private sessionFor(task: AgentTask): { args: string[]; id: string; resumed: boolean } | null {
+    const s = this.preset.sessions;
+    const want = task.session;
+    if (!s || !want) return null;
+    if (want.forkFrom && s.fork) return { args: s.fork(want.forkFrom), id: want.id, resumed: false };
+    return want.resume ? { args: s.resume(want.id), id: want.id, resumed: true } : { args: s.start(want.id), id: want.id, resumed: false };
   }
 
   private async attempt(task: AgentTask): Promise<AgentResult> {
+    const res = await this.attemptCall(task);
+    const sess = this.sessionFor(task);
+    if (!sess) return res;
+    const fork = !!task.session?.forkFrom && !!this.preset.sessions?.fork;
+    const id = (fork ? this.preset.sessions?.parseSessionId?.(res.stdout) : null) ?? sess.id;
+    return { ...res, session: { id, resumed: sess.resumed } };
+  }
+
+  private async attemptCall(task: AgentTask): Promise<AgentResult> {
     const start = Date.now();
     try {
       // On Windows the rules can't ride in a flag value (line breaks). A tool with a rules-file flag
@@ -150,6 +203,7 @@ export class CommandAgent implements Agent {
         ...(this.binOverride ?? [this.preset.bin]),
         ...this.preset.argv(t, this.rc, argvPrompt(pointTo, promptText, this.platform)),
         ...(t.mcpConfigPath && this.preset.helperArgs ? this.preset.helperArgs(t.mcpConfigPath) : []),
+        ...(this.sessionFor(t)?.args ?? []),
         ...ruleArgs,
         ...(this.rc.extra_args ?? []),
       ];
