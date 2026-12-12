@@ -959,6 +959,21 @@ describe("endpoint usage", () => {
     expect(res.usage).toEqual(none);
   });
 
+  it("a strict server's 422 naming stream_options is asked again without it", async () => {
+    const s = await raw((_req, res, body) => {
+      if (body.stream_options) {
+        res.writeHead(422, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ detail: [{ type: "extra_forbidden", loc: ["body", "stream_options"], msg: "Extra inputs are not permitted" }] }));
+      }
+      res.writeHead(200, sse);
+      res.end(`${oaChunk("hi")}data: [DONE]\n\n`);
+    });
+    const res = await new EndpointAgent({ endpoint: s.base, model: "m1" }).run(await task());
+    expect(res.ok).toBe(true);
+    expect(s.bodies).toHaveLength(2);
+    expect(s.bodies[1].body.stream_options).toBeUndefined();
+  });
+
   it("a 400 that doesn't mention stream_options is not asked again", async () => {
     const s = await raw((_req, res) => {
       res.writeHead(400, { "content-type": "application/json" });

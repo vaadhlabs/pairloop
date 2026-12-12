@@ -18,7 +18,9 @@ export type ConfigSummary = {
   listPerSuccess: number | null;
   cashPerSuccess: number | null;
   helperCalls: number;
-  /** Calls nobody could price, `"<role> (<agent>)"`; the totals leave them out. */
+  /** Calls to the escalation agent, all runs. */
+  escalations: number;
+  /** Calls nobody could price, `"<role> (<model>)"`; the totals leave them out. */
   unpriced: string[];
 };
 
@@ -69,6 +71,7 @@ export function summarize(results: BenchResult[]): ConfigSummary[] {
       listPerSuccess: listUsd !== null && passed > 0 ? listUsd / passed : null,
       cashPerSuccess: cashUsd !== null && passed > 0 ? cashUsd / passed : null,
       helperCalls: rs.reduce((a, r) => a + (r.helperCalls ?? 0), 0),
+      escalations: rs.reduce((a, r) => a + (r.escalations ?? 0), 0),
       unpriced: unique(rs.map((r) => r.unpriced ?? [])),
     };
   });
@@ -111,9 +114,10 @@ export function renderReport(summary: ConfigSummary[], results: BenchResult[]): 
     summary.map((s) => [s.config, `${s.passed}/${s.runs}`, `${Math.round(s.passRate * 100)}% (${Math.round(s.interval[0] * 100)}–${pct(s.interval[1])})`, cost(s.listPerSuccess), cost(s.cashPerSuccess)]),
   );
   const effort = table(
-    ["Arm", "Median rounds", "Median seconds", "Total list", "Total cash", "Helper calls"],
-    summary.map((s) => [s.config, num(s.medianRounds), num(s.medianSeconds), cost(s.listUsd), cost(s.cashUsd), String(s.helperCalls)]),
+    ["Arm", "Median rounds", "Median seconds", "Total list", "Total cash", "Escalations", "Helper calls"],
+    summary.map((s) => [s.config, num(s.medianRounds), num(s.medianSeconds), cost(s.listUsd), cost(s.cashUsd), String(s.escalations), String(s.helperCalls)]),
   );
+  const note = "The range after each pass rate is a 95% Wilson score interval. Escalations counts calls to the escalation agent; an arm that passes by escalating every time shows it here.";
   const notPriced = summary.filter((s) => s.unpriced.length).map((s) => `- ${s.config}: ${s.unpriced.join(", ")}`);
   const pair = pairs(results, summary.map((s) => s.config));
   const keys = [...new Set(results.map((r) => `${r.task}\0${r.config}`))];
@@ -127,7 +131,7 @@ export function renderReport(summary: ConfigSummary[], results: BenchResult[]): 
   );
   const errors = results.filter((r) => r.error).map((r) => `- ${r.config} / ${r.task} / ${r.repeat}: ${r.error!.trim().replace(/\s*\r?\n\s*/g, " ")}`);
   return [
-    "# Bench report", "", "## By arm", "", byArm, "", effort,
+    "# Bench report", "", "## By arm", "", byArm, "", effort, "", note,
     ...(notPriced.length ? ["", "Calls that could not be priced, left out of the costs above:", "", ...notPriced] : []),
     ...(pair.length ? ["", "## Pairs", "", `The first arm, ${summary[0]!.config}, is the reference.`, "", ...pair] : []),
     "", "## By task", "", perTask,
@@ -146,6 +150,7 @@ const letter = (n: number): string => {
  * Writes each task's passing diffs to `<dir>/<task>/<letter>.diff`, lettered in a shuffled order, so a reviewer can judge
  * them without knowing which arm wrote which. `<dir>/key.json` (task, then letter, then arm) is the only place an arm is named.
  * A passing run whose diff can't be read is left out of the folders but returned, and listed in key.json under `missing`.
+ * key.json is `{ "tasks": { <task>: { <letter>: <arm> } }, "missing": [...] }`, so no task name can collide with `missing`.
  */
 export type MissingDiff = { task: string; arm: string; repeat: number; reason: string };
 
@@ -180,6 +185,6 @@ export async function exportDiffs(results: BenchResult[], dir: string): Promise<
       key[task][letter(n)] = d.arm;
     }
   }
-  await writeFile(join(dir, "key.json"), JSON.stringify(missing.length ? { ...key, missing } : key, null, 2) + "\n");
+  await writeFile(join(dir, "key.json"), JSON.stringify(missing.length ? { tasks: key, missing } : { tasks: key }, null, 2) + "\n");
   return missing;
 }

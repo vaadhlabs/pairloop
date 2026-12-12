@@ -53,6 +53,14 @@ class HelperLoggingAgent extends FakeAgent {
   }
 }
 
+/** An implementer that leaves one escalation entry in the run's log, as an escalated call would. */
+class EscalationLoggingAgent extends FakeAgent {
+  override async run(task: AgentTask) {
+    await appendFile(join(task.runDir, "log.jsonl"), JSON.stringify({ role: "escalation", agent: "claude-code", step: "build", exit: 0 }) + "\n");
+    return super.run(task);
+  }
+}
+
 /** Logs helper entries, then breaks the run folder so the loop can no longer record its own failure and runLoop itself rejects. */
 class ThrowingAgent extends FakeAgent {
   override async run(task: AgentTask): Promise<never> {
@@ -81,6 +89,15 @@ describe("bench runner", () => {
     expect(r.helperCalls).toBe(2);
     const none = await runOne(root, benchDir, cfg, task("test -f out.txt"), 2, { agents: agents([{ write: { "out.txt": "hi" } }]) });
     expect(none.helperCalls).toBe(0);
+  });
+
+  it("runner: escalation entries in the run's log are counted", async () => {
+    const r = await runOne(root, benchDir, cfg, task("test -f out.txt"), 1, {
+      agents: { ...agents([]), implementer: new EscalationLoggingAgent([{ write: { "out.txt": "hi" } }]) },
+    });
+    expect(r.escalations).toBe(1);
+    const none = await runOne(root, benchDir, cfg, task("test -f out.txt"), 2, { agents: agents([{ write: { "out.txt": "hi" } }]) });
+    expect(none.escalations).toBe(0);
   });
 
   it("runner: a run folder that was already in HEAD is not mistaken for the loop's when it throws early", async () => {

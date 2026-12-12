@@ -84,8 +84,8 @@ describe("bench command", () => {
     try {
       expect(await benchCommand(root, tasksDir, { config: [one, two], repeat: 1, exportDiffs: dest }, { agentsFor: agentsFor() })).toBe(0);
       expect((await readdir(join(dest, "a"))).sort()).toEqual(["A.diff", "B.diff"]);
-      const key = JSON.parse(await readFile(join(dest, "key.json"), "utf8")) as Record<string, Record<string, string>>;
-      expect(Object.values(key["a"]!).sort()).toEqual(["one", "two"]);
+      const key = JSON.parse(await readFile(join(dest, "key.json"), "utf8")) as { tasks: Record<string, Record<string, string>> };
+      expect(Object.values(key.tasks["a"]!).sort()).toEqual(["one", "two"]);
       expect(await readFile(join(dest, "a", "A.diff"), "utf8")).toContain("out.txt");
       out.length = 0;
       expect(await benchCommand(root, tasksDir, { config: [one], repeat: 1, exportDiffs: dest }, { agentsFor: agentsFor() })).toBe(1);

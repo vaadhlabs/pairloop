@@ -28,6 +28,11 @@ describe("cost summary", () => {
     expect(costLine(c)).toBe("Cost: $0.70 list price (reviewer $0.70)");
   });
 
+  it("an unpriced call is named by its model when the log has one", () => {
+    const c = summarizeCost([entry({ role: "reviewer", agent: "endpoint", model: "mystery-1", priced: "unpriced", cost_usd: null })]);
+    expect(c.unpriced).toEqual(["reviewer (mystery-1)"]);
+  });
+
   it("sums per role and cash, counts the helper, names each unpriced call once", () => {
     const c = summarizeCost([
       entry({ role: "planner", cost_usd: 0.5, cash_usd: 0, priced: "tool" }),

@@ -750,6 +750,25 @@ describe("loop", () => {
     expect(dirs).toEqual([r.runId]);
   });
 
+  it("loop: a resumed run drops the cost its earlier stop saved, so a hard exit can't freeze the lower figure", async () => {
+    await config({ escalation: false });
+    const priced = (inner: Agent, cost: number): Agent => ({ name: "fake", run: async (t) => ({ ...(await inner.run(t)), costUsd: cost }) });
+    const first = await run({ planner: priced(new FakeAgent([{ output: PLAN() }]), 0.25), implementer: [score(1, 1)], reviewer: [review("ask_human")], escalation: null });
+    const statusFile = join(root, ".pairloop", "runs", first.runId, "status.json");
+    expect(JSON.parse(await readFile(statusFile, "utf8")).cost.listUsd).toBeCloseTo(0.25);
+    let seen: { state: string; cost?: unknown } | undefined;
+    const spy: Agent = {
+      name: "fake",
+      run: async (t) => {
+        seen ??= JSON.parse(await readFile(statusFile, "utf8"));
+        return new FakeAgent([score(3, 0)]).run(t);
+      },
+    };
+    await resumeLoop(root, first.runId, { agents: agents({ planner: [{ output: PLAN() }], implementer: spy, reviewer: [review("accept")], escalation: null }), log: (m) => logs.push(m) });
+    expect(seen?.state).toBe("running");
+    expect(seen?.cost).toBeUndefined();
+  });
+
   it("loop: an accept with failing tests becomes a fix round with a Tests fail finding", async () => {
     const r = await run({
       planner: [{ output: PLAN() }],

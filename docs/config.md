@@ -128,7 +128,7 @@ This list, `tests.command` and `worktree.setup` are the only things pairloop run
 
 ## Costs and prices
 
-`auth` on a role says whether its calls cost cash (see [roles](#roles)). To turn tokens into dollars pairloop uses a price table that ships with it, dated 2026-12-12, and prices are list prices in US dollars per million tokens. A model on a local endpoint costs 0. A tool or model with no price, and no cost reported by the tool, shows as unpriced rather than free.
+`auth` on a role says whether its calls cost cash (see [roles](#roles)). To turn tokens into dollars pairloop uses a price table that ships with it, dated 2026-12-12, and prices are list prices in US dollars per million tokens. A model on a local endpoint costs 0, unless you name it under `prices:` below: a model you name there is priced even on a local endpoint, for a local proxy in front of a paid API. A tool or model with no price, and no cost reported by the tool, shows as unpriced rather than free.
 
 `prices:` adds or replaces a price by model id. Ids are matched in lower case, first the whole id, then the part after the last `/` (so `z-ai/GLM-5.3` finds `glm-5.3`). A cache rate you leave out is the `input` rate.
 

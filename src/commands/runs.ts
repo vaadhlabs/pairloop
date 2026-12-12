@@ -1,7 +1,7 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { DIR, NAME } from "../constants.js";
-import { money, runCost } from "../cost/summary.js";
+import { money, recordedCost, runCost } from "../cost/summary.js";
 import { readStatus, runDirIn, type Status } from "../run/store.js";
 import { workspaceArg } from "../util/shell.js";
 import type { Workspace } from "../workspace/file.js";
@@ -68,7 +68,7 @@ export async function runsText(state: string, opts: { all?: boolean; now?: numbe
   const lines = await Promise.all(shown.map(async ({ name, status: s, at }) => {
     if (!s) return `${name}  unreadable status.json`;
     // a running run's saved cost is from an earlier stop; its log is current
-    const list = (await runCost(runDirIn(state, name), s.state === "running" ? undefined : s.cost).catch(() => null))?.listUsd;
+    const list = (await runCost(runDirIn(state, name), recordedCost(s)).catch(() => null))?.listUsd;
     const cost = typeof list === "number" ? money(list) : "-";
     const head = `${s.id}  ${s.state.padEnd(11)}  ${age(now - at).padStart(7)}  ${s.worktree !== undefined ? "worktree" : "in place"}  ${cost.padStart(7)}  `;
     return head + firstLine(typeof s.prompt === "string" ? s.prompt : "", Math.max(10, WIDTH - head.length));

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { exportDiffs, renderReport, summarize, wilson } from "../../src/bench/report.js";
 import type { BenchResult } from "../../src/bench/runner.js";
 
-const r = (o: Partial<BenchResult>): BenchResult => ({ config: "a", task: "t", repeat: 1, exitCode: 0, passed: true, rounds: 1, seconds: 10, listUsd: null, cashUsd: null, unpriced: [], helperCalls: 0, runId: "x", ...o });
+const r = (o: Partial<BenchResult>): BenchResult => ({ config: "a", task: "t", repeat: 1, exitCode: 0, passed: true, rounds: 1, seconds: 10, listUsd: null, cashUsd: null, unpriced: [], helperCalls: 0, escalations: 0, runId: "x", ...o });
 
 describe("bench report", () => {
   it("report: cost per success is total cost ÷ passes and — when unknown or zero passes", () => {
@@ -107,6 +107,7 @@ describe("bench report", () => {
     expect(missing[0]!.reason).toContain("gone");
     const key = JSON.parse(await readFile(join(dir, "out", "key.json"), "utf8"));
     expect(key.missing).toEqual(missing);
+    expect(Object.keys(key.tasks)).toEqual(["t"]);
     expect(await readdir(join(dir, "out", "t"))).toEqual(["A.diff"]);
   });
 
@@ -124,14 +125,34 @@ describe("bench report", () => {
     const out = join(dir, "out");
     await exportDiffs(rs, out);
     expect((await readdir(join(out, "t"))).sort()).toEqual(["A.diff", "B.diff"]);
-    const key = JSON.parse(await readFile(join(out, "key.json"), "utf8")) as Record<string, Record<string, string>>;
-    expect(Object.values(key["t"]!).sort()).toEqual(["alpha", "beta"]);
-    for (const [letter, arm] of Object.entries(key["t"]!)) {
+    const key = JSON.parse(await readFile(join(out, "key.json"), "utf8")) as { tasks: Record<string, Record<string, string>> };
+    expect(Object.values(key.tasks["t"]!).sort()).toEqual(["alpha", "beta"]);
+    for (const [letter, arm] of Object.entries(key.tasks["t"]!)) {
       expect(await readFile(join(out, "t", `${letter}.diff`), "utf8")).toBe(arm === "alpha" ? "diff for first\n" : "diff for second\n");
     }
     // nothing but key.json names an arm
     const names = [...(await readdir(out, { recursive: true }))].filter((n) => n !== "key.json");
     for (const n of names) expect(n).not.toMatch(/alpha|beta|gamma/);
+  });
+
+  it("a task named missing can't collide with the missing list in key.json", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pl-diffs-"));
+    await writeFile(join(dir, "ok"), "fine\n");
+    const rs = [r({ task: "missing", config: "alpha", diffFile: join(dir, "ok") }), r({ task: "other", config: "beta", diffFile: join(dir, "gone") })];
+    const missing = await exportDiffs(rs, join(dir, "out"));
+    const key = JSON.parse(await readFile(join(dir, "out", "key.json"), "utf8"));
+    expect(key.tasks.missing).toEqual({ A: "alpha" });
+    expect(key.missing).toEqual(missing);
+  });
+
+  it("report: escalations are counted per arm, shown in a column, and the interval method is stated", () => {
+    const rs = [r({ config: "e", escalations: 2 }), r({ config: "e", repeat: 2, escalations: 3 }), r({ config: "p" })];
+    const [e, p] = summarize(rs);
+    expect(e!.escalations).toBe(5);
+    expect(p!.escalations).toBe(0);
+    const md = renderReport([e!, p!], rs);
+    expect(md).toContain("| Escalations |");
+    expect(md).toContain("95% Wilson score interval");
   });
 
   it("report: a multi-line error stays on one list line", () => {

@@ -309,6 +309,8 @@ export async function resumeLoop(root: string, runId: string, opts: LoopOptions 
     if (!inWorktree) await warnKeptTrees(root, config, opts.log);
     status.state = "running";
     delete status.reason;
+    // the earlier stop's figure is stale once calls are made again; end() writes a new one
+    delete status.cost;
     // the human may have committed while the run was stopped; only moves from here on are the agents'
     if (status.members) {
       for (const m of status.members) {

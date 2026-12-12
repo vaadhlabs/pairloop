@@ -456,10 +456,10 @@ export async function chat(
     answered = true;
     let status = res.statusCode ?? 0;
     let errorBody: string | undefined;
-    if (status === 400 && !anthropic) {
-      // a server that doesn't know stream_options is asked once more without it; it then sends no usage
+    if ((status === 400 || status === 422) && !anthropic) {
+      // a server that doesn't know stream_options (400, or 422 from a strict validator) is asked once more without it; it then sends no usage
       errorBody = await readAll(res);
-      if (/stream_options/i.test(errorBody)) {
+      if (/stream_options|include_usage/i.test(errorBody)) {
         const { stream_options: _unused, ...plain } = body as typeof body & { stream_options?: unknown };
         res = await post(url, headers, JSON.stringify(plain), signal);
         status = res.statusCode ?? 0;

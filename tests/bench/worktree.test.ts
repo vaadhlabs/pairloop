@@ -1,9 +1,10 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { execa } from "execa";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { cloneRootName } from "../../src/git/git.js";
 import { revealHidden, withTaskTree } from "../../src/bench/worktree.js";
 import type { BenchTask } from "../../src/bench/tasks.js";
 import { makeRepo } from "../helpers/repo.js";
@@ -224,7 +225,7 @@ describe("bench task trees", () => {
     let where = "";
     await withTaskTree(repo.root, wt, task, async (tree) => {
       where = tree;
-      expect(tree.startsWith(join(await realpath(tmpdir()), "pairloop-bench", "b1") + sep)).toBe(true);
+      expect(tree.startsWith(join(await realpath(tmpdir()), cloneRootName(), "b1") + sep)).toBe(true);
       expect(tree.startsWith(repo.root)).toBe(false);
       const tg = (...a: string[]) => execa("git", a, { cwd: tree, reject: false });
       expect((await tg("cat-file", "-e", c2)).exitCode).not.toBe(0);
@@ -294,10 +295,38 @@ describe("bench task trees", () => {
     }
   });
 
+  it("the clone root is a 0700 folder of this user's, and a symlink or a foreign one is refused", async () => {
+    const { addBundleClone, sweepBenchWorktrees } = await import("../../src/git/git.js");
+    const { c1 } = await twoCommits();
+    const realTmp = process.env.TMPDIR;
+    const scratch = await realpath(await mkdtemp(join(tmpdir(), "pl-root-")));
+    process.env.TMPDIR = scratch;
+    try {
+      const clone = await addBundleClone(repo.root, wt, c1);
+      const root = join(scratch, cloneRootName());
+      expect(dirname(dirname(clone))).toBe(root);
+      if (process.platform !== "win32") expect((await stat(root)).mode & 0o077).toBe(0);
+      const { removeBundleClone } = await import("../../src/git/git.js");
+      await removeBundleClone(repo.root, clone);
+      // the folder swapped for a symlink to somewhere else: nothing is made or swept through it
+      await rm(root, { recursive: true, force: true });
+      const elsewhere = join(scratch, "elsewhere");
+      await mkdir(elsewhere);
+      await symlink(elsewhere, root);
+      await expect(addBundleClone(repo.root, wt, c1)).rejects.toThrow(/not a plain directory/);
+      await expect(sweepBenchWorktrees(repo.root)).rejects.toThrow(/not a plain directory/);
+      expect(await readFile(join(elsewhere, "b1", "wt-1", "README.md"), "utf8").catch(() => null)).toBeNull();
+    } finally {
+      if (realTmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = realTmp;
+      await rm(scratch, { recursive: true, force: true });
+    }
+  });
+
   it("removeBundleClone refuses a folder that carries no marker", async () => {
     const { removeBundleClone } = await import("../../src/git/git.js");
     await expect(removeBundleClone(repo.root, repo.root)).rejects.toThrow(/not a pairloop bench clone/);
-    await expect(removeBundleClone(repo.root, join(tmpdir(), "pairloop-bench", "x", "wt-1"))).rejects.toThrow(/not a pairloop bench clone/);
+    await expect(removeBundleClone(repo.root, join(tmpdir(), cloneRootName(), "x", "wt-1"))).rejects.toThrow(/not a pairloop bench clone/);
     expect(existsSync(join(repo.root, "README.md"))).toBe(true);
   });
 

@@ -21,10 +21,12 @@ export type BenchResult = {
   /** What the run cost at list price, and in cash; null when no log entry reported one. */
   listUsd: number | null;
   cashUsd: number | null;
-  /** `"<role> (<agent>)"` for calls that couldn't be priced; the two sums above leave them out. */
+  /** `"<role> (<model>)"` for calls that couldn't be priced; the two sums above leave them out. */
   unpriced: string[];
   /** Entries the helper server logged for the run. */
   helperCalls: number;
+  /** Calls the run made to its escalation agent. */
+  escalations: number;
   /** Absolute path of the run's diff against its starting commit, saved under `<benchDir>/diffs/`. Taken before the hidden files go in. */
   diffFile?: string;
   runId: string;
@@ -37,9 +39,9 @@ let counter = 0;
 export const badName = (v: string): boolean => /[\\/]/.test(v) || v.includes("..");
 
 /** From a run's log.jsonl: what it cost and how many entries came from the helper. */
-async function runLogStats(runDir: string): Promise<{ cost: RunCost; helperCalls: number }> {
+async function runLogStats(runDir: string): Promise<{ cost: RunCost; helperCalls: number; escalations: number }> {
   const entries = await readRunLog(runDir);
-  return { cost: summarizeCost(entries), helperCalls: entries.filter((e) => e.role === "helper").length };
+  return { cost: summarizeCost(entries), helperCalls: entries.filter((e) => e.role === "helper").length, escalations: entries.filter((e) => e.role === "escalation").length };
 }
 
 /**
@@ -59,7 +61,7 @@ export async function runOne(
   for (const [what, v] of [["config", config], ["task", task.name]] as const) {
     if (badName(v)) throw new Error(`bench ${what} name ${JSON.stringify(v)} may not contain "/", "\\" or ".."`);
   }
-  const result: BenchResult = { config, task: task.name, repeat, exitCode: 1, passed: false, rounds: 0, seconds: 0, listUsd: null, cashUsd: null, unpriced: [], helperCalls: 0, runId: "" };
+  const result: BenchResult = { config, task: task.name, repeat, exitCode: 1, passed: false, rounds: 0, seconds: 0, listUsd: null, cashUsd: null, unpriced: [], helperCalls: 0, escalations: 0, runId: "" };
   const started = Date.now();
   const cleanupErrors: string[] = [];
   try {
@@ -103,6 +105,7 @@ export async function runOne(
             result.cashUsd = stats.cost.cashUsd;
             result.unpriced = stats.cost.unpriced;
             result.helperCalls = stats.helperCalls;
+            result.escalations = stats.escalations;
           }
         }
         if (opts.signal?.aborted) return;

@@ -27,13 +27,13 @@ function lowered(table: Record<string, ModelPrice>): Map<string, ModelPrice> {
   return m;
 }
 
-/** The price for a model id, compared in lower case on both sides: the full id first, then the part after the last "/". Overrides win over the table. */
-export function findPrice(model: string, overrides: Record<string, ModelPrice>): ModelPrice | null {
+/** The price for a model id, compared in lower case on both sides: the full id first, then the part after the last "/". Overrides win over the table; with `shipped` false only the overrides are read. */
+export function findPrice(model: string, overrides: Record<string, ModelPrice>, shipped = true): ModelPrice | null {
   const full = model.toLowerCase();
   const own = lowered(overrides);
-  const shipped = lowered(PRICES.models);
+  const table = shipped ? lowered(PRICES.models) : new Map<string, ModelPrice>();
   for (const id of [full, tailOf(full)]) {
-    const hit = own.get(id) ?? shipped.get(id);
+    const hit = own.get(id) ?? table.get(id);
     if (hit) return hit;
   }
   return null;

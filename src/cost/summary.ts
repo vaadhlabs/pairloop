@@ -8,7 +8,7 @@ export type RunCost = {
   listUsd: number | null;
   cashUsd: number | null;
   byRole: Record<string, number>;
-  /** `"<role> (<agent>)"`, once each, for calls that couldn't be priced. They add nothing to the sums. */
+  /** `"<role> (<model>)"` (the agent when no model is known), once each, for calls that couldn't be priced. They add nothing to the sums. */
   unpriced: string[];
   calls: number;
 };
@@ -32,7 +32,7 @@ export function summarizeCost(entries: readonly LogEntry[]): RunCost {
     if (!COUNTED.has(e.role)) continue;
     calls++;
     if (e.priced === "unpriced") {
-      const name = `${e.role} (${e.agent})`;
+      const name = `${e.role} (${e.model ?? e.agent})`;
       if (!unpriced.includes(name)) unpriced.push(name);
       continue;
     }
@@ -80,6 +80,13 @@ export async function readRunLog(runDir: string): Promise<LogEntry[]> {
     }
   }
   return out;
+}
+
+const FINAL = new Set(["accepted", "stopped", "error", "applied", "discarded"]);
+
+/** The cost saved in status.json, only for a run that ended in a final state; a running or interrupted run's saved figure may predate calls the log has. */
+export function recordedCost(s: { state: string; cost?: RunCost }): RunCost | undefined {
+  return FINAL.has(s.state) ? s.cost : undefined;
 }
 
 /** The cost a finished run recorded, else what its log adds up to (a run from before the cost line has none). */

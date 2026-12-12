@@ -1,5 +1,5 @@
-import { tmpdir } from "node:os";
-import { rm, mkdir, readFile, readdir, appendFile, writeFile, unlink, rmdir, realpath, copyFile, stat, lstat, utimes } from "node:fs/promises";
+import { tmpdir, userInfo } from "node:os";
+import { rm, mkdir, readFile, readdir, appendFile, writeFile, unlink, rmdir, realpath, copyFile, stat, lstat, utimes, chmod } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
 import { basename, join, resolve, dirname, relative, isAbsolute, sep } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -574,9 +574,36 @@ export async function addWorktree(root: string, input: string, opts: { removeOnE
 
 const CLONE_MARKER = ".pairloop-bench-clone";
 
-/** Where hidden-task clones live: outside the repository, so `git -C ..` from inside a clone never reaches it. */
-async function cloneRoot(): Promise<string> {
-  return join(await realpath(tmpdir()), "pairloop-bench");
+/** The per-user folder name for hidden-task clones: the uid, or the user name where there is no uid (Windows). */
+export function cloneRootName(): string {
+  const u = userInfo();
+  const who = u.uid >= 0 ? String(u.uid) : u.username.replace(/[^A-Za-z0-9._-]/g, "_");
+  return `pairloop-bench-${who}`;
+}
+
+/**
+ * Where hidden-task clones live: outside the repository, so `git -C ..` from inside a clone never reaches it, and in a
+ * folder of this user's own (`<tmp>/pairloop-bench-<uid>`, mode 0700), so on a shared /tmp no one else can read the clones
+ * or swap the folder for their own. An existing folder must be a real directory (not a symlink) owned by this user.
+ * With `create` false a missing folder gives null instead of being made.
+ */
+async function cloneRoot(create: true): Promise<string>;
+async function cloneRoot(create: false): Promise<string | null>;
+async function cloneRoot(create: boolean): Promise<string | null> {
+  const dir = join(await realpath(tmpdir()), cloneRootName());
+  if (create) await mkdir(dir, { recursive: true, mode: 0o700 });
+  let st;
+  try {
+    st = await lstat(dir);
+  } catch (e) {
+    if (!create && (e as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw e;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`refusing to use ${dir} for bench clones: it is not a plain directory`);
+  const uid = userInfo().uid;
+  if (uid >= 0 && st.uid !== uid) throw new Error(`refusing to use ${dir} for bench clones: it belongs to another user`);
+  if (uid >= 0 && (st.mode & 0o077) !== 0) await chmod(dir, 0o700);
+  return dir;
 }
 
 /** What the marker holds: a hash, never the path, so a shell in the clone can't read the repository's location from it. */
@@ -587,12 +614,12 @@ const liveClones = new Map<string, string>();
 const liveBenchRefs = new Map<string, string>();
 
 /**
- * True when `path` is `<tmp>/pairloop-bench/<bench id>/<name>` and the bench folder's marker names `root`'s repository.
+ * True when `path` is `<tmp>/pairloop-bench-<uid>/<bench id>/<name>` and the bench folder's marker names `root`'s repository.
  * Only such folders are ever deleted.
  */
 function ownedClone(path: string, repoTop: string): boolean {
   const parent = dirname(path);
-  if (dirname(parent) !== join(realpathSync(tmpdir()), "pairloop-bench") || basename(path) === "" || basename(path).includes("..")) return false;
+  if (dirname(parent) !== join(realpathSync(tmpdir()), cloneRootName()) || basename(path) === "" || basename(path).includes("..")) return false;
   try {
     return readFileSync(join(parent, CLONE_MARKER), "utf8").trim() === repoHash(repoTop);
   } catch {
@@ -603,7 +630,7 @@ function ownedClone(path: string, repoTop: string): boolean {
 /**
  * Makes a standalone clone of `commit` for the bench task whose worktree would have been `input`
  * (`.pairloop/bench/<bench id>/wt-<n>`). The clone holds `commit` and its history and nothing else: no later commits,
- * no other branches, no remote. It lives outside the repository, at `<tmp>/pairloop-bench/<bench id>/wt-<n>`, next to
+ * no other branches, no remote. It lives outside the repository, at `<tmp>/pairloop-bench-<uid>/<bench id>/wt-<n>` (a 0700 folder of this user's), next to
  * a marker file holding a hash of the repository's path, so a shell run inside it can't walk up to the repo's own history.
  * A bundle cut from a temporary ref carries the history. HEAD is detached at `commit`; the clone has the source
  * repo's `user.name`/`user.email` (or pairloop's own identity when the repo sets none) and ignores `.pairloop`.
@@ -614,10 +641,10 @@ export async function addBundleClone(root: string, input: string, commit: string
   const id = basename(dirname(input));
   const name = basename(input);
   if (!/^wt-\d+$/.test(name) || id === "" || id.includes("..") || id === ".") throw new Error(`refusing to make a bench clone for ${input}`);
-  const folder = join(await cloneRoot(), id);
+  const folder = join(await cloneRoot(true), id);
   const path = join(folder, name);
   const bundle = `${path}.bundle`;
-  await mkdir(folder, { recursive: true });
+  await mkdir(folder, { recursive: true, mode: 0o700 });
   await writeFile(join(folder, CLONE_MARKER), `${repoHash(top)}\n`);
   const ref = `refs/${NAME}/bench/${randomBytes(8).toString("hex")}`;
   liveClones.set(path, top);
@@ -814,13 +841,13 @@ export async function sweepBenchWorktrees(root: string): Promise<number> {
 }
 
 /**
- * What a killed bench leaves besides registered worktrees: clones under `<tmp>/pairloop-bench/<bench id>/` whose marker
+ * What a killed bench leaves besides registered worktrees: clones under `<tmp>/pairloop-bench-<uid>/<bench id>/` whose marker
  * names this repository, and temporary bundle refs. Folders without this repository's marker are never touched.
  */
 async function sweepBundleClones(top: string): Promise<void> {
-  const base = await cloneRoot();
-  for (const id of await readdir(base).catch(() => [])) {
-    const dir = join(base, id);
+  const base = await cloneRoot(false);
+  for (const id of base ? await readdir(base).catch(() => []) : []) {
+    const dir = join(base!, id);
     const marked = await readFile(join(dir, CLONE_MARKER), "utf8").then((t) => t.trim() === repoHash(top), () => false);
     if (marked) await rm(dir, { recursive: true, force: true }).catch(() => {});
   }

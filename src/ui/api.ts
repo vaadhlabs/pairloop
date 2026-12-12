@@ -15,7 +15,7 @@ import { openTerminal, type TerminalOpener } from "./terminal.js";
 import { RULE_NAMES, STARTER_RULES } from "../rules/templates.js";
 import { LevelRefused, readLevel, workspaceLevels, writeLevelRule, type Level } from "../rules/levels.js";
 import { addQueued, headline, listQueued, queueLabel, removeQueued } from "../queue/store.js";
-import { summarizeCost, type RunCost } from "../cost/summary.js";
+import { recordedCost, summarizeCost, type RunCost } from "../cost/summary.js";
 import { LockError, lockHeld, readStatus, RUN_ID, type LogEntry, type Status } from "../run/store.js";
 import { currentBranch, diffStatSince, hasRef, isClean } from "../git/git.js";
 import { writeAtomic } from "../util/fs.js";
@@ -255,7 +255,7 @@ async function runList(state: string): Promise<RunSummary[]> {
       const s = await readStatus(dir);
       out.push({
         id, state: s.state, round: s.round, verdict: s.verdicts.at(-1) ?? null, started_at: s.started_at, worktree: s.worktree ?? null,
-        ...(s.members ? { members: s.members.map((m) => m.name) } : {}), ...(await runTiming(dir, s.started_at, s.updated_at, s.state === "running" ? undefined : s.cost)),
+        ...(s.members ? { members: s.members.map((m) => m.name) } : {}), ...(await runTiming(dir, s.started_at, s.updated_at, recordedCost(s))),
       });
     } catch {
       /* a run directory without a readable status is not listed */

@@ -21,17 +21,26 @@ export function costOfCall(a: {
 }): CallCost {
   let listUsd: number | null = null;
   let source: CallCost["source"] = "unpriced";
+  const u = a.usage;
+  const counted = !!u && (u.input !== null || u.cacheWrite !== null || u.cacheRead !== null || u.output !== null);
+  const price = (own: boolean) => (a.model ? findPrice(a.model, a.overrides, !own) : null);
+  const mine = price(true);
   if (typeof a.toolCostUsd === "number") {
     listUsd = a.toolCostUsd;
     source = "tool";
+  } else if (mine) {
+    // the user's own `prices:` entry beats the local rule (a local proxy can front a paid API); with no usage it is unpriced, not free
+    if (counted) {
+      listUsd = priceUsage(u!, mine);
+      source = "table";
+    }
   } else if (a.endpoint && isLocalEndpoint(a.endpoint)) {
     listUsd = 0;
     source = "local";
   } else {
-    const price = a.model ? findPrice(a.model, a.overrides) : null;
-    const u = a.usage;
-    if (price && u && (u.input !== null || u.cacheWrite !== null || u.cacheRead !== null || u.output !== null)) {
-      listUsd = priceUsage(u, price);
+    const shipped = price(false);
+    if (shipped && counted) {
+      listUsd = priceUsage(u!, shipped);
       source = "table";
     }
   }

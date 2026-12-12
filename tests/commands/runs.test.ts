@@ -87,6 +87,18 @@ describe("runs", () => {
     ]);
   });
 
+  it("runs: an interrupted or running run reads its log, not the cost an earlier stop saved; a final state trusts the saved cost", async () => {
+    state = await mkdtemp(join(tmpdir(), "pairloop-runs-"));
+    const stale = { listUsd: 1, cashUsd: 0, byRole: { planner: 1 }, unpriced: [], calls: 1 };
+    const call = (c: number) => JSON.stringify({ role: "reviewer", agent: "x", step: "review", started: "t", ended: "t", exit: 0, cost_usd: c });
+    await run("20261211-110000-aaaa", { minutesAgo: 60, prompt: "cut off", state: "interrupted", cost: stale, log: [call(1), call(2)] });
+    await run("20261211-111000-bbbb", { minutesAgo: 50, prompt: "done", state: "stopped", cost: stale, log: [call(1), call(2)] });
+    expect(await runsText(state, { now: NOW })).toEqual([
+      "20261211-111000-bbbb  stopped      50m ago  in place    $1.00  done",
+      "20261211-110000-aaaa  interrupted   1h ago  in place    $3.00  cut off",
+    ]);
+  });
+
   it("runs: a run under a cent shows four decimals, not $0.00", async () => {
     state = await mkdtemp(join(tmpdir(), "pairloop-runs-"));
     await run("20261211-110000-aaaa", { minutesAgo: 60, prompt: "cheap", cost: { listUsd: 0.0042, cashUsd: 0, byRole: {}, unpriced: [], calls: 1 } });
