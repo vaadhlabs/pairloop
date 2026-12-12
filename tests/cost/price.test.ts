@@ -34,6 +34,11 @@ describe("prices", () => {
   test("config prices override the table", () => {
     expect(findPrice("glm-5.3", { "glm-5.3": { input: 1, cacheWrite: 1, cacheRead: 0.1, output: 2 } })!.output).toBe(2);
   });
+  test("override keys are compared in lower case, whole or by the part after the last slash", () => {
+    const o = { "Z-AI/GLM-5.3": { input: 1, cacheWrite: 1, cacheRead: 0.1, output: 7 } };
+    expect(findPrice("glm-5.3", o)!.output).toBe(7);
+    expect(findPrice("z-ai/glm-5.3", o)!.output).toBe(7);
+  });
   test("an unknown id has no price, and null counts are 0", () => {
     expect(findPrice("nope", {})).toBeNull();
     expect(priceUsage(u(null, null, 1_000_000, null), PRICES.models["claude-opus-5-5"])).toBeCloseTo(0.2);

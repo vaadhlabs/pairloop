@@ -14,12 +14,26 @@ export const PRICES: { date: string; models: Record<string, ModelPrice> } = {
   },
 };
 
-/** The price for a model id: the full id first, then the part after the last "/". Overrides win over the table. */
+const tailOf = (id: string): string => id.slice(id.lastIndexOf("/") + 1);
+
+/** Keys in lower case, each also under the part after its last "/"; a full key beats another key's tail. */
+function lowered(table: Record<string, ModelPrice>): Map<string, ModelPrice> {
+  const m = new Map<string, ModelPrice>();
+  for (const [k, v] of Object.entries(table)) m.set(k.toLowerCase(), v);
+  for (const [k, v] of Object.entries(table)) {
+    const t = tailOf(k.toLowerCase());
+    if (!m.has(t)) m.set(t, v);
+  }
+  return m;
+}
+
+/** The price for a model id, compared in lower case on both sides: the full id first, then the part after the last "/". Overrides win over the table. */
 export function findPrice(model: string, overrides: Record<string, ModelPrice>): ModelPrice | null {
   const full = model.toLowerCase();
-  const tail = full.slice(full.lastIndexOf("/") + 1);
-  for (const id of [full, tail]) {
-    const hit = Object.hasOwn(overrides, id) ? overrides[id] : Object.hasOwn(PRICES.models, id) ? PRICES.models[id] : undefined;
+  const own = lowered(overrides);
+  const shipped = lowered(PRICES.models);
+  for (const id of [full, tailOf(full)]) {
+    const hit = own.get(id) ?? shipped.get(id);
     if (hit) return hit;
   }
   return null;
