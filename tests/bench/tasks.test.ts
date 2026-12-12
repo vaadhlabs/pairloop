@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { loadTasks } from "../../src/bench/tasks.js";
+import { execa } from "execa";
+import { loadTasks, resolveTaskRefs } from "../../src/bench/tasks.js";
 
 let dir: string;
 beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), "bench-tasks-")); });
@@ -31,5 +32,38 @@ describe("bench tasks", () => {
   it("tasks: a missing prompt names the folder", async () => {
     await task("d-bad", "check: true\n");
     await expect(loadTasks(dir)).rejects.toThrow(/d-bad.*prompt/);
+  });
+
+  it("tasks: reads base and hidden, and rejects a hidden path that leaves the repository", async () => {
+    await task("a", "prompt: p\ncheck: c\nbase: abc123\nhidden:\n  from: def456\n  paths: [test/a.test.js]\n");
+    const [t] = await loadTasks(dir);
+    expect(t).toMatchObject({ base: "abc123", hidden: { from: "def456", paths: ["test/a.test.js"] } });
+    for (const bad of ["../x.js", "/etc/passwd", "a/../../x"]) {
+      await task("a", `prompt: p\ncheck: c\nhidden:\n  from: def456\n  paths: [${JSON.stringify(bad)}]\n`).catch(() => {});
+      await writeFile(join(dir, "a", "task.yaml"), `prompt: p\ncheck: c\nhidden:\n  from: def456\n  paths: [${JSON.stringify(bad)}]\n`);
+      await expect(loadTasks(dir)).rejects.toThrow("task a: hidden paths must be inside the repository");
+    }
+  });
+
+  it("tasks: resolveTaskRefs makes full ids and names what is missing", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bench-refs-"));
+    try {
+      const g = (...a: string[]) => execa("git", a, { cwd: root });
+      await g("init", "-q", "-b", "main");
+      await g("config", "user.name", "t");
+      await g("config", "user.email", "t@example.com");
+      await writeFile(join(root, "x.js"), "x");
+      await g("add", "-A");
+      await g("commit", "-q", "-m", "one");
+      const full = (await g("rev-parse", "HEAD")).stdout;
+      const base = { name: "t1", dir: "", prompt: "p", check: "c", timeout_s: 1 };
+      const [ok] = await resolveTaskRefs(root, [{ ...base, base: "main", hidden: { from: "HEAD", paths: ["x.js"] } }]);
+      expect(ok).toMatchObject({ base: full, hidden: { from: full, paths: ["x.js"] } });
+      await expect(resolveTaskRefs(root, [{ ...base, base: "nope" }])).rejects.toThrow('task t1: base "nope" is not a commit in this repository');
+      await expect(resolveTaskRefs(root, [{ ...base, hidden: { from: "nope", paths: ["x.js"] } }])).rejects.toThrow('task t1: hidden.from "nope" is not a commit in this repository');
+      await expect(resolveTaskRefs(root, [{ ...base, hidden: { from: "HEAD", paths: ["y.js"] } }])).rejects.toThrow(`task t1: hidden path "y.js" does not exist at ${full.slice(0, 7)}`);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

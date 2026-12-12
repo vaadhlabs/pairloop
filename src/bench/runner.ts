@@ -6,7 +6,7 @@ import { readRunLog, summarizeCost } from "../cost/summary.js";
 import { RUN_ID } from "../run/store.js";
 import { runShell } from "../steps/tests.js";
 import type { BenchTask } from "./tasks.js";
-import { withWorktree } from "./worktree.js";
+import { revealHidden, withTaskTree } from "./worktree.js";
 
 export type BenchResult = {
   config: string;
@@ -35,7 +35,7 @@ async function runLogStats(runDir: string): Promise<{ cost: number | null; helpe
 }
 
 /**
- * One config x task x repeat: loop, then the task's check, in a throwaway worktree. `benchDir` is
+ * One config x task x repeat: loop, then the task's check, in a throwaway tree (a worktree, or a clone when the task hides files). `benchDir` is
  * `<root>/.pairloop/bench/<bench-id>`; the run folder is kept under `<benchDir>/runs/` after the worktree is gone.
  */
 export async function runOne(
@@ -54,9 +54,10 @@ export async function runOne(
   const started = Date.now();
   const cleanupErrors: string[] = [];
   try {
-    await withWorktree(
+    await withTaskTree(
       root,
       join(benchDir, `wt-${++counter}`),
+      task,
       async (wt) => {
         await mkdir(join(wt, DIR), { recursive: true });
         await copyFile(configPath, join(wt, DIR, "config.yaml"));
@@ -84,6 +85,8 @@ export async function runOne(
           }
         }
         if (opts.signal?.aborted) return;
+        // the run's own diff is captured here, before the hidden files go in
+        if (task.hidden) await revealHidden(root, wt, task.hidden);
         const check = await runShell(task.check, { cwd: wt, timeoutMs: task.timeout_s * 1000, ...(opts.signal ? { signal: opts.signal } : {}) });
         result.passed = check.exitCode === 0 && !check.timedOut;
         if (check.timedOut) result.error = [result.error, `check timed out after ${task.timeout_s}s`].filter(Boolean).join("; ");

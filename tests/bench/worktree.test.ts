@@ -1,13 +1,15 @@
 import { existsSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { execa } from "execa";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { withWorktree } from "../../src/bench/worktree.js";
+import { revealHidden, withTaskTree } from "../../src/bench/worktree.js";
+import type { BenchTask } from "../../src/bench/tasks.js";
 import { makeRepo } from "../helpers/repo.js";
 
 let repo: Awaited<ReturnType<typeof makeRepo>>;
 let wt: string;
+const plain: BenchTask = { name: "t1", dir: "", prompt: "p", check: "true", timeout_s: 30 };
 const list = async () => (await execa("git", ["worktree", "list", "--porcelain"], { cwd: repo.root })).stdout;
 beforeEach(async () => {
   repo = await makeRepo();
@@ -19,7 +21,7 @@ afterEach(() => repo.cleanup());
 
 describe("bench worktree", () => {
   it("worktree: removed after success", async () => {
-    const seen = await withWorktree(repo.root, wt, async (p) => {
+    const seen = await withTaskTree(repo.root, wt, plain, async (p) => {
       expect(existsSync(join(p, "README.md"))).toBe(true);
       expect(existsSync(join(p, ".pairloop", "rules", "r.md"))).toBe(true);
       expect(await list()).toContain(p);
@@ -31,14 +33,14 @@ describe("bench worktree", () => {
   });
 
   it("worktree: removed after a throw", async () => {
-    await expect(withWorktree(repo.root, wt, async () => { throw new Error("boom"); })).rejects.toThrow("boom");
+    await expect(withTaskTree(repo.root, wt, plain, async () => { throw new Error("boom"); })).rejects.toThrow("boom");
     expect(existsSync(wt)).toBe(false);
     expect(await list()).not.toContain("wt-1");
   });
 
   it("worktree: removed when the callback is aborted", async () => {
     const ac = new AbortController();
-    const p = withWorktree(repo.root, wt, (path) => new Promise<void>((_, rej) => {
+    const p = withTaskTree(repo.root, wt, plain, (path) => new Promise<void>((_, rej) => {
       writeFile(join(path, "dirty.txt"), "x").then(() => ac.abort());
       ac.signal.addEventListener("abort", () => rej(new Error("aborted")));
     }));
@@ -51,7 +53,7 @@ describe("bench worktree", () => {
 describe("bench worktree removal failure", () => {
   it("worktree: a refused removal still leaves no registration behind", async () => {
     await expect(
-      withWorktree(repo.root, wt, async (p) => { await execa("git", ["worktree", "lock", p], { cwd: repo.root }); }),
+      withTaskTree(repo.root, wt, plain, async (p) => { await execa("git", ["worktree", "lock", p], { cwd: repo.root }); }),
     ).rejects.toThrow();
     expect(existsSync(wt)).toBe(false);
     expect(await list()).not.toContain("wt-1");
@@ -117,7 +119,7 @@ describe("bench never touches the user's own worktrees", () => {
 
   it("worktree: a missing user worktree stays listed after a bench run", async () => {
     const stray = await strayWorktree();
-    await withWorktree(repo.root, wt, async () => "ok");
+    await withTaskTree(repo.root, wt, plain, async () => "ok");
     expect(await list()).toContain(stray);
   });
 
@@ -185,5 +187,92 @@ describe("bench worktree registration matching", () => {
     } finally {
       await rm(holder, { recursive: true, force: true });
     }
+  });
+});
+
+describe("bench task trees", () => {
+  const git = async (...a: string[]) => (await execa("git", a, { cwd: repo.root })).stdout.trim();
+  // c1: a.txt = 1; c2: a.txt = 2 plus test/a.test.js
+  async function twoCommits() {
+    await writeFile(join(repo.root, "a.txt"), "1");
+    await git("add", "-A");
+    await git("commit", "-q", "-m", "c1");
+    const c1 = await git("rev-parse", "HEAD");
+    await writeFile(join(repo.root, "a.txt"), "2");
+    await mkdir(join(repo.root, "test"), { recursive: true });
+    await writeFile(join(repo.root, "test", "a.test.js"), "hidden body");
+    await git("add", "-A");
+    await git("commit", "-q", "-m", "c2");
+    return { c1, c2: await git("rev-parse", "HEAD") };
+  }
+
+  it("a task can start from an older commit", async () => {
+    const { c1 } = await twoCommits();
+    const task: BenchTask = { ...plain, base: c1 };
+    await withTaskTree(repo.root, wt, task, async (tree) => {
+      expect(await readFile(join(tree, "a.txt"), "utf8")).toBe("1");
+      expect(existsSync(join(tree, ".pairloop", "rules", "r.md"))).toBe(true);
+    });
+    expect(existsSync(wt)).toBe(false);
+    expect(await list()).not.toContain("wt-1");
+  });
+
+  it("a task with hidden files runs in a clone that can't see later commits", async () => {
+    const { c1, c2 } = await twoCommits();
+    const task: BenchTask = { ...plain, base: c1, hidden: { from: c2, paths: ["test/a.test.js"] } };
+    await withTaskTree(repo.root, wt, task, async (tree) => {
+      const tg = (...a: string[]) => execa("git", a, { cwd: tree, reject: false });
+      expect((await tg("cat-file", "-e", c2)).exitCode).not.toBe(0);
+      expect((await tg("cat-file", "-e", c1)).exitCode).toBe(0);
+      expect((await tg("log", "--all", "--format=%H")).stdout.trim().split("\n")).not.toContain(c2);
+      expect((await tg("remote")).stdout).toBe("");
+      expect((await tg("for-each-ref")).stdout).toBe("");
+      expect((await tg("rev-parse", "HEAD")).stdout).toBe(c1);
+      expect((await tg("status", "--porcelain")).stdout).toBe("");
+      expect((await tg("config", "user.name")).stdout).toBe("Pairloop Test");
+      expect(existsSync(join(tree, "test", "a.test.js"))).toBe(false);
+      expect(await readFile(join(tree, "a.txt"), "utf8")).toBe("1");
+      expect(existsSync(join(tree, ".pairloop", "rules", "r.md"))).toBe(true);
+    });
+    expect(existsSync(wt)).toBe(false);
+    expect(existsSync(`${wt}.bundle`)).toBe(false);
+    expect(await git("for-each-ref", "refs/pairloop")).toBe("");
+  });
+
+  it("the clone is removed when the callback throws", async () => {
+    const { c1, c2 } = await twoCommits();
+    const task: BenchTask = { ...plain, base: c1, hidden: { from: c2, paths: ["a.txt"] } };
+    await expect(withTaskTree(repo.root, wt, task, async () => { throw new Error("boom"); })).rejects.toThrow("boom");
+    expect(existsSync(wt)).toBe(false);
+  });
+
+  it("a leftover clone folder is removed by the start-up sweep and no worktree is counted", async () => {
+    const { c1, c2 } = await twoCommits();
+    const { sweepBenchWorktrees } = await import("../../src/git/git.js");
+    const task: BenchTask = { ...plain, base: c1, hidden: { from: c2, paths: ["a.txt"] } };
+    await expect(withTaskTree(repo.root, wt, task, async (tree) => {
+      // as if the process had been killed here: keep the folder by copying it back after clean-up
+      await execa("cp", ["-R", tree, `${tree}-keep`]);
+      throw new Error("x");
+    })).rejects.toThrow("x");
+    await execa("mv", [`${wt}-keep`, wt]);
+    expect(existsSync(join(wt, ".git"))).toBe(true);
+    expect(await sweepBenchWorktrees(repo.root)).toBe(0);
+    expect(existsSync(wt)).toBe(false);
+  });
+
+  it("revealHidden writes the hidden files from their commit", async () => {
+    const { c1, c2 } = await twoCommits();
+    const task: BenchTask = { ...plain, base: c1, hidden: { from: c2, paths: ["test/a.test.js", "a.txt"] } };
+    await withTaskTree(repo.root, wt, task, async (tree) => {
+      await revealHidden(repo.root, tree, task.hidden!);
+      expect(await readFile(join(tree, "test", "a.test.js"), "utf8")).toBe("hidden body");
+      expect(await readFile(join(tree, "a.txt"), "utf8")).toBe("2");
+    });
+  });
+
+  it("revealHidden refuses a path that leaves the tree", async () => {
+    const { c2 } = await twoCommits();
+    await expect(revealHidden(repo.root, wt, { from: c2, paths: ["../x"] })).rejects.toThrow(/not inside/);
   });
 });

@@ -10,7 +10,7 @@ pairloop bench examples/bench --config cheap.yaml --config strong.yaml --repeat 
 
 For every task, config and repeat, pairloop makes a throwaway git worktree of the last commit under `.pairloop/bench/<bench-id>/wt-<n>`, writes the config there as `.pairloop/config.yaml` (your rules are copied in), runs the loop on the task's prompt, runs the task's check, records the result and removes the worktree. Runs go one at a time, and the repository lock is held for the whole bench, so a run or another bench can't start meanwhile.
 
-Bench tests the last commit. Uncommitted changes are not included, and pairloop says so before it starts. If a config has `git.require_clean` on (the default) and your tree has uncommitted changes, bench refuses, as a run does. Your working tree, index and branches are never touched, and `.pairloop/bench/` is added to `.git/info/exclude` so its output stays out of `git status`.
+Bench tests the last commit unless a task names its own `base` (see below). Uncommitted changes are not included, and pairloop says so before it starts. If a config has `git.require_clean` on (the default) and your tree has uncommitted changes, bench refuses, as a run does. Your working tree, index and branches are never touched, and `.pairloop/bench/` is added to `.git/info/exclude` so its output stays out of `git status`.
 
 The worktree is checked out from HEAD only. Anything git ignores or doesn't track is not in it: `.env` files, `node_modules`, `.venv`, build output, generated files. A task's `check`, and the project's `tests.command` in each config, must install or build whatever they need first, or every run fails the same way under every config and the report blames the configs. For a Node project:
 
@@ -38,6 +38,34 @@ timeout_s: 300
 - `timeout_s` is optional (default 900) and limits the check.
 
 `examples/bench/` has two tiny tasks to start from.
+
+### Starting from a past commit
+
+A task can start from an older commit instead of HEAD, and can keep back the files that judge it:
+
+```yaml
+prompt: |
+  Make parseDuration accept "1h30m".
+check: npm ci && npm test
+base: 3f9c2ab
+hidden:
+  from: 8d41e07
+  paths:
+    - test/duration.test.js
+```
+
+- `base` is a commit, tag or branch. The run starts from that commit. It is optional; without it the run starts from HEAD.
+- `hidden.from` is the commit that holds the files to hold back, usually the one that fixed the problem. `hidden.paths` lists them, relative to the repository root. Paths may not be absolute or contain `..`, and each must be a file at `hidden.from`.
+
+The hidden files are not in the tree while the loop runs. After the loop finishes and before the check, pairloop writes them into the tree exactly as they are at `hidden.from`, so the check can run them. A task with `base` alone and no `hidden` is only a worktree of that commit.
+
+pairloop looks up every `base` and `hidden.from` before it takes the lock or makes anything. A name that isn't a commit, or a hidden path missing at `hidden.from`, stops bench with a message naming the task.
+
+#### Why hidden files mean a cut-down clone
+
+The agent can run git, and the fixing commit is in the repository's history. A worktree shares that history, so `git log --all` or `git show` would hand the agent the answer. A task with `hidden` therefore runs in a separate clone made from a bundle of `base` and its ancestors only. The clone has no later commits, no other branches and no remote. It lives at `.pairloop/bench/<bench-id>/wt-<n>` like a worktree, copies your `.pairloop/rules/`, uses your `user.name` and `user.email` (or pairloop's own when you have none), and is deleted when the run ends, including when the loop fails. A clone left by a killed bench is deleted at the start of the next one.
+
+Tasks that name a real project's history often come from private code. Keep such task sets outside the public repository and pass their folder to `pairloop bench`.
 
 ## Reading the report
 

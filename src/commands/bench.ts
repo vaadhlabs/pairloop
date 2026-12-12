@@ -4,7 +4,7 @@ import { basename, extname, join, resolve } from "node:path";
 import { parse } from "yaml";
 import { renderReport, summarize } from "../bench/report.js";
 import { badName, runOne, type BenchResult } from "../bench/runner.js";
-import { loadTasks } from "../bench/tasks.js";
+import { loadTasks, resolveTaskRefs } from "../bench/tasks.js";
 import { ConfigError } from "../config/load.js";
 import { configSchema } from "../config/schema.js";
 import { DIR } from "../constants.js";
@@ -54,19 +54,23 @@ export async function benchCommand(root: string, tasksDir: string, opts: BenchOp
     const dup = names.find((n, i) => names.indexOf(n) !== i);
     if (dup) throw new UserError(`two configs are both named "${dup}"; a config is named after its file without the extension, so rename one`);
     const cleanNeeded = (await Promise.all(files.map(requiresClean))).some(Boolean);
-    const tasks = await loadTasks(resolve(tasksDir)).catch((e: NodeJS.ErrnoException) => {
+    const loaded = await loadTasks(resolve(tasksDir)).catch((e: NodeJS.ErrnoException) => {
       if (e.code === "ENOENT") throw new UserError(`no such tasks folder: ${tasksDir}`);
       throw e;
     });
-    if (tasks.length === 0) throw new UserError(`no tasks in ${tasksDir}: each task is a folder with a task.yaml`);
+    if (loaded.length === 0) throw new UserError(`no tasks in ${tasksDir}: each task is a folder with a task.yaml`);
 
     const head = await headCommit(root);
     if (!head) throw new UserError("bench needs a commit to test; make one first");
-    console.log(`Bench tests the last commit (HEAD ${head.slice(0, 7)}); uncommitted changes are not included.`);
+    console.log(`Bench tests the last commit (HEAD ${head.slice(0, 7)}) unless a task names its own base; uncommitted changes are not included.`);
     const changed = cleanNeeded ? await uncommittedChanges(root) : [];
     if (changed.length) {
       throw new UserError(`the working tree has uncommitted changes (${listChanges(changed)}); commit or stash them, or set git.require_clean to false in the configs`);
     }
+
+    const tasks = await resolveTaskRefs(root, loaded).catch((e: Error) => {
+      throw new UserError(e.message);
+    });
 
     const bad = [...names.map((n) => `config ${n}`), ...tasks.map((t) => `task ${t.name}`)].filter((l) => badName(l.slice(l.indexOf(" ") + 1)));
     if (bad.length) throw new UserError(`these names may not contain "/", "\\" or "..": ${bad.map((b) => JSON.stringify(b)).join(", ")}`);

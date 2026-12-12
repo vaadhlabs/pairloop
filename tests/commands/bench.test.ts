@@ -109,7 +109,7 @@ describe("bench command", () => {
     await writeFile(join(root, "dirty.txt"), "y");
     expect(await benchCommand(root, tasksDir, { config: [loose], repeat: 1 }, { agentsFor: agentsFor() })).toBe(0);
     const head = (await git("rev-parse", "--short", "HEAD")).trim();
-    expect(out[0]).toBe(`Bench tests the last commit (HEAD ${head}); uncommitted changes are not included.`);
+    expect(out[0]).toBe(`Bench tests the last commit (HEAD ${head}) unless a task names its own base; uncommitted changes are not included.`);
   });
 
   it("bench: writes results.json after each run", async () => {
@@ -164,6 +164,48 @@ describe("bench command", () => {
     expect(await sweepBenchWorktrees(root)).toBe(1);
     expect(existsSync(wt2)).toBe(false);
     expect((await git("worktree", "list", "--porcelain")).match(/^worktree /gm)).toHaveLength(1);
+  });
+
+  it("bench: a bad ref or a missing hidden path stops before any run, lock or folder", async () => {
+    const cfg = await writeCfg("c.yaml");
+    await mkdir(join(tasksDir, "t1"), { recursive: true });
+    const yaml = (extra: string) => writeFile(join(tasksDir, "t1", "task.yaml"), `prompt: p\ncheck: "true"\n${extra}`);
+    await yaml("base: nope\n");
+    await commitAll();
+    expect(await benchCommand(root, tasksDir, { config: [cfg], repeat: 1 }, { agentsFor: agentsFor() })).toBe(1);
+    expect(out.join("\n")).toContain('task t1: base "nope" is not a commit in this repository');
+    expect(await benchIds()).toEqual([]);
+    expect(existsSync(join(root, ".pairloop", "lock"))).toBe(false);
+
+    out.length = 0;
+    await yaml("hidden:\n  from: HEAD\n  paths: [x.js]\n");
+    await commitAll();
+    const c2 = (await git("rev-parse", "HEAD")).slice(0, 7);
+    expect(await benchCommand(root, tasksDir, { config: [cfg], repeat: 1 }, { agentsFor: agentsFor() })).toBe(1);
+    expect(out.join("\n")).toContain(`task t1: hidden path "x.js" does not exist at ${c2}`);
+    expect(await benchIds()).toEqual([]);
+  });
+
+  it("bench: a task with hidden files runs without them and the check sees them", async () => {
+    const cfg = await writeCfg("c.yaml");
+    await addTask("t1", 'test -f secret.txt && test -f out.txt && test "$(cat secret.txt)" = shh');
+    await commitAll();
+    const base = await git("rev-parse", "HEAD");
+    await writeFile(join(root, "secret.txt"), "shh");
+    await commitAll();
+    await writeFile(
+      join(tasksDir, "t1", "task.yaml"),
+      `prompt: write out.txt\ncheck: 'test -f secret.txt && test -f out.txt && test "$(cat secret.txt)" = shh'\ntimeout_s: 30\nbase: ${base}\nhidden:\n  from: HEAD\n  paths: [secret.txt]\n`,
+    );
+    await commitAll();
+    // the loop runs in the clone without secret.txt; only the check, after the reveal, finds it
+    const impl = [{ write: { "out.txt": "hi" } }];
+    expect(await benchCommand(root, tasksDir, { config: [cfg], repeat: 1 }, { agentsFor: agentsFor(impl) })).toBe(0);
+    const [id] = await benchIds();
+    const saved = JSON.parse(await readFile(join(root, ".pairloop", "bench", id!, "results.json"), "utf8"));
+    expect(saved.results[0]).toMatchObject({ task: "t1", passed: true });
+    expect(existsSync(join(root, ".pairloop", "bench", id!, "wt-1"))).toBe(false);
+    expect(await git("status", "--porcelain")).toBe("");
   });
 
   it("bench: holds the repo lock while it runs", async () => {
