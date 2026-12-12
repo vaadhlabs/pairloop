@@ -57,11 +57,20 @@ describe("bench tasks", () => {
       await g("commit", "-q", "-m", "one");
       const full = (await g("rev-parse", "HEAD")).stdout;
       const base = { name: "t1", dir: "", prompt: "p", check: "c", timeout_s: 1 };
-      const [ok] = await resolveTaskRefs(root, [{ ...base, base: "main", hidden: { from: "HEAD", paths: ["x.js"] } }]);
-      expect(ok).toMatchObject({ base: full, hidden: { from: full, paths: ["x.js"] } });
+      await writeFile(join(root, "y.js"), "y");
+      await g("add", "-A");
+      await g("commit", "-q", "-m", "two");
+      const two = (await g("rev-parse", "HEAD")).stdout;
+      const [ok] = await resolveTaskRefs(root, [{ ...base, base: full, hidden: { from: "main", paths: ["y.js"] } }]);
+      expect(ok).toMatchObject({ base: full, hidden: { from: two, paths: ["y.js"] } });
+      await expect(resolveTaskRefs(root, [{ ...base, hidden: { from: "main", paths: ["y.js"] } }])).rejects.toThrow("task t1: a task with hidden files needs a base");
+      await expect(resolveTaskRefs(root, [{ ...base, base: "main", hidden: { from: full, paths: ["x.js"] } }])).rejects.toThrow(
+        `task t1: hidden.from ${full.slice(0, 7)} is already in base's history, so the agent could read the hidden files; set base to a commit before it`,
+      );
+      await expect(resolveTaskRefs(root, [{ ...base, base: "main", hidden: { from: "main", paths: ["y.js"] } }])).rejects.toThrow(/already in base's history/);
       await expect(resolveTaskRefs(root, [{ ...base, base: "nope" }])).rejects.toThrow('task t1: base "nope" is not a commit in this repository');
-      await expect(resolveTaskRefs(root, [{ ...base, hidden: { from: "nope", paths: ["x.js"] } }])).rejects.toThrow('task t1: hidden.from "nope" is not a commit in this repository');
-      await expect(resolveTaskRefs(root, [{ ...base, hidden: { from: "HEAD", paths: ["y.js"] } }])).rejects.toThrow(`task t1: hidden path "y.js" does not exist at ${full.slice(0, 7)}`);
+      await expect(resolveTaskRefs(root, [{ ...base, base: full, hidden: { from: "nope", paths: ["x.js"] } }])).rejects.toThrow('task t1: hidden.from "nope" is not a commit in this repository');
+      await expect(resolveTaskRefs(root, [{ ...base, base: full, hidden: { from: "HEAD", paths: ["z.js"] } }])).rejects.toThrow(`task t1: hidden path "z.js" does not exist at ${two.slice(0, 7)}`);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

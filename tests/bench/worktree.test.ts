@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { dirname, join, sep } from "node:path";
+import { tmpdir } from "node:os";
 import { execa } from "execa";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { revealHidden, withTaskTree } from "../../src/bench/worktree.js";
@@ -217,10 +218,14 @@ describe("bench task trees", () => {
     expect(await list()).not.toContain("wt-1");
   });
 
-  it("a task with hidden files runs in a clone that can't see later commits", async () => {
+  it("a task with hidden files runs in a clone outside the repo that can't see later commits", async () => {
     const { c1, c2 } = await twoCommits();
     const task: BenchTask = { ...plain, base: c1, hidden: { from: c2, paths: ["test/a.test.js"] } };
+    let where = "";
     await withTaskTree(repo.root, wt, task, async (tree) => {
+      where = tree;
+      expect(tree.startsWith(join(await realpath(tmpdir()), "pairloop-bench", "b1") + sep)).toBe(true);
+      expect(tree.startsWith(repo.root)).toBe(false);
       const tg = (...a: string[]) => execa("git", a, { cwd: tree, reject: false });
       expect((await tg("cat-file", "-e", c2)).exitCode).not.toBe(0);
       expect((await tg("cat-file", "-e", c1)).exitCode).toBe(0);
@@ -233,32 +238,48 @@ describe("bench task trees", () => {
       expect(existsSync(join(tree, "test", "a.test.js"))).toBe(false);
       expect(await readFile(join(tree, "a.txt"), "utf8")).toBe("1");
       expect(existsSync(join(tree, ".pairloop", "rules", "r.md"))).toBe(true);
+      expect(existsSync(wt)).toBe(false);
     });
-    expect(existsSync(wt)).toBe(false);
-    expect(existsSync(`${wt}.bundle`)).toBe(false);
+    expect(existsSync(where)).toBe(false);
+    expect(existsSync(`${where}.bundle`)).toBe(false);
+    expect(existsSync(dirname(where))).toBe(false);
     expect(await git("for-each-ref", "refs/pairloop")).toBe("");
   });
 
   it("the clone is removed when the callback throws", async () => {
     const { c1, c2 } = await twoCommits();
     const task: BenchTask = { ...plain, base: c1, hidden: { from: c2, paths: ["a.txt"] } };
-    await expect(withTaskTree(repo.root, wt, task, async () => { throw new Error("boom"); })).rejects.toThrow("boom");
-    expect(existsSync(wt)).toBe(false);
+    let where = "";
+    await expect(withTaskTree(repo.root, wt, task, async (tree) => { where = tree; throw new Error("boom"); })).rejects.toThrow("boom");
+    expect(existsSync(where)).toBe(false);
   });
 
-  it("a leftover clone folder is removed by the start-up sweep and no worktree is counted", async () => {
-    const { c1, c2 } = await twoCommits();
-    const { sweepBenchWorktrees } = await import("../../src/git/git.js");
-    const task: BenchTask = { ...plain, base: c1, hidden: { from: c2, paths: ["a.txt"] } };
-    await expect(withTaskTree(repo.root, wt, task, async (tree) => {
-      // as if the process had been killed here: keep the folder by copying it back after clean-up
-      await execa("cp", ["-R", tree, `${tree}-keep`]);
-      throw new Error("x");
-    })).rejects.toThrow("x");
-    await execa("mv", [`${wt}-keep`, wt]);
-    expect(existsSync(join(wt, ".git"))).toBe(true);
-    expect(await sweepBenchWorktrees(repo.root)).toBe(0);
-    expect(existsSync(wt)).toBe(false);
+  it("the start-up sweep removes a leftover clone and a leftover bundle ref, and leaves other repos' clones alone", async () => {
+    const { c1 } = await twoCommits();
+    const { addBundleClone, sweepBenchWorktrees } = await import("../../src/git/git.js");
+    const mine = await addBundleClone(repo.root, wt, c1);
+    await git("update-ref", "refs/pairloop/bench/deadbeef", c1);
+    const other = await makeRepo();
+    try {
+      const h = (await execa("git", ["rev-parse", "HEAD"], { cwd: other.root })).stdout.trim();
+      const theirs = await addBundleClone(other.root, join(other.root, ".pairloop", "bench", "b9", "wt-1"), h);
+      expect(await sweepBenchWorktrees(repo.root)).toBe(0);
+      expect(existsSync(mine)).toBe(false);
+      expect(existsSync(theirs)).toBe(true);
+      expect(await git("for-each-ref", "refs/pairloop/bench")).toBe("");
+      const { removeBundleClone } = await import("../../src/git/git.js");
+      await removeBundleClone(other.root, theirs);
+      expect(existsSync(theirs)).toBe(false);
+    } finally {
+      await other.cleanup();
+    }
+  });
+
+  it("removeBundleClone refuses a folder that carries no marker", async () => {
+    const { removeBundleClone } = await import("../../src/git/git.js");
+    await expect(removeBundleClone(repo.root, repo.root)).rejects.toThrow(/not a pairloop bench clone/);
+    await expect(removeBundleClone(repo.root, join(tmpdir(), "pairloop-bench", "x", "wt-1"))).rejects.toThrow(/not a pairloop bench clone/);
+    expect(existsSync(join(repo.root, "README.md"))).toBe(true);
   });
 
   it("revealHidden writes the hidden files from their commit", async () => {

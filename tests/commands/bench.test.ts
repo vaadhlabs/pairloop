@@ -178,7 +178,7 @@ describe("bench command", () => {
     expect(existsSync(join(root, ".pairloop", "lock"))).toBe(false);
 
     out.length = 0;
-    await yaml("hidden:\n  from: HEAD\n  paths: [x.js]\n");
+    await yaml("base: HEAD~1\nhidden:\n  from: HEAD\n  paths: [x.js]\n");
     await commitAll();
     const c2 = (await git("rev-parse", "HEAD")).slice(0, 7);
     expect(await benchCommand(root, tasksDir, { config: [cfg], repeat: 1 }, { agentsFor: agentsFor() })).toBe(1);

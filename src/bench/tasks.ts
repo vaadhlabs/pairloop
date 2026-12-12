@@ -99,8 +99,12 @@ export async function resolveTaskRefs(root: string, tasks: BenchTask[]): Promise
       next.base = id;
     }
     if (t.hidden) {
+      if (t.base === undefined) throw new Error(`task ${t.name}: a task with hidden files needs a base`);
       const from = await commitOf(root, t.hidden.from);
       if (!from) throw new Error(`task ${t.name}: hidden.from "${t.hidden.from}" is not a commit in this repository`);
+      if (await execa("git", ["merge-base", "--is-ancestor", from, next.base!], { cwd: root, reject: false }).then((r) => r.exitCode === 0)) {
+        throw new Error(`task ${t.name}: hidden.from ${from.slice(0, 7)} is already in base's history, so the agent could read the hidden files; set base to a commit before it`);
+      }
       for (const p of t.hidden.paths) {
         const kind = await execa("git", ["cat-file", "-t", `${from}:${p}`], { cwd: root }).then((r) => r.stdout.trim(), () => "");
         if (kind !== "blob") throw new Error(`task ${t.name}: hidden path "${p}" does not exist at ${from.slice(0, 7)}`);

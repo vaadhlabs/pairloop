@@ -55,7 +55,7 @@ hidden:
 ```
 
 - `base` is a commit, tag or branch. The run starts from that commit. It is optional; without it the run starts from HEAD.
-- `hidden.from` is the commit that holds the files to hold back, usually the one that fixed the problem. `hidden.paths` lists them, relative to the repository root. Paths may not be absolute or contain `..`, and each must be a file at `hidden.from`.
+- `hidden.from` is the commit that holds the files to hold back, usually the one that fixed the problem. `hidden.paths` lists them, relative to the repository root. Paths may not be absolute or contain `..`, and each must be a file at `hidden.from`. A task with `hidden` must also have a `base`, and `hidden.from` must not be `base` or one of its ancestors; otherwise the hidden files would be in the history the agent can read, and bench refuses the task.
 
 The hidden files are not in the tree while the loop runs. After the loop finishes and before the check, pairloop writes them into the tree exactly as they are at `hidden.from`, so the check can run them. A task with `base` alone and no `hidden` is only a worktree of that commit.
 
@@ -63,7 +63,11 @@ pairloop looks up every `base` and `hidden.from` before it takes the lock or mak
 
 #### Why hidden files mean a cut-down clone
 
-The agent can run git, and the fixing commit is in the repository's history. A worktree shares that history, so `git log --all` or `git show` would hand the agent the answer. A task with `hidden` therefore runs in a separate clone made from a bundle of `base` and its ancestors only. The clone has no later commits, no other branches and no remote. It lives at `.pairloop/bench/<bench-id>/wt-<n>` like a worktree, copies your `.pairloop/rules/`, uses your `user.name` and `user.email` (or pairloop's own when you have none), and is deleted when the run ends, including when the loop fails. A clone left by a killed bench is deleted at the start of the next one.
+The agent can run git, and the fixing commit is in the repository's history. A worktree shares that history, so `git log --all` or `git show` would hand the agent the answer. A task with `hidden` therefore runs in a separate clone made from a bundle of `base` and its ancestors only. The clone has no later commits, no other branches and no remote.
+
+The clone is made outside your repository, at `<system temp folder>/pairloop-bench/<bench-id>/wt-<n>`, so that `git -C ..` from inside it doesn't reach your repository's own history. The bench folder there holds a `.pairloop-bench-clone` marker naming your repository. pairloop deletes only folders that carry that marker, and removes the clone when the run ends, including when the loop fails. A clone or temporary ref left by a killed bench is deleted at the start of the next one. The clone copies your `.pairloop/rules/` and uses your `user.name` and `user.email` (or pairloop's own when you have none). Tasks without `hidden` still run in a worktree under `.pairloop/bench/`.
+
+This keeps the answer out of git's reach from where the agent runs. Bench is not a sandbox: an agent that knows your repository's absolute path could still read it from disk.
 
 Tasks that name a real project's history often come from private code. Keep such task sets outside the public repository and pass their folder to `pairloop bench`.
 

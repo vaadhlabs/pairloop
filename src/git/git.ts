@@ -1,4 +1,5 @@
-import { rm, mkdir, readFile, readdir, appendFile, unlink, rmdir, realpath, copyFile, stat, lstat, utimes } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { rm, mkdir, readFile, readdir, appendFile, writeFile, unlink, rmdir, realpath, copyFile, stat, lstat, utimes } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { basename, join, resolve, dirname, relative, isAbsolute, sep } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -571,18 +572,53 @@ export async function addWorktree(root: string, input: string, opts: { removeOnE
   hookExit();
 }
 
+const CLONE_MARKER = ".pairloop-bench-clone";
+
+/** Where hidden-task clones live: outside the repository, so `git -C ..` from inside a clone never reaches it. */
+async function cloneRoot(): Promise<string> {
+  return join(await realpath(tmpdir()), "pairloop-bench");
+}
+
+/** Hidden-task clones made by this process, and the temporary refs a bundle is cut from, for the exit-time clean-up. */
+const liveClones = new Map<string, string>();
+const liveBenchRefs = new Map<string, string>();
+
 /**
- * Makes a standalone clone at `path` (inside `.pairloop/bench/`) that holds `commit` and its history and nothing else:
- * no later commits, no other branches, no remote. A bundle cut from a temporary ref carries the history, so the
- * clone can't reach anything the repository has gained since. HEAD is detached at `commit`; the clone has the
- * source repo's `user.name`/`user.email` (or pairloop's own identity when the repo sets none) and ignores `.pairloop`.
+ * True when `path` is `<tmp>/pairloop-bench/<bench id>/<name>` and the bench folder's marker names `root`'s repository.
+ * Only such folders are ever deleted.
  */
-export async function addBundleClone(root: string, input: string, commit: string): Promise<void> {
-  const path = await assertBenchPath(root, input);
-  await mkdir(dirname(path), { recursive: true });
-  const ref = `refs/${NAME}/bench/${randomBytes(8).toString("hex")}`;
+function ownedClone(path: string, repoTop: string): boolean {
+  const parent = dirname(path);
+  if (dirname(parent) !== join(realpathSync(tmpdir()), "pairloop-bench") || basename(path) === "" || basename(path).includes("..")) return false;
+  try {
+    return readFileSync(join(parent, CLONE_MARKER), "utf8").trim() === repoTop;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Makes a standalone clone of `commit` for the bench task whose worktree would have been `input`
+ * (`.pairloop/bench/<bench id>/wt-<n>`). The clone holds `commit` and its history and nothing else: no later commits,
+ * no other branches, no remote. It lives outside the repository, at `<tmp>/pairloop-bench/<bench id>/wt-<n>`, next to
+ * a marker file naming the repository, so a shell run inside it can't walk up to the repo's own history.
+ * A bundle cut from a temporary ref carries the history. HEAD is detached at `commit`; the clone has the source
+ * repo's `user.name`/`user.email` (or pairloop's own identity when the repo sets none) and ignores `.pairloop`.
+ * Returns the clone's path.
+ */
+export async function addBundleClone(root: string, input: string, commit: string): Promise<string> {
+  const top = await realpath((await git(root, ["rev-parse", "--show-toplevel"])).trim());
+  const id = basename(dirname(input));
+  const name = basename(input);
+  if (!/^wt-\d+$/.test(name) || id === "" || id.includes("..") || id === ".") throw new Error(`refusing to make a bench clone for ${input}`);
+  const folder = join(await cloneRoot(), id);
+  const path = join(folder, name);
   const bundle = `${path}.bundle`;
-  live.set(path, root);
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, CLONE_MARKER), `${top}\n`);
+  const ref = `refs/${NAME}/bench/${randomBytes(8).toString("hex")}`;
+  liveClones.set(path, top);
+  liveBenchRefs.set(ref, root);
   hookExit();
   try {
     await git(root, ["update-ref", ref, commit]);
@@ -590,30 +626,35 @@ export async function addBundleClone(root: string, input: string, commit: string
       await git(root, ["bundle", "create", bundle, ref]);
     } finally {
       await git(root, ["update-ref", "-d", ref]).catch(() => {});
+      liveBenchRefs.delete(ref);
     }
     await git(root, ["clone", "--quiet", "--no-checkout", bundle, path]);
     await git(path, ["fetch", "--quiet", "origin", ref]);
     await git(path, ["remote", "remove", "origin"]);
-    const name = (await git(root, ["config", "user.name"]).catch(() => "")).trim() || IDENTITY.GIT_AUTHOR_NAME;
+    const uname = (await git(root, ["config", "user.name"]).catch(() => "")).trim() || IDENTITY.GIT_AUTHOR_NAME;
     const email = (await git(root, ["config", "user.email"]).catch(() => "")).trim() || IDENTITY.GIT_AUTHOR_EMAIL;
-    await git(path, ["config", "user.name", name]);
+    await git(path, ["config", "user.name", uname]);
     await git(path, ["config", "user.email", email]);
     await git(path, ["checkout", "--quiet", "--detach", commit]);
     await ensureExcludes(path);
+    return path;
   } catch (e) {
-    await removeBundleClone(root, input).catch(() => {});
+    await removeBundleClone(root, path).catch(() => {});
     throw e;
   } finally {
     await rm(bundle, { force: true }).catch(() => {});
   }
 }
 
-/** Deletes a clone made by `addBundleClone`. Only paths inside `.pairloop/bench/` are touched. */
-export async function removeBundleClone(root: string, input: string): Promise<void> {
-  const path = await assertBenchPath(root, input);
-  live.delete(path);
+/** Deletes a clone made by `addBundleClone`. Anything that isn't a marked clone of this repository under the tmp root is left alone. */
+export async function removeBundleClone(root: string, path: string): Promise<void> {
+  const top = await realpath((await git(root, ["rev-parse", "--show-toplevel"])).trim());
+  liveClones.delete(path);
+  if (!ownedClone(path, top)) throw new Error(`refusing to remove ${path}: it is not a pairloop bench clone of this repository`);
   await rm(path, { recursive: true, force: true });
   await rm(`${path}.bundle`, { force: true });
+  const left = (await readdir(dirname(path)).catch(() => [])).filter((n) => n !== CLONE_MARKER);
+  if (left.length === 0) await rm(dirname(path), { recursive: true, force: true });
 }
 
 /** Worktrees added by this process and not yet removed or kept, so a hard exit can still take them out. */
@@ -665,6 +706,25 @@ export function removeLiveWorktreesSync(): void {
       }
       rmSync(path, { recursive: true, force: true });
       dropRegistrationSync(root, path);
+    } catch {
+      /* nothing more can be done at exit */
+    }
+  }
+  for (const [path, top] of liveClones) {
+    liveClones.delete(path);
+    try {
+      if (ownedClone(path, top)) {
+        rmSync(path, { recursive: true, force: true });
+        rmSync(`${path}.bundle`, { force: true });
+      }
+    } catch {
+      /* nothing more can be done at exit */
+    }
+  }
+  for (const [ref, root] of liveBenchRefs) {
+    liveBenchRefs.delete(ref);
+    try {
+      execFileSync("git", ["update-ref", "-d", ref], { cwd: root, stdio: "ignore" });
     } catch {
       /* nothing more can be done at exit */
     }
@@ -745,24 +805,23 @@ export async function sweepBenchWorktrees(root: string): Promise<number> {
     await removeWorktree(root, p).catch(() => {});
     n++;
   }
-  await sweepBundleClones(base);
+  await sweepBundleClones(top);
   return n;
 }
 
 /**
- * A clone from a killed bench is no registered worktree, so the list above never shows it. It is
- * `<bench folder>/<bench id>/wt-<n>` with a `.git` folder (a worktree has a `.git` file), and goes with its bundle.
+ * What a killed bench leaves besides registered worktrees: clones under `<tmp>/pairloop-bench/<bench id>/` whose marker
+ * names this repository, and temporary bundle refs. Folders without this repository's marker are never touched.
  */
-async function sweepBundleClones(base: string): Promise<void> {
+async function sweepBundleClones(top: string): Promise<void> {
+  const base = await cloneRoot();
   for (const id of await readdir(base).catch(() => [])) {
     const dir = join(base, id);
-    for (const name of await readdir(dir).catch(() => [])) {
-      if (/^wt-\d+\.bundle$/.test(name)) await rm(join(dir, name), { force: true }).catch(() => {});
-      else if (/^wt-\d+$/.test(name) && (await lstat(join(dir, name, ".git")).then((s) => s.isDirectory(), () => false))) {
-        await rm(join(dir, name), { recursive: true, force: true }).catch(() => {});
-      }
-    }
+    const marked = await readFile(join(dir, CLONE_MARKER), "utf8").then((t) => t.trim() === top, () => false);
+    if (marked) await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
+  const refs = (await git(top, ["for-each-ref", "--format=%(refname)", `refs/${NAME}/bench/`]).catch(() => "")).split("\n").filter(Boolean);
+  for (const r of refs) await git(top, ["update-ref", "-d", r]).catch(() => {});
 }
 
 /**

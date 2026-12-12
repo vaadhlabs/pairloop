@@ -8,8 +8,8 @@ import type { BenchTask } from "./tasks.js";
 /**
  * Runs `fn` in a throwaway tree of `task.base` (HEAD when the task names none) at `path`, with the project's
  * `.pairloop/rules/` copied in, and removes it afterwards whatever happens.
- * A task without hidden files gets a detached worktree. A task with hidden files gets a clone that holds only
- * `base` and its history, so the agent can't read the hidden files, or the commit that has them, from git.
+ * A task without hidden files gets a detached worktree. A task with hidden files gets a clone, outside the
+ * repository, that holds only `base` and its history, so the agent can't read the hidden files, or the commit that has them, from git.
  * A removal failure goes to `onCleanupError` when given; otherwise it is thrown, unless `fn` already threw.
  */
 export async function withTaskTree<T>(
@@ -21,21 +21,24 @@ export async function withTaskTree<T>(
 ): Promise<T> {
   const base = task.base ?? "HEAD";
   const clone = task.hidden !== undefined;
-  await mkdir(dirname(path), { recursive: true });
-  if (clone) await addBundleClone(root, path, (await execa("git", ["rev-parse", "--verify", `${base}^{commit}`], { cwd: root })).stdout.trim());
-  else await addWorktree(root, path, { ref: base });
+  let tree = path;
+  if (clone) tree = await addBundleClone(root, path, (await execa("git", ["rev-parse", "--verify", `${base}^{commit}`], { cwd: root })).stdout.trim());
+  else {
+    await mkdir(dirname(path), { recursive: true });
+    await addWorktree(root, path, { ref: base });
+  }
   let failed = false;
   try {
-    await cp(join(root, DIR, "rules"), join(path, DIR, "rules"), { recursive: true }).catch((e: NodeJS.ErrnoException) => {
+    await cp(join(root, DIR, "rules"), join(tree, DIR, "rules"), { recursive: true }).catch((e: NodeJS.ErrnoException) => {
       if (e.code !== "ENOENT") throw e;
     });
-    return await fn(path);
+    return await fn(tree);
   } catch (e) {
     failed = true;
     throw e;
   } finally {
     try {
-      await (clone ? removeBundleClone(root, path) : removeWorktree(root, path));
+      await (clone ? removeBundleClone(root, tree) : removeWorktree(root, path));
     } catch (e) {
       const err = e instanceof Error ? e : new Error(String(e));
       if (opts.onCleanupError) opts.onCleanupError(err);
