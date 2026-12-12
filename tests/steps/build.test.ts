@@ -76,6 +76,13 @@ describe("build", () => {
     expect(log).toMatchObject({ role: "implementer", agent: "rec", step: "build", exit: 0 });
   });
 
+  it("build: the log entry carries tokens, list price, cash and where the price came from", async () => {
+    const a = new FakeAgent([{ costUsd: 0.25, usage: { input: 10, cacheWrite: 0, cacheRead: 100, output: 5 } }]);
+    await runBuild(ctx(a), plan);
+    const entry = JSON.parse((await readFile(join(runDir, "log.jsonl"), "utf8")).trim());
+    expect(entry).toMatchObject({ tokens: { input: 10, cache_write: 0, cache_read: 100, output: 5 }, cost_usd: 0.25, cash_usd: 0, priced: "tool" });
+  });
+
   it("fix: optional findings not sent", async () => {
     const a = new Recorder();
     await runFix(ctx(a), plan, review, 2);

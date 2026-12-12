@@ -268,4 +268,15 @@ describe("helper wiring in the built package", () => {
     const entry = JSON.parse((await readFile(join(runDir, "log.jsonl"), "utf8")).trim().split("\n")[0]!);
     expect(entry).toMatchObject({ priced: "local", cost_usd: 0, cash_usd: 0 });
   });
+
+  it("helper: an empty reply that spent tokens is still logged with its cost", async () => {
+    usage = { prompt_tokens: 1000, completion_tokens: 100 };
+    reply = () => "";
+    await connect({ endpoint: `http://0.0.0.0:${(server.address() as AddressInfo).port}/v1`, model: "glm-5.3" });
+    const r = await client.callTool({ name: "helper_search", arguments: { question: "q" } });
+    expect(r.isError).toBe(true);
+    const entry = JSON.parse((await readFile(join(runDir, "log.jsonl"), "utf8")).trim().split("\n")[0]!);
+    expect(entry).toMatchObject({ exit: 1, priced: "table", tokens: { input: 1000, output: 100 } });
+    expect(entry.cost_usd).toBeGreaterThan(0);
+  });
 });

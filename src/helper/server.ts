@@ -35,6 +35,7 @@ const HelperConfig = z.object({
 });
 export type HelperConfig = z.infer<typeof HelperConfig>;
 
+type Cost = Pick<LogEntry, "model" | "tokens" | "cost_usd" | "cash_usd" | "priced">;
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 const reply = (text: string, isError = false): ToolResult => ({
   content: [{ type: "text", text }],
@@ -85,7 +86,7 @@ export async function startHelperServer(opts: {
   const cfg = await readHelperConfig(runDir);
   const server = new McpServer({ name: `${NAME}-helper`, version: VERSION });
 
-  async function log(started: Date, ok: boolean, note: string, cost: Pick<LogEntry, "model" | "tokens" | "cost_usd" | "cash_usd" | "priced"> = {}): Promise<void> {
+  async function log(started: Date, ok: boolean, note: string, cost: Cost = {}): Promise<void> {
     await appendLog(runDir, {
       role: "helper",
       agent: cfg.model,
@@ -99,7 +100,7 @@ export async function startHelperServer(opts: {
   }
 
   /** Sends the model one request. The key is read from its variable on every call; answers and errors are scrubbed of it. */
-  async function ask(user: string): Promise<{ ok: true; text: string; cost: Pick<LogEntry, "model" | "tokens" | "cost_usd" | "cash_usd" | "priced"> } | { ok: false; error: string }> {
+  async function ask(user: string): Promise<{ ok: true; text: string; cost: Cost } | { ok: false; error: string; cost?: Cost }> {
     let key = "";
     if (cfg.api_key_env) {
       key = process.env[cfg.api_key_env] ?? "";
@@ -107,11 +108,12 @@ export async function startHelperServer(opts: {
     }
     const r = await chat(cfg, key, cfg.model, SYSTEM, user, { timeoutMs: TIMEOUT_MS });
     const { secrets, fragments } = splitUserinfo(cfg.endpoint);
-    if (!r.ok) return { ok: false, error: scrub(r.error, [key, ...secrets], fragments) };
-    if (!r.text.trim()) return { ok: false, error: "empty reply from the helper model" };
+    // tokens are spent whether or not the reply is usable, so every outcome that has usage is logged with its cost
+    const cost = costFields({ ...(r.usage ? { usage: r.usage } : {}), model: cfg.model }, { endpoint: cfg.endpoint, auth: cfg.auth, model: cfg.model }, cfg.prices);
+    if (!r.ok) return { ok: false, error: scrub(r.error, [key, ...secrets], fragments), ...(r.usage ? { cost } : {}) };
+    if (!r.text.trim()) return { ok: false, error: "empty reply from the helper model", ...(r.usage ? { cost } : {}) };
     // Local endpoints use dummy keys such as "ollama"; hiding those would garble ordinary answers.
     const long = (x: string) => (x.length >= MIN_ANSWER_SECRET ? x : "");
-    const cost = costFields({ ...(r.usage ? { usage: r.usage } : {}), model: cfg.model }, { endpoint: cfg.endpoint, auth: cfg.auth, model: cfg.model }, cfg.prices);
     return { ok: true, text: scrub(r.text, [long(key), ...secrets.map(long)], fragments.filter((f) => f.length >= MIN_ANSWER_SECRET)), cost };
   }
 
@@ -130,8 +132,8 @@ export async function startHelperServer(opts: {
   const withNotes = (text: string, notes: string[]) =>
     notes.length ? `${text}\n\nnot shown:\n${notes.map((n) => `- ${n}`).join("\n")}` : text;
 
-  const failed = async (started: Date, tool: string, error: string) => {
-    await log(started, false, `${tool}: ${error}`);
+  const failed = async (started: Date, tool: string, error: string, cost?: Cost) => {
+    await log(started, false, `${tool}: ${error}`, cost);
     return reply(error, true);
   };
 
@@ -158,7 +160,7 @@ export async function startHelperServer(opts: {
           else return failed(started, "helper_search", withNotes("none of the paths could be shown", notes));
         } else prompt += await fileList(cfg.root, cfg.members);
         const r = await ask(prompt);
-        if (!r.ok) return failed(started, "helper_search", r.error);
+        if (!r.ok) return failed(started, "helper_search", r.error, r.cost);
         await log(started, true, `helper_search: ${paths?.length ?? 0} paths`, r.cost);
         return reply(withNotes(r.text, notes));
       } catch (e) {
@@ -180,7 +182,7 @@ export async function startHelperServer(opts: {
         const f = await files(paths, intro.length + 40);
         if (!f.shown) return failed(started, "helper_read", withNotes("none of the paths could be shown", f.notes));
         const r = await ask(`${intro}\n\n---\nFiles:\n\n${f.section}\n`);
-        if (!r.ok) return failed(started, "helper_read", r.error);
+        if (!r.ok) return failed(started, "helper_read", r.error, r.cost);
         await log(started, true, `helper_read: ${f.shown} of ${paths.length} paths`, r.cost);
         return reply(withNotes(r.text, f.notes));
       } catch (e) {

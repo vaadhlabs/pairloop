@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import type { Usage } from "../cost/usage.js";
 import type { Agent, AgentResult, AgentTask } from "./types.js";
 
 export type FakeStep = {
@@ -9,6 +10,10 @@ export type FakeStep = {
   delayMs?: number;
   stdout?: string;
   stderr?: string;
+  /** what the scripted call reports about its own cost, as a real tool would */
+  costUsd?: number;
+  usage?: Usage;
+  model?: string;
 };
 
 /** Scripted agent for tests: each run consumes the next step. */
@@ -50,6 +55,9 @@ export class FakeAgent implements Agent {
       stderr: step.stderr ?? "",
       ...(step.output !== undefined ? { output: step.output } : {}),
       durationMs: Date.now() - start,
+      ...(step.costUsd !== undefined ? { costUsd: step.costUsd } : {}),
+      ...(step.usage ? { usage: step.usage } : {}),
+      ...(step.model ? { model: step.model } : {}),
       ...(exitCode === 0 ? {} : { error: `exited with code ${exitCode}` }),
     };
   }

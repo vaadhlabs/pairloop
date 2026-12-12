@@ -217,7 +217,7 @@ export function authHeaders(api: "openai" | "anthropic" | undefined, key: string
 
 export type ChatResult =
   | { ok: true; text: string; truncated?: true; usage?: Usage }
-  | { ok: false; error: string; stderr?: string; timedOut?: boolean };
+  | { ok: false; error: string; stderr?: string; timedOut?: boolean; usage?: Usage };
 
 /** The first non-empty line of a text, capped, for a one-line error. */
 function firstLine(text: string, cap = 300): string {

@@ -58,6 +58,12 @@ function ctx(agent: Agent, logs: string[] = []): StepContext {
 }
 
 describe("plan", () => {
+  it("plan: the log entry carries tokens, list price, cash and where the price came from", async () => {
+    await runPlanner(ctx(new FakeAgent([{ output: GOOD, costUsd: 0.25, usage: { input: 10, cacheWrite: 0, cacheRead: 100, output: 5 } }])));
+    const entry = JSON.parse((await readFile(join(runDir, "log.jsonl"), "utf8")).trim());
+    expect(entry).toMatchObject({ tokens: { input: 10, cache_write: 0, cache_read: 100, output: 5 }, cost_usd: 0.25, cash_usd: 0, priced: "tool" });
+  });
+
   it("plan: parses all sections", async () => {
     const p = await runPlanner(ctx(new FakeAgent([{ output: GOOD }])));
     expect(p.goal).toBe("Add a thing.");

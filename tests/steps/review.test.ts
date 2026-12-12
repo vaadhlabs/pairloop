@@ -64,6 +64,13 @@ describe("review", () => {
     expect(await readFile(join(runDir, "review-prompt-1.md"), "utf8")).toContain("rejected");
   });
 
+  it("review: the log entry carries tokens, list price, cash and where the price came from", async () => {
+    const agent = new FakeAgent([{ output: JSON.stringify(review()), costUsd: 0.25, usage: { input: 10, cacheWrite: 0, cacheRead: 100, output: 5 } }]);
+    await runReviewer(ctx(agent), 1, { plan, diff: "d", tests });
+    const entry = JSON.parse((await readFile(join(runDir, "log.jsonl"), "utf8")).trim());
+    expect(entry).toMatchObject({ tokens: { input: 10, cache_write: 0, cache_read: 100, output: 5 }, cost_usd: 0.25, cash_usd: 0, priced: "tool" });
+  });
+
   it("review: retry can succeed", async () => {
     const agent = new FakeAgent([{ output: "{ nope" }, { output: JSON.stringify(review()) }]);
     const r = await runReviewer(ctx(agent), 1, { plan, diff: "d", tests });
