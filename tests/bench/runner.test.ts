@@ -71,7 +71,7 @@ describe("bench runner", () => {
     });
     expect(r.error).toBeDefined();
     expect(r.helperCalls).toBe(1);
-    expect(r.costUsd).toBeCloseTo(0.25);
+    expect(r.listUsd).toBeCloseTo(0.25);
   });
 
   it("runner: helper entries in the run's log are counted", async () => {
@@ -94,7 +94,7 @@ describe("bench runner", () => {
     const r = await runOne(root, benchDir, cfg, task("true"), 1, { agents: agents([]) });
     expect(r.error).toBeDefined();
     expect(r.helperCalls).toBe(0);
-    expect(r.costUsd).toBeNull();
+    expect(r.listUsd).toBeNull();
   });
 
   it("runner: check runs inside the worktree, not the user's tree", async () => {
@@ -153,5 +153,30 @@ describe("bench runner", () => {
     for (const name of ["x/y", "x\\y", ".."]) {
       await expect(runOne(root, benchDir, cfg, task("true", { name }), 1, {})).rejects.toThrow(/may not contain/);
     }
+  });
+
+  it("runner: the run's diff is saved under the bench folder, and the hidden files are left out of it", async () => {
+    const c1 = await git("rev-parse", "HEAD");
+    await mkdir(join(root, "test"), { recursive: true });
+    await writeFile(join(root, "test", "a.test.js"), "SECRET_HIDDEN_TEST");
+    await git("add", "-A");
+    await git("commit", "-q", "-m", "tests");
+    const c2 = await git("rev-parse", "HEAD");
+    const hidden = task("test -f out.txt && test -f test/a.test.js", { base: c1, hidden: { from: c2, paths: ["test/a.test.js"] } });
+    const r = await runOne(root, benchDir, cfg, hidden, 1, { agents: agents([{ write: { "out.txt": "hi" } }]) });
+    expect(r.passed).toBe(true);
+    expect(r.diffFile).toBe(join(benchDir, "diffs", "cfg-a", "t1", "1.diff"));
+    const diff = await readFile(r.diffFile!, "utf8");
+    expect(diff).toContain("out.txt");
+    expect(diff).not.toContain("a.test.js");
+    expect(diff).not.toContain("SECRET_HIDDEN_TEST");
+    expect(diff).not.toContain(".pairloop");
+  });
+
+  it("runner: a worktree task's diff is taken against its starting commit", async () => {
+    const r = await runOne(root, benchDir, cfg, task("test -f out.txt"), 1, { agents: agents([{ write: { "out.txt": "hello" } }]) });
+    const diff = await readFile(r.diffFile!, "utf8");
+    expect(diff).toContain("+++ b/out.txt");
+    expect(diff).toContain("+hello");
   });
 });

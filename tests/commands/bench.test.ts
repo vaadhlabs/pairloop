@@ -75,6 +75,26 @@ describe("bench command", () => {
     expect(existsSync(join(root, ".pairloop", "lock"))).toBe(false);
   });
 
+  it("bench: --export-diffs writes lettered diffs and a key, and refuses a folder that already has files", async () => {
+    await addTask("a", "test -f out.txt");
+    const one = await writeCfg("one.yaml");
+    const two = await writeCfg("two.yaml");
+    await commitAll();
+    const dest = join(root, "..", `export-${Date.now()}`);
+    try {
+      expect(await benchCommand(root, tasksDir, { config: [one, two], repeat: 1, exportDiffs: dest }, { agentsFor: agentsFor() })).toBe(0);
+      expect((await readdir(join(dest, "a"))).sort()).toEqual(["A.diff", "B.diff"]);
+      const key = JSON.parse(await readFile(join(dest, "key.json"), "utf8")) as Record<string, Record<string, string>>;
+      expect(Object.values(key["a"]!).sort()).toEqual(["one", "two"]);
+      expect(await readFile(join(dest, "a", "A.diff"), "utf8")).toContain("out.txt");
+      out.length = 0;
+      expect(await benchCommand(root, tasksDir, { config: [one], repeat: 1, exportDiffs: dest }, { agentsFor: agentsFor() })).toBe(1);
+      expect(out.join("\n")).toContain("is not empty");
+    } finally {
+      await rm(dest, { recursive: true, force: true });
+    }
+  });
+
   it("bench: refuses without --config", async () => {
     await addTask("a", "true");
     await commitAll();
@@ -155,7 +175,7 @@ describe("bench command", () => {
     const saved = JSON.parse(await readFile(join(root, ".pairloop", "bench", id!, "results.json"), "utf8"));
     expect(saved.results.map((r: { task: string; passed: boolean }) => [r.task, r.passed])).toEqual([["a", true], ["b", true]]);
     const report = await readFile(join(root, ".pairloop", "bench", id!, "report.md"), "utf8");
-    expect(report).toMatch(/\| c \| 2\/2 \| 100% \|/);
+    expect(report).toMatch(/\| c \| 2\/2 \| 100% \(34–100%\) \|/);
     expect(out.join("\n")).toMatch(/\| c \| 2\/2 \|/);
     expect(await git("status", "--porcelain")).toBe("");
     expect(existsSync(join(root, ".pairloop", "lock"))).toBe(false);

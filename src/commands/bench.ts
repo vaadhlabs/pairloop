@@ -1,8 +1,8 @@
 import { rmSync } from "node:fs";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile } from "node:fs/promises";
 import { basename, extname, join, resolve } from "node:path";
 import { parse } from "yaml";
-import { renderReport, summarize } from "../bench/report.js";
+import { exportDiffs, renderReport, summarize } from "../bench/report.js";
 import { badName, runOne, type BenchResult } from "../bench/runner.js";
 import { loadTasks, resolveTaskRefs } from "../bench/tasks.js";
 import { ConfigError } from "../config/load.js";
@@ -14,7 +14,7 @@ import { acquireLock, newRunId } from "../run/store.js";
 import { writeAtomic } from "../util/fs.js";
 import { UserError, guard, withInterrupt } from "./common.js";
 
-export type BenchOptions = { config: string[]; solo?: string[]; repeat: number };
+export type BenchOptions = { config: string[]; solo?: string[]; repeat: number; exportDiffs?: string };
 /** `agentsFor` is for tests: fresh scripted agents for each run. */
 export type BenchDeps = { agentsFor?: () => LoopOptions["agents"] };
 
@@ -61,6 +61,10 @@ export async function benchCommand(root: string, tasksDir: string, opts: BenchOp
     const names = arms.map((a) => a.name);
     const dup = names.find((n, i) => names.indexOf(n) !== i);
     if (dup) throw new UserError(`two arms are both named "${dup}"; an arm is named after its file without the extension (a solo arm gets "solo-" in front), so rename one`);
+    const exportDir = opts.exportDiffs ? resolve(opts.exportDiffs) : undefined;
+    if (exportDir && (await readdir(exportDir).catch(() => [])).length > 0) {
+      throw new UserError(`${opts.exportDiffs} is not empty; give --export-diffs a new or empty folder so old diffs don't mix with these`);
+    }
     const cleanNeeded = (await Promise.all(arms.map((a) => requiresClean(a.file)))).some(Boolean);
     const loaded = await loadTasks(resolve(tasksDir)).catch((e: NodeJS.ErrnoException) => {
       if (e.code === "ENOENT") throw new UserError(`no such tasks folder: ${tasksDir}`);
@@ -119,8 +123,10 @@ export async function benchCommand(root: string, tasksDir: string, opts: BenchOp
         return false;
       });
       await save(!aborted);
+      if (exportDir) await exportDiffs(results, exportDir);
       console.log(renderReport(summarize(results), results));
       console.log(`Saved to ${join(DIR, "bench", id)}/ (results.json, report.md)`);
+      if (exportDir) console.log(`Passing diffs are in ${opts.exportDiffs}, lettered per task; key.json there says which arm wrote which, so read the diffs before you open it.`);
       if (aborted) console.error("Interrupted: results so far are saved.");
       return aborted ? 1 : 0;
     } finally {

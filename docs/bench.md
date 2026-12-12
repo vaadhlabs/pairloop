@@ -83,23 +83,51 @@ Tasks that name a real project's history often come from private code. Keep such
 
 ## Reading the report
 
-`report.md` has a table per config, then a table per task, then any errors. `results.json` holds every result for your own scripts; it is written after each run, so a crash or Ctrl-C keeps what finished.
+`report.md` has four sections, in this order: By arm, Pairs, By task and Errors. Pairs appears only when the bench has two or more arms, and Errors only when a run had one. `results.json` holds every result for your own scripts; it is written after each run, so a crash or Ctrl-C keeps what finished.
+
+An arm is a `--config` or `--solo` file. In the report the arms keep the order you gave them: `--config` files first, then `--solo` files.
+
+### By arm
 
 | Column | Meaning |
 | --- | --- |
 | Passed | runs whose check exited 0, out of runs |
-| Pass rate | passed divided by runs |
+| Pass rate | passed divided by runs, with its 95% Wilson interval, as `80% (58–92%)` |
+| List per success | total list price divided by passes |
+| Cash per success | total cash divided by passes |
 | Median rounds | the middle value of the loop rounds each run took |
 | Median seconds | the middle value of wall time per run, check included |
-| Total cost | the sum of costs the tools reported |
-| Cost per success | total cost divided by passes |
-| Helper calls | how many times the agents called a helper model (see below) |
+| Total list, Total cash | the sums the arm's runs reported |
+| Helper calls | how many times the agents called a helper model ([helper.md](helper.md)) |
 
-Cost per success is "—" when no run reported a cost or when nothing passed. Only claude-code reports cost today, so a config built on other tools shows "—" for cost. The pass rate and rounds still compare across configs; cost comparisons only mean something between configs that all report it. If some runs of a config report cost and others don't, the total counts only the ones that did.
+The interval is the honest part of the pass rate. With few runs it is wide: 2 of 2 reads `100% (34–100%)`, which says very little. Two arms whose intervals overlap heavily haven't been told apart yet; add tasks or repeats before you pick one.
 
-Failed and errored runs count in the medians, with the rounds and seconds they used, so a config that fails early pulls its medians down.
+List price is what the tokens would cost at the published rates. Cash is what you were charged, which differs when a subscription or a cached rate applies. Either shows "—" when no run reported it or when nothing passed. Calls that couldn't be priced, such as a model with no known rate, are named under the table and are left out of both totals, so the costs for that arm are a floor. If some runs of an arm report a cost and others don't, the total counts only the ones that did. Helper calls are priced like any other call.
 
-Helper calls are not priced. Helper mode ([helper.md](helper.md)) sends the agent's reading and searching to a cheaper model, and bench counts those calls from each run's log but doesn't know what they cost. A config that used a helper has "(excludes helper)" next to its costs, in the report and in `results.json`, whose per-run results and per-config `summary` both carry `helperCalls`. Compare cost per success across configs with that in mind: a config with a hosted helper is cheaper in this table than it is on your bill.
+Failed and errored runs count in the medians, with the rounds and seconds they used, so an arm that fails early pulls its medians down.
+
+### Pairs
+
+The first arm is the reference. For each other arm, Pairs lists the tasks it passed that the reference failed, and the tasks the reference passed that it failed:
+
+```
+- team passed 1 task solo-team failed: parse-duration
+- solo-team passed 0 tasks team failed
+```
+
+A task counts as passed for an arm when more than half of its repeats passed. Tasks that one arm never ran are left out. This is a better read than two pass rates side by side, because it shows whether the arms win on the same tasks or on different ones.
+
+## Reading the diffs blind
+
+Every run's diff against its starting commit is saved at `.pairloop/bench/<bench-id>/diffs/<config>/<task>/<repeat>.diff`, and its path is in `results.json` as `diffFile`. The diff is taken after the loop and before hidden files are written in, so it holds only what the agent changed. Anything git ignores, and `.pairloop/`, is left out.
+
+To judge the changes without knowing who wrote them, add `--export-diffs <dir>`:
+
+```
+pairloop bench examples/bench --config a.yaml --config b.yaml --export-diffs review
+```
+
+For each task, the diffs of the runs that passed are written to `review/<task>/A.diff`, `B.diff` and so on, in a shuffled order. `review/key.json` says which arm wrote each letter, as `{"<task>": {"A": "<arm>"}}`. Nothing else in the folder names an arm, not the file names, the folder names or the contents. Read the diffs first and open `key.json` afterwards. The folder must be new or empty, and bench stops before it starts if it isn't.
 
 Each run's folder is kept at `.pairloop/bench/<bench-id>/runs/<config>/<task>/<repeat>/`, with the plan, reviews and logs.
 

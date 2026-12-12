@@ -1,8 +1,9 @@
-import { cp, copyFile, mkdir, readdir } from "node:fs/promises";
+import { cp, copyFile, mkdir, readdir, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 import { DIR } from "../constants.js";
 import { runLoop, type LoopOptions } from "../loop/orchestrator.js";
-import { readRunLog, summarizeCost } from "../cost/summary.js";
+import { readRunLog, summarizeCost, type RunCost } from "../cost/summary.js";
+import { headCommit, patchSince } from "../git/git.js";
 import { RUN_ID } from "../run/store.js";
 import { runShell } from "../steps/tests.js";
 import type { BenchTask } from "./tasks.js";
@@ -17,9 +18,15 @@ export type BenchResult = {
   passed: boolean;
   rounds: number;
   seconds: number;
-  costUsd: number | null;
-  /** Entries the helper server logged for the run. Their tokens are not priced, so `costUsd` leaves them out. */
+  /** What the run cost at list price, and in cash; null when no log entry reported one. */
+  listUsd: number | null;
+  cashUsd: number | null;
+  /** `"<role> (<agent>)"` for calls that couldn't be priced; the two sums above leave them out. */
+  unpriced: string[];
+  /** Entries the helper server logged for the run. */
   helperCalls: number;
+  /** Absolute path of the run's diff against its starting commit, saved under `<benchDir>/diffs/`. Taken before the hidden files go in. */
+  diffFile?: string;
   runId: string;
   error?: string;
 };
@@ -29,10 +36,10 @@ let counter = 0;
 /** True for a config or task name that could escape the bench folder. */
 export const badName = (v: string): boolean => /[\\/]/.test(v) || v.includes("..");
 
-/** From a run's log.jsonl: its list price (null when no entry reports one) and how many entries came from the helper. */
-async function runLogStats(runDir: string): Promise<{ cost: number | null; helperCalls: number }> {
+/** From a run's log.jsonl: what it cost and how many entries came from the helper. */
+async function runLogStats(runDir: string): Promise<{ cost: RunCost; helperCalls: number }> {
   const entries = await readRunLog(runDir);
-  return { cost: summarizeCost(entries).listUsd, helperCalls: entries.filter((e) => e.role === "helper").length };
+  return { cost: summarizeCost(entries), helperCalls: entries.filter((e) => e.role === "helper").length };
 }
 
 /**
@@ -52,7 +59,7 @@ export async function runOne(
   for (const [what, v] of [["config", config], ["task", task.name]] as const) {
     if (badName(v)) throw new Error(`bench ${what} name ${JSON.stringify(v)} may not contain "/", "\\" or ".."`);
   }
-  const result: BenchResult = { config, task: task.name, repeat, exitCode: 1, passed: false, rounds: 0, seconds: 0, costUsd: null, helperCalls: 0, runId: "" };
+  const result: BenchResult = { config, task: task.name, repeat, exitCode: 1, passed: false, rounds: 0, seconds: 0, listUsd: null, cashUsd: null, unpriced: [], helperCalls: 0, runId: "" };
   const started = Date.now();
   const cleanupErrors: string[] = [];
   try {
@@ -61,6 +68,7 @@ export async function runOne(
       join(benchDir, `wt-${++counter}`),
       task,
       async (wt) => {
+        const start = await headCommit(wt);
         await mkdir(join(wt, DIR), { recursive: true });
         await copyFile(configPath, join(wt, DIR, "config.yaml"));
         const runsDir = join(wt, DIR, "runs");
@@ -91,12 +99,24 @@ export async function runOne(
           const id = loop?.runId ?? (await runDirs()).filter((n) => !before.has(n)).sort().at(-1);
           if (id) {
             const stats = await runLogStats(join(runsDir, id));
-            result.costUsd = stats.cost;
+            result.listUsd = stats.cost.listUsd;
+            result.cashUsd = stats.cost.cashUsd;
+            result.unpriced = stats.cost.unpriced;
             result.helperCalls = stats.helperCalls;
           }
         }
         if (opts.signal?.aborted) return;
         // the run's own diff is captured here, before the hidden files go in
+        if (start) {
+          try {
+            const file = join(benchDir, "diffs", config, task.name, `${repeat}.diff`);
+            await mkdir(dirname(file), { recursive: true });
+            await writeFile(file, await patchSince(wt, start));
+            result.diffFile = file;
+          } catch (e) {
+            result.error = [result.error, `could not save the diff: ${(e as Error).message}`].filter(Boolean).join("; ");
+          }
+        }
         if (task.hidden) await revealHidden(root, wt, task.hidden);
         const check = await runShell(task.check, { cwd: wt, timeoutMs: task.timeout_s * 1000, ...(opts.signal ? { signal: opts.signal } : {}) });
         result.passed = check.exitCode === 0 && !check.timedOut;

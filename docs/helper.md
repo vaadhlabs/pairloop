@@ -39,4 +39,4 @@ Helper answers are one model's reading of your project files, handed to another 
 
 The read cap is 400,000 characters per call. A small local model often has a context window far below that, so it may fail or truncate on a large question. Ask `helper_search` for specific paths, or pick a model with a long context.
 
-Helper calls are logged but not priced, so a run's cost covers the main agent only. `pairloop bench` counts them and marks the cost "(excludes helper)"; see [bench.md](bench.md).
+Helper calls are logged and priced like any other call, so a run's cost includes them. `pairloop bench` also counts them per arm; see [bench.md](bench.md).

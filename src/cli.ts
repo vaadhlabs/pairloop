@@ -140,12 +140,13 @@ program
   .argument("<tasks-dir>", "a folder of task folders, each with a task.yaml")
   .option("--config <file...>", "a config to test (repeat the option for more)")
   .option("--solo <file...>", "a config whose implementer runs alone on each task, as a baseline (repeat the option for more)")
+  .option("--export-diffs <dir>", "write each task's passing diffs there under shuffled letters, with key.json naming the arms, for a blind read")
   .option("--repeat <n>", "runs per config and task (default 1)", (v) => {
     const n = Number(v);
     if (!Number.isInteger(n) || n < 1) throw new InvalidArgumentError("not a positive whole number");
     return n;
   }, 1)
-  .action((dir: string, opts: { config?: string[]; solo?: string[]; repeat: number }) => exec((root) => benchCommand(root, dir, { config: opts.config ?? [], solo: opts.solo ?? [], repeat: opts.repeat }), "bench"));
+  .action((dir: string, opts: { config?: string[]; solo?: string[]; repeat: number; exportDiffs?: string }) => exec((root) => benchCommand(root, dir, { config: opts.config ?? [], solo: opts.solo ?? [], repeat: opts.repeat, ...(opts.exportDiffs ? { exportDiffs: opts.exportDiffs } : {}) }), "bench"));
 
 program
   .command("doctor")

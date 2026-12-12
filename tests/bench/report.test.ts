@@ -1,22 +1,26 @@
 import { describe, expect, it } from "vitest";
-import { renderReport, summarize } from "../../src/bench/report.js";
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { exportDiffs, renderReport, summarize, wilson } from "../../src/bench/report.js";
 import type { BenchResult } from "../../src/bench/runner.js";
 
-const r = (o: Partial<BenchResult>): BenchResult => ({ config: "a", task: "t", repeat: 1, exitCode: 0, passed: true, rounds: 1, seconds: 10, costUsd: null, helperCalls: 0, runId: "x", ...o });
+const r = (o: Partial<BenchResult>): BenchResult => ({ config: "a", task: "t", repeat: 1, exitCode: 0, passed: true, rounds: 1, seconds: 10, listUsd: null, cashUsd: null, unpriced: [], helperCalls: 0, runId: "x", ...o });
 
 describe("bench report", () => {
   it("report: cost per success is total cost ÷ passes and — when unknown or zero passes", () => {
     const [a, b, c] = summarize([
-      r({ config: "a", costUsd: 1 }), r({ config: "a", repeat: 2, costUsd: 2, passed: false }),
+      r({ config: "a", listUsd: 1, cashUsd: 0.5 }), r({ config: "a", repeat: 2, listUsd: 2, cashUsd: 0.5, passed: false }),
       r({ config: "b" }),
-      r({ config: "c", costUsd: 3, passed: false }),
+      r({ config: "c", listUsd: 3, passed: false }),
     ]);
-    expect(a).toMatchObject({ runs: 2, passed: 1, passRate: 0.5, costUsd: 3, costPerSuccess: 3 });
-    expect(b).toMatchObject({ costUsd: null, costPerSuccess: null });
-    expect(c).toMatchObject({ passed: 0, costUsd: 3, costPerSuccess: null });
+    expect(a).toMatchObject({ runs: 2, passed: 1, passRate: 0.5, listUsd: 3, cashUsd: 1, listPerSuccess: 3, cashPerSuccess: 1 });
+    expect(b).toMatchObject({ listUsd: null, listPerSuccess: null, cashPerSuccess: null });
+    expect(c).toMatchObject({ passed: 0, listUsd: 3, listPerSuccess: null });
     const md = renderReport([a!, b!, c!], []);
-    expect(md).toMatch(/\| b \| 1\/1 \| 100% \| 1 \| 10 \| — \| — \|/);
-    expect(md).toMatch(/\| c \| 0\/1 \| 0% \| 1 \| 10 \| \$3\.00 \| — \|/);
+    expect(md).toMatch(/\| b \| 1\/1 \| 100% \(21–100%\) \| — \| — \|/);
+    expect(md).toMatch(/\| c \| 0\/1 \| 0% \(0–79%\) \| — \| — \|/);
+    expect(md).toMatch(/\| c \| 1 \| 10 \| \$3\.00 \| — \| 0 \|/);
   });
 
   it("report: medians", () => {
@@ -29,22 +33,89 @@ describe("bench report", () => {
   it("report: a per-task table follows the summary, and errors are listed", () => {
     const rs = [r({ task: "x" }), r({ task: "y", passed: false, error: "boom | bad" })];
     const md = renderReport(summarize(rs), rs);
-    expect(md.indexOf("## By config")).toBeLessThan(md.indexOf("## By task"));
+    expect(md.indexOf("## By arm")).toBeLessThan(md.indexOf("## By task"));
     expect(md).toMatch(/\| x \| a \| 1\/1 \|/);
     expect(md).toMatch(/\| y \| a \| 0\/1 \|/);
     expect(md).toContain("a / y / 1: boom | bad");
   });
 
-  it("report: helper calls get a column, and a cost that leaves them out says so", () => {
-    const rs = [r({ config: "h", costUsd: 2, helperCalls: 3 }), r({ config: "h", repeat: 2, costUsd: 1, helperCalls: 4, passed: false }), r({ config: "p", costUsd: 1 })];
+  it("report: helper calls are counted and the costs carry no helper note", () => {
+    const rs = [r({ config: "h", listUsd: 2, helperCalls: 3 }), r({ config: "h", repeat: 2, listUsd: 1, helperCalls: 4, passed: false }), r({ config: "p", listUsd: 1 })];
     const [h, p] = summarize(rs);
-    expect(h).toMatchObject({ helperCalls: 7, costUsd: 3 });
+    expect(h).toMatchObject({ helperCalls: 7, listUsd: 3 });
     expect(p).toMatchObject({ helperCalls: 0 });
     const md = renderReport([h!, p!], rs);
     expect(md).toContain("| Helper calls |");
-    expect(md).toContain("| h | 1/2 | 50% | 1 | 10 | $3.00 (excludes helper) | $3.00 (excludes helper) | 7 |");
-    expect(md).toMatch(/\| p \| 1\/1 \| 100% \| 1 \| 10 \| \$1\.00 \| \$1\.00 \| 0 \|/);
-    expect(md).toMatch(/\| t \| h \| 1\/2 \| 1 \| 10 \| \$3\.00 \(excludes helper\) \|/);
+    expect(md).not.toContain("excludes helper");
+  });
+
+  it("wilson gives the 95% interval", () => {
+    const [lo, hi] = wilson(16, 20);
+    expect(lo).toBeCloseTo(0.584, 2);
+    expect(hi).toBeCloseTo(0.919, 2);
+    const [l2, h2] = wilson(2, 2);
+    expect(l2).toBeCloseTo(0.342, 2);
+    expect(h2).toBeCloseTo(1, 5);
+    expect(wilson(0, 0)).toEqual([0, 1]);
+  });
+
+  it("the report shows list and cash per success", () => {
+    const rs = [r({ listUsd: 0.5, cashUsd: 0.1 }), r({ repeat: 2, listUsd: 0.5, cashUsd: 0.1 })];
+    expect(renderReport(summarize(rs), rs)).toContain("| a | 2/2 | 100% (34–100%) | $0.50 | $0.10 |");
+  });
+
+  it("unpriced calls are named under the arm table", () => {
+    const rs = [r({ unpriced: ["implementer (codex)"] })];
+    expect(renderReport(summarize(rs), rs)).toContain("- a: implementer (codex)");
+  });
+
+  it("pairs list the tasks one arm passed and the other failed", () => {
+    const rs = [
+      r({ config: "a", task: "t1" }), r({ config: "b", task: "t1", passed: false }),
+      r({ config: "a", task: "t2", passed: false }), r({ config: "b", task: "t2" }),
+      r({ config: "a", task: "t3" }), r({ config: "b", task: "t3" }),
+    ];
+    const md = renderReport(summarize(rs), rs);
+    expect(md).toContain("b passed 1 task a failed: t2");
+    expect(md).toContain("a passed 1 task b failed: t1");
+    expect(md.indexOf("## By arm")).toBeLessThan(md.indexOf("## Pairs"));
+    expect(md.indexOf("## Pairs")).toBeLessThan(md.indexOf("## By task"));
+  });
+
+  it("a task counts as passed only when more than half its repeats passed, and a lone arm has no pairs", () => {
+    const rs = [
+      r({ config: "a", repeat: 1 }), r({ config: "a", repeat: 2, passed: false }),
+      r({ config: "b", repeat: 1 }), r({ config: "b", repeat: 2 }),
+    ];
+    const md = renderReport(summarize(rs), rs);
+    expect(md).toContain("b passed 1 task a failed: t");
+    expect(md).toContain("a passed 0 tasks b failed\n");
+    const one = [r({})];
+    expect(renderReport(summarize(one), one)).not.toContain("## Pairs");
+  });
+
+  it("exportDiffs hides which arm wrote which diff", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pl-diffs-"));
+    const src = join(dir, "src");
+    await mkdir(src);
+    await writeFile(join(src, "x"), "diff for first\n");
+    await writeFile(join(src, "y"), "diff for second\n");
+    await writeFile(join(src, "z"), "failing\n");
+    const rs = [
+      r({ config: "alpha", diffFile: join(src, "x") }), r({ config: "beta", diffFile: join(src, "y") }),
+      r({ config: "gamma", passed: false, diffFile: join(src, "z") }),
+    ];
+    const out = join(dir, "out");
+    await exportDiffs(rs, out);
+    expect((await readdir(join(out, "t"))).sort()).toEqual(["A.diff", "B.diff"]);
+    const key = JSON.parse(await readFile(join(out, "key.json"), "utf8")) as Record<string, Record<string, string>>;
+    expect(Object.values(key["t"]!).sort()).toEqual(["alpha", "beta"]);
+    for (const [letter, arm] of Object.entries(key["t"]!)) {
+      expect(await readFile(join(out, "t", `${letter}.diff`), "utf8")).toBe(arm === "alpha" ? "diff for first\n" : "diff for second\n");
+    }
+    // nothing but key.json names an arm
+    const names = [...(await readdir(out, { recursive: true }))].filter((n) => n !== "key.json");
+    for (const n of names) expect(n).not.toMatch(/alpha|beta|gamma/);
   });
 
   it("report: a multi-line error stays on one list line", () => {
