@@ -123,7 +123,9 @@ export async function benchCommand(root: string, tasksDir: string, opts: BenchOp
         return false;
       });
       await save(!aborted);
-      if (exportDir) await exportDiffs(results, exportDir);
+      if (exportDir) {
+        for (const m of await exportDiffs(results, exportDir)) console.error(`no diff saved for ${m.task} / ${m.arm} / ${m.repeat}: ${m.reason}`);
+      }
       console.log(renderReport(summarize(results), results));
       console.log(`Saved to ${join(DIR, "bench", id)}/ (results.json, report.md)`);
       if (exportDir) console.log(`Passing diffs are in ${opts.exportDiffs}, lettered per task; key.json there says which arm wrote which, so read the diffs before you open it.`);

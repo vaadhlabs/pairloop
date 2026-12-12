@@ -145,16 +145,28 @@ const letter = (n: number): string => {
 /**
  * Writes each task's passing diffs to `<dir>/<task>/<letter>.diff`, lettered in a shuffled order, so a reviewer can judge
  * them without knowing which arm wrote which. `<dir>/key.json` (task, then letter, then arm) is the only place an arm is named.
+ * A passing run whose diff can't be read is left out of the folders but returned, and listed in key.json under `missing`.
  */
-export async function exportDiffs(results: BenchResult[], dir: string): Promise<void> {
+export type MissingDiff = { task: string; arm: string; repeat: number; reason: string };
+
+export async function exportDiffs(results: BenchResult[], dir: string): Promise<MissingDiff[]> {
   await mkdir(dir, { recursive: true });
   const key: Record<string, Record<string, string>> = {};
+  const missing: MissingDiff[] = [];
   const tasks = [...new Set(results.map((r) => r.task))];
   for (const task of tasks) {
     const passing: Array<{ arm: string; body: Buffer }> = [];
-    for (const r of results.filter((x) => x.task === task && x.passed && x.diffFile)) {
-      const body = await readFile(r.diffFile!).catch(() => null);
-      if (body) passing.push({ arm: r.config, body });
+    for (const r of results.filter((x) => x.task === task && x.passed)) {
+      const miss = (reason: string) => missing.push({ task, arm: r.config, repeat: r.repeat, reason });
+      if (!r.diffFile) {
+        miss("the run has no saved diff");
+        continue;
+      }
+      try {
+        passing.push({ arm: r.config, body: await readFile(r.diffFile) });
+      } catch (e) {
+        miss(`could not read ${r.diffFile}: ${(e as Error).message}`);
+      }
     }
     for (let i = passing.length - 1; i > 0; i--) {
       const j = randomInt(i + 1);
@@ -168,5 +180,6 @@ export async function exportDiffs(results: BenchResult[], dir: string): Promise<
       key[task][letter(n)] = d.arm;
     }
   }
-  await writeFile(join(dir, "key.json"), JSON.stringify(key, null, 2) + "\n");
+  await writeFile(join(dir, "key.json"), JSON.stringify(missing.length ? { ...key, missing } : key, null, 2) + "\n");
+  return missing;
 }

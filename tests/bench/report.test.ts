@@ -94,6 +94,22 @@ describe("bench report", () => {
     expect(renderReport(summarize(one), one)).not.toContain("## Pairs");
   });
 
+  it("exportDiffs reports a passing run whose diff can't be read instead of dropping it silently", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pl-diffs-"));
+    await writeFile(join(dir, "ok"), "fine\n");
+    const rs = [
+      r({ config: "alpha", diffFile: join(dir, "ok") }),
+      r({ config: "beta", repeat: 2, diffFile: join(dir, "gone") }),
+      r({ config: "gamma", repeat: 3 }),
+    ];
+    const missing = await exportDiffs(rs, join(dir, "out"));
+    expect(missing.map((m) => [m.task, m.arm, m.repeat])).toEqual([["t", "beta", 2], ["t", "gamma", 3]]);
+    expect(missing[0]!.reason).toContain("gone");
+    const key = JSON.parse(await readFile(join(dir, "out", "key.json"), "utf8"));
+    expect(key.missing).toEqual(missing);
+    expect(await readdir(join(dir, "out", "t"))).toEqual(["A.diff"]);
+  });
+
   it("exportDiffs hides which arm wrote which diff", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pl-diffs-"));
     const src = join(dir, "src");
