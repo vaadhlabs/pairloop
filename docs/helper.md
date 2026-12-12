@@ -11,7 +11,7 @@ roles:
     helper:
       endpoint: https://api.anthropic.com/v1
       api: anthropic
-      model: claude-haiku-4-5
+      model: claude-haiku-5-5
       api_key_env: ANTHROPIC_API_KEY
   reviewer:
     agent: claude-code

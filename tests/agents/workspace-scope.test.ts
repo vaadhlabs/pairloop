@@ -38,9 +38,27 @@ async function run(over: Partial<AgentTask>, workspace: boolean, opts: { workNam
   const r = await new CommandAgent("claude-code", PRESETS["claude-code"]!, rc(), echo).run(task);
   return { argv: (JSON.parse(r.stdout) as { argv: string[] }).argv, cwd, base };
 }
-const after = (argv: string[], flag: string) => argv[argv.indexOf(flag) + 1]!;
+const after = (argv: string[], flag: string) => {
+  const joined = argv.find((a) => a.startsWith(`${flag}=`));
+  return joined ? joined.slice(flag.length + 1) : argv[argv.indexOf(flag) + 1]!;
+};
 
 describe("workspace scope", () => {
+  it("scope: a workspace implementer with a helper gets one --allowedTools holding the read rules and the helper", async () => {
+    const { argv, cwd } = await run({ role: "implementer", mode: "edit", mcpConfigPath: "/x/mcp.json" }, true);
+    const flags = argv.filter((a) => a === "--allowedTools" || a.startsWith("--allowedTools="));
+    expect(flags).toHaveLength(1);
+    const allow = after(argv, "--allowedTools").split(",");
+    expect(allow).toContain(`Read(/${cwd}/**)`);
+    expect(allow).toContain("mcp__pairloop-helper");
+  });
+
+  it("scope: a read-only reviewer with a helper gets one --allowedTools holding Read, Grep, Glob and the helper", async () => {
+    const { argv } = await run({ mcpConfigPath: "/x/mcp.json" }, false);
+    expect(argv.filter((a) => a === "--allowedTools" || a.startsWith("--allowedTools="))).toEqual(["--allowedTools=Read,Grep,Glob,mcp__pairloop-helper"]);
+    expect(argv).toContain("--mcp-config=/x/mcp.json");
+  });
+
   it("scope: a workspace run gives claude-code read rules limited to the working folder", async () => {
     const { argv, cwd, base } = await run({}, true);
     const allow = after(argv, "--allowedTools").split(",");
@@ -130,7 +148,7 @@ describe("workspace scope", () => {
     const { argv, cwd } = await run({}, true, { workName: "my work" });
     const tok = after(argv, "--allowedTools");
     expect(tok).toContain(`Read(/${cwd}/**)`);
-    expect(argv.filter((a) => a.includes("my work"))).toEqual([tok]);
+    expect(argv.filter((a) => a.includes("my work"))).toEqual([`--allowedTools=${tok}`]);
   });
 
   it("scope: a folder the rule can't hold is left out and one warning names it", async () => {

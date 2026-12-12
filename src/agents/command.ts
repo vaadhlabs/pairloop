@@ -110,6 +110,32 @@ function hideSecrets(res: AgentResult, rc: RoleConfig): AgentResult {
   return { ...res, stdout: hide(res.stdout), stderr: hide(res.stderr), ...(res.error ? { error: hide(res.error) } : {}) };
 }
 
+/**
+ * claude-code gets one `--allowedTools=<a,b,c>` however many parts want to add to it (the read-only list or the workspace
+ * read rules, and the helper's tools). The merged flag sits where the first one was; the `=` form keeps the variadic
+ * flag from swallowing a positional argument after it.
+ */
+export function mergeAllowedTools(argv: string[]): string[] {
+  const rules: string[] = [];
+  const rest: string[] = [];
+  let at = -1;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    let value: string | undefined;
+    if (a === "--allowedTools" && i + 1 < argv.length) value = argv[++i]!;
+    else if (a.startsWith("--allowedTools=")) value = a.slice("--allowedTools=".length);
+    if (value === undefined) {
+      rest.push(a);
+      continue;
+    }
+    if (at < 0) at = rest.length;
+    rules.push(...value.split(",").filter(Boolean));
+  }
+  if (at < 0) return argv;
+  rest.splice(at, 0, `--allowedTools=${[...new Set(rules)].join(",")}`);
+  return rest;
+}
+
 export class CommandAgent implements Agent {
   /**
    * `binOverride` is test-only: it replaces the preset's bin, e.g. [process.execPath, fixturePath].
@@ -206,8 +232,15 @@ export class CommandAgent implements Agent {
       const pointTo = win && this.preset.promptVia === "argv" ? await readablePromptFile(t, t.promptFile) : t.promptFile;
       const argv = [
         ...(this.binOverride ?? [this.preset.bin]),
-        ...this.preset.argv(t, this.rc, argvPrompt(pointTo, promptText, this.platform)),
-        ...(t.mcpConfigPath && this.preset.helperArgs ? this.preset.helperArgs(t.mcpConfigPath) : []),
+        ...(this.preset.bin === "claude"
+          ? mergeAllowedTools([
+              ...this.preset.argv(t, this.rc, argvPrompt(pointTo, promptText, this.platform)),
+              ...(t.mcpConfigPath && this.preset.helperArgs ? this.preset.helperArgs(t.mcpConfigPath) : []),
+            ])
+          : [
+              ...this.preset.argv(t, this.rc, argvPrompt(pointTo, promptText, this.platform)),
+              ...(t.mcpConfigPath && this.preset.helperArgs ? this.preset.helperArgs(t.mcpConfigPath) : []),
+            ]),
         ...(this.sessionFor(t)?.args ?? []),
         ...ruleArgs,
         ...(this.rc.extra_args ?? []),

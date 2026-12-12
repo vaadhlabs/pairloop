@@ -77,12 +77,12 @@ describe("command agent", () => {
     const task = await setup("plan it", { mode: "read_only", role: "reviewer", model: "opus" });
     const r = await new CommandAgent("claude-code", PRESETS["claude-code"]!, rc({ extra_args: ["--extra"] }), echo).run(task);
     const e = echoed(r.stdout);
-    expect(e.argv).toContain("--allowedTools");
+    expect(e.argv).toContain("--allowedTools=Read,Grep,Glob");
     expect(e.argv).not.toContain("acceptEdits");
     expect(e.argv).not.toContain("--permission-mode");
     const deny = e.argv[e.argv.indexOf("--disallowedTools") + 1]!.split(",");
     expect(deny).toEqual(expect.arrayContaining(["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"]));
-    expect(e.argv[e.argv.indexOf("--allowedTools") + 1]).not.toContain("Bash");
+    expect(e.argv.find((a) => a.startsWith("--allowedTools="))).not.toContain("Bash");
     expect(e.argv.slice(e.argv.indexOf("--model"), e.argv.indexOf("--model") + 2)).toEqual(["--model", "opus"]);
     expect(e.argv.at(-1)).toBe("--extra");
     expect(e.argv).toContain("RULES");
@@ -119,6 +119,7 @@ describe("command agent", () => {
     const argv = echoed(withIt.stdout).argv;
     expect(argv).toContain("--mcp-config=/x/mcp.json");
     expect(argv).toContain("--allowedTools=mcp__pairloop-helper");
+    expect(argv.filter((a) => a.startsWith("--allowedTools"))).toHaveLength(1);
     const without = await new CommandAgent("claude-code", PRESETS["claude-code"]!, rc(), echo).run(await setup());
     expect(echoed(without.stdout).argv.filter((a) => a.startsWith("--mcp-config") || a.includes("mcp__"))).toEqual([]);
     const other = await new CommandAgent("codex", PRESETS.codex!, rc(), echo).run(await setup("p", { mcpConfigPath: "/x/mcp.json" }));
