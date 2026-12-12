@@ -419,6 +419,79 @@ describe("loop", () => {
       expect(tail[2]).toBe(`Fix the cause, then pairloop resume ${id} runs build again.`);
     };
 
+    /** An endpoint that answers every request with `text`, as a plain JSON chat completion; counts the requests. */
+    async function says(text: string): Promise<{ base: string; asked: () => number }> {
+      let n = 0;
+      const server = createServer((req, res) => {
+        req.resume();
+        req.on("end", () => {
+          n++;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ choices: [{ message: { content: text }, finish_reason: "stop" }] }));
+        });
+      });
+      servers.push(server);
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      return { base: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, asked: () => n };
+    }
+
+    it("handover: a build whose edits can't be applied goes to the escalation agent, and the run carries on to test and review", async () => {
+      const { base, asked } = await says("I would need to read more files first.");
+      const r = await run({
+        planner: [{ output: PLAN() }],
+        implementer: new EndpointAgent({ endpoint: base, model: "m" }),
+        escalation: [score(3, 0)],
+        reviewer: [review("accept")],
+      });
+      expect(asked()).toBe(2); // the answer and its one retry
+      expect(r.exitCode).toBe(0);
+      expect(r.status).toMatchObject({ state: "accepted", round: 1, verdicts: ["accept"], handed_over: "no FILE or EDIT blocks in the reply" });
+      expect(r.status.rounds?.map((x) => x.label)).toEqual(["escalate"]);
+      expect(logs).toContain("[build] the implementer's edits couldn't be applied; handing this to fake");
+      const es = await entries(r.runId);
+      expect(es.map((e) => e.role)).toEqual(["planner", "implementer", "escalation", "tests", "reviewer"]);
+      expect(es.find((e) => e.role === "escalation")?.note).toBe("the implementer's edits couldn't be applied");
+      const prompt = await readFile(join(root, ".pairloop", "runs", r.runId, "escalate-prompt.md"), "utf8");
+      expect(prompt).toContain("## Why the implementer stopped\n\nIts edits couldn't be applied, so nothing it wrote in its last step was kept:\n\nno FILE or EDIT blocks in the reply");
+    });
+
+    it("handover: a fix whose edits can't be applied goes to the escalation agent with the latest findings", async () => {
+      const { base } = await says("=== EDIT: score.txt ===\n<<<<<<< SEARCH\nnot in the file\n=======\n3 0\n>>>>>>> REPLACE\n=== END EDIT ===\n");
+      let calls = 0;
+      const endpoint = new EndpointAgent({ endpoint: base, model: "m" });
+      const implementer: Agent = { name: "endpoint", run: (t) => (calls++ === 0 ? new FakeAgent([score(2, 1)]).run(t) : endpoint.run(t)) };
+      const r = await run({
+        planner: [{ output: PLAN() }],
+        implementer,
+        escalation: [score(3, 0)],
+        reviewer: [review("fix", [must("R1.1", "one test fails")]), review("accept")],
+      });
+      expect(r.exitCode).toBe(0);
+      expect(r.status.rounds?.map((x) => x.label)).toEqual(["build", "escalate"]);
+      expect(logs).toContain("[fix] the implementer's edits couldn't be applied; handing this to fake");
+      const prompt = await readFile(join(root, ".pairloop", "runs", r.runId, "escalate-prompt.md"), "utf8");
+      expect(prompt).toContain("R1.1 one test fails");
+      expect(prompt).toContain("the edits could not be applied after one retry, so nothing was written:\n- score.txt: the SEARCH text isn't in score.txt");
+    });
+
+    it("handover: with no escalation agent, edits that can't be applied still end the run in error", async () => {
+      await config({ escalation: false });
+      const { base } = await says("no blocks here");
+      const r = await run({ planner: [{ output: PLAN() }], implementer: new EndpointAgent({ endpoint: base, model: "m" }), escalation: null });
+      expect(r.exitCode).toBe(1);
+      expect(r.status).toMatchObject({ state: "error", step: "build", reason: "implementer failed: no FILE or EDIT blocks in the reply" });
+      expect(r.status.handed_over).toBeUndefined();
+    });
+
+    it("handover: an endpoint that refuses the connection is never escalated, even with an escalation agent", async () => {
+      // an empty script: escalating would fail the run with "fake agent script exhausted" instead
+      const r = await run({ planner: [{ output: PLAN() }], implementer: new EndpointAgent({ endpoint: "http://127.0.0.1:1/v1", model: "m" }), escalation: [] });
+      expect(r.exitCode).toBe(1);
+      expect(r.status.reason).toBe("implementer failed: no answer from http://127.0.0.1:1/v1 (connection refused)");
+      expect((await entries(r.runId)).map((e) => e.role)).toEqual(["planner", "implementer"]);
+      expect(logs.some((l) => l.includes("handing this to"))).toBe(false);
+    });
+
     it("an endpoint that refuses the connection names the endpoint and the reason", async () => {
       const { r, tail, error } = await failed(new EndpointAgent({ endpoint: "http://alice:s3cret-pw@127.0.0.1:1/v1", model: "m" }));
       expect(tail[0]).toBe("Error during build: implementer failed: no answer from http://127.0.0.1:1/v1 (connection refused)");

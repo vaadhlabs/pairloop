@@ -45,6 +45,11 @@ export type Status = {
    * from before 0.1.2, or when there was nothing to run.
    */
   baseline?: TestCounts;
+  /**
+   * Why the implementer's build or fix went to the escalation agent instead: its edits couldn't be applied. The
+   * escalation prompt says so.
+   */
+  handed_over?: string;
   /** What the reviews left for the person rather than the implementer, by title; printed at the end of the run. */
   notes?: Array<{ title: string; detail: string }>;
   /** A new run that hasn't checked its tests on the unchanged tree yet; its next step does that first. */

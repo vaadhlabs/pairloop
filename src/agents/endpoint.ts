@@ -541,12 +541,12 @@ export class EndpointAgent implements Agent {
       const firstTry = applied;
       applied = await apply(again.text);
       if (applied.failed.length) return writeFailed(applied, log);
-      if (!applied.blocks.length && !firstTry.blocks.length) return fail("no FILE or EDIT blocks in the reply", { stdout: log });
+      if (!applied.blocks.length && !firstTry.blocks.length) return fail("no FILE or EDIT blocks in the reply", { stdout: log, unusable: true });
       // a second answer with no blocks leaves the first answer's reasons as the ones to fix
       const reasons = applied.rejected.length ? applied.rejected.map(rejectedLine) : applied.blocks.length ? [] : [...firstTry.rejected.map(rejectedLine), "- the second answer had no FILE or EDIT blocks"];
-      if (reasons.length) return fail(`the edits could not be applied after one retry, so nothing was written:\n${reasons.join("\n")}`, { stdout: log });
+      if (reasons.length) return fail(`the edits could not be applied after one retry, so nothing was written:\n${reasons.join("\n")}`, { stdout: log, unusable: true });
     }
-    if (!applied.written.length) return fail("no FILE or EDIT blocks in the reply", { stdout: log });
+    if (!applied.written.length) return fail("no FILE or EDIT blocks in the reply", { stdout: log, unusable: true });
     return done({ stdout: log });
   }
 }

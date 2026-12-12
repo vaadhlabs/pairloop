@@ -13,7 +13,7 @@ const NO_GIT = "Do not commit, push, or run git commands that change history.";
 
 async function runAgent(
   ctx: StepContext,
-  o: { role: RoleName; agent: Agent; step: Step; n: number; promptFile: string; prompt: string; allowedPaths?: string[] },
+  o: { role: RoleName; agent: Agent; step: Step; n: number; promptFile: string; prompt: string; allowedPaths?: string[]; note?: string },
 ): Promise<AgentResult> {
   const rc = o.role === "escalation" ? ctx.config.roles.escalation : ctx.config.roles[o.role];
   const role = rc === "none" ? undefined : rc;
@@ -55,6 +55,7 @@ async function runAgent(
     ended: new Date().toISOString(),
     exit: res.exitCode,
     cost_usd: res.costUsd ?? null,
+    ...(o.note ? { note: o.note } : {}),
   });
   return { ...res, savedTo };
 }
@@ -117,7 +118,11 @@ async function latestRound(runDir: string): Promise<string | undefined> {
   return n > 0 ? readFile(join(runDir, `round-${n}.md`), "utf8") : undefined;
 }
 
-export async function runEscalation(ctx: StepContext, plan: Plan, review: Review | null, diff: string): Promise<AgentResult> {
+/**
+ * The escalation step. `handedOver` is why the implementer's last step came here instead of finishing (its edits
+ * couldn't be applied); the prompt and the log entry say so.
+ */
+export async function runEscalation(ctx: StepContext, plan: Plan, review: Review | null, diff: string, handedOver?: string): Promise<AgentResult> {
   const agent = ctx.agents.escalation;
   if (!agent) {
     return { ok: false, exitCode: null, timedOut: false, stdout: "", stderr: "", durationMs: 0, error: "no escalation agent" };
@@ -129,6 +134,7 @@ export async function runEscalation(ctx: StepContext, plan: Plan, review: Review
     `## User prompt\n\n${ctx.status.prompt}`,
     `## Plan\n\n${plan.raw}`,
     `## Latest review\n\n${round.trimEnd()}`,
+    ...(handedOver ? [`## Why the implementer stopped\n\nIts edits couldn't be applied, so nothing it wrote in its last step was kept:\n\n${handedOver.trim()}`] : []),
     `## Diff so far\n\n\`\`\`diff\n${capDiff(diff)}\n\`\`\``,
     "Finish the task; the implementer could not.",
     NO_GIT,
@@ -140,6 +146,7 @@ export async function runEscalation(ctx: StepContext, plan: Plan, review: Review
     n: 1,
     promptFile: join(ctx.runDir, "escalate-prompt.md"),
     prompt,
+    ...(handedOver ? { note: "the implementer's edits couldn't be applied" } : {}),
     allowedPaths: [...new Set([...plan.files, ...(review?.findings ?? []).map((f) => findingPath(f.where)).filter((p): p is string => !!p)])],
   });
 }

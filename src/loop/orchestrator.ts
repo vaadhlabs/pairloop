@@ -18,7 +18,7 @@ import { startWorkspaceRun, treeGoneMessage, unusedRunId } from "../run/workspac
 import { runBuild, runEscalation, runFix } from "../steps/build.js";
 import { PlanError, runPlanner, type Plan, type StepContext } from "../steps/plan.js";
 import { noteText, ReviewError, runReviewer, type Review } from "../steps/review.js";
-import { AgentFailure, agentFailure } from "../steps/output.js";
+import { AgentFailure, agentFailure, failureCause } from "../steps/output.js";
 import { stuckSignals } from "../steps/stuck.js";
 import { runTests } from "../steps/tests.js";
 import { baselineFailure, runBaseline, testCounts, testsFailed, testsFailedBeforeNotes } from "../steps/baseline.js";
@@ -537,6 +537,7 @@ async function buildStep(run: Run): Promise<Step> {
   run.log(`[build] ${agentName(run, "implementer")}`);
   const res = await runBuild(run.ctx, await loadPlan(run.dir));
   await warnStrays(run);
+  if (await handOver(run, res)) return "escalate";
   await checkAgent(run, "implementer", res);
   if (await unchanged(run)) return escalate(run, "stuck: no change", "build");
   await newRound(run, status.round === 0 ? "build" : `build-${status.round + 1}`);
@@ -548,6 +549,7 @@ async function fixStep(run: Run): Promise<Step> {
   run.log(`[fix] ${agentName(run, "implementer")}`);
   const res = await runFix(run.ctx, await loadPlan(run.dir), await readReview(run.dir, n), n);
   await warnStrays(run);
+  if (await handOver(run, res)) return "escalate";
   await checkAgent(run, "implementer", res);
   if (await unchanged(run)) return escalate(run, "stuck: no change", "fix");
   await newRound(run, `fix-${n}`);
@@ -559,7 +561,7 @@ async function escalateStep(run: Run): Promise<Step> {
   const review = status.last_review_round ? await readReview(run.dir, status.last_review_round) : null;
   const diff = await diffAt(run, "start");
   run.log(`[escalate] ${agentName(run, "escalation")}`);
-  const res = await runEscalation(run.ctx, await loadPlan(run.dir), review, diff);
+  const res = await runEscalation(run.ctx, await loadPlan(run.dir), review, diff, status.handed_over);
   await warnStrays(run);
   await checkAgent(run, "escalation", res);
   await newRound(run, "escalate");
@@ -741,6 +743,21 @@ async function warnStrays(run: Run): Promise<void> {
 
 async function unchanged(run: Run): Promise<boolean> {
   return (await diffAt(run, run.status.label ?? "start")) === "";
+}
+
+/**
+ * An implementer whose answer held no edits that could be applied hands its step to the escalation agent, when there
+ * is one: another model may well manage it. Anything else that failed (the endpoint unreachable, a timeout, an HTTP
+ * error, a missing program) is for the person to fix and still ends the run; escalating would only cost money. The
+ * escalation path runs once per run, as for any other escalation: its final review settles the run.
+ */
+async function handOver(run: Run, res: AgentResult): Promise<boolean> {
+  if (res.ok || !res.unusable || !run.agents.escalation) return false;
+  if (run.signal?.aborted) throw new Aborted();
+  await assertMembersUnmoved(run.members, heads(run), "implementer", treeOpts(run));
+  run.status.handed_over = failureCause(res);
+  run.log(`[${run.status.step}] the implementer's edits couldn't be applied; handing this to ${agentName(run, "escalation")}`);
+  return true;
 }
 
 /** A failed agent ends the run in error (exit 1); `resume` runs the step again. */

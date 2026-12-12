@@ -36,6 +36,11 @@ export type AgentResult = {
   costUsd?: number | null;
   durationMs: number;
   error?: string;
+  /**
+   * The agent answered, but its answer held no edits that could be applied (no blocks, or blocks still refused after
+   * the retry): a weak answer, not a broken connection, so another agent may do better. Never set with `ok`.
+   */
+  unusable?: true;
   /** Where the step saved this result (`<step>-<n>.out.txt`); set by the step, not the agent. */
   savedTo?: string;
 };
