@@ -502,21 +502,34 @@ describe("workspace runs", () => {
     expect(existsSync(treesOf(ws, first.runId))).toBe(false);
   });
 
-  it("ws run: the tests before any change run in each member that has a command; a failing one stops the run and is named", async () => {
-    await writeFile(join(folder, "api", "check.mjs"), CHECK);
+  it("ws run: the tests before any change run in each member that has a command; one that can't run stops the run and is named", async () => {
+    await writeFile(join(folder, "api", "check.mjs"), 'console.log("sh: vitest: command not found"); process.exit(127);\n');
     const ws = await workspace(["api", "web"], ["tests:", "  members:", '    api: "node check.mjs"']);
     const r = await run(ws, { planner: [], implementer: [], reviewer: [] });
     expect(r.exitCode).toBe(3);
     const dir = runDirOf(ws, r.runId);
-    expect(await readFile(join(dir, "tests-0-api.txt"), "utf8")).toBe("Tests: 0 passed, 1 failed");
+    expect(await readFile(join(dir, "tests-0-api.txt"), "utf8")).toBe("sh: vitest: command not found");
     expect(existsSync(join(dir, "tests-0-web.txt"))).toBe(false);
     expect(r.status.baseline).toEqual({
-      ran: true, exitCode: 1, passed: 0, failed: 1, timedOut: false,
-      members: [{ name: "api", command: "node check.mjs", exitCode: 1, passed: 0, failed: 1, timedOut: false }],
+      ran: true, exitCode: 127, passed: null, failed: null, timedOut: false,
+      members: [{ name: "api", command: "node check.mjs", exitCode: 127, passed: null, failed: null, timedOut: false }],
     });
     expect(logs).toContain("[test] before any change: api: node check.mjs");
-    expect(logs.find((l) => l.startsWith("[test] before any change: failed in "))).toMatch(/: api \(exit 1, see .*tests-0-api\.txt"?\)$/);
-    expect(logs).toContain("api: `node check.mjs` exited with code 1\nTests: 0 passed, 1 failed");
+    expect(logs.find((l) => l.startsWith("[test] before any change: failed in "))).toMatch(/: api \(exit 127, see .*tests-0-api\.txt"?\)$/);
+    expect(logs).toContain("api: `node check.mjs` exited with code 127\nsh: vitest: command not found");
+    await rm(join(folder, "api", "check.mjs"));
+  });
+
+  it("ws run: a member whose tests ran and failed before any change carries on", async () => {
+    await writeFile(join(folder, "api", "check.mjs"), CHECK);
+    const ws = await workspace(["api", "web"], ["tests:", "  members:", '    api: "node check.mjs"']);
+    const r = await run(ws, { planner: [{ output: PLAN }], implementer: [writes({ "api/a.txt": "x\n" })], reviewer: [review("ask_human")] });
+    expect(r.exitCode).toBe(3);
+    expect(r.status.reason).toMatch(/reviewer asks for a human/);
+    expect(r.status.baseline_environment).toBeUndefined();
+    expect(logs.find((l) => l.startsWith("[test] before any change: failed in "))).toMatch(
+      /^\[test\] before any change: failed in \d+\.\ds: api \(exit 1\); carrying on, since your prompt may be about these failures$/,
+    );
     await rm(join(folder, "api", "check.mjs"));
   });
 

@@ -375,7 +375,7 @@ describe("doctor", () => {
     log.mockClear();
     await doctorCommand(repo.root);
     expect(said()).toEqual([`ok   tests: ${baselineNote(true)}`]);
-    expect(baselineNote(true)).toMatch(/once before any change and stops if it fails.*--allow-failing-tests.*tests\.baseline: false/);
+    expect(baselineNote(true)).toMatch(/once before any change and stops if it can't run.*--allow-failing-tests.*tests\.baseline: false/);
     await writeFile(file, (await readFile(file, "utf8")).replace('tests: { command: "npm test" }', 'tests: { command: "npm test", baseline: false }'));
     log.mockClear();
     await doctorCommand(repo.root);

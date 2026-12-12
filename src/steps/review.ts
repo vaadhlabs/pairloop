@@ -190,18 +190,24 @@ function straySection(strays: string[]): string {
 
 /**
  * What the implementer can and can't do, and where the rest goes: the reviewer must not ask a fix round for
- * something only the person can change. With a failing baseline, the tests can't settle a must-fix on their own.
+ * something only the person can change. With tests that couldn't run before the change, the tests can't settle a
+ * must-fix on their own; with tests that ran and failed, they still have to pass before the run is accepted.
  */
-function reachSection(files: string[], baseline: TestResult | undefined): string {
+function reachSection(files: string[], baseline: TestResult | undefined, environment: boolean): string {
   const list = files.length ? files.map((f) => `- \`${f}\``).join("\n") : "- (the plan lists none)";
   const red = baseline?.ran && (baseline.timedOut || baseline.exitCode !== 0);
   return [
     "## What the implementer can change",
     `The implementer may write only these paths, and can't run commands or install packages:\n\n${list}`,
     "Problems that were there before the change, or that need something outside those paths (installing packages, editing files the implementer may not write, the environment), go under `notes` for the person, never in `findings` as must-fix.",
-    ...(red
+    ...(red && environment
       ? [
           "The tests already failed before the change (above), so failing tests alone don't show the change broke something: a failure that is in both outputs goes in `notes`. A must-fix about a test the change broke needs a `check` that runs that test alone, not the whole test command.",
+        ]
+      : []),
+    ...(red && !environment
+      ? [
+          "Some tests already failed before the change (above); the prompt may be about them. They ran, so the implementer can make them pass, and the run is only accepted once the test command passes. A failure in both outputs that the change should fix is a must-fix like any other; one the implementer can't reach from the paths above goes in `notes`.",
         ]
       : []),
   ].join("\n\n");
@@ -226,7 +232,7 @@ function buildPrompt(
     `## Diff\n\n\`\`\`diff\n${capDiff(input.diff)}\n\`\`\``,
     `## Test result\n\n${testSection(input.tests, !!ctx.workspace)}`,
     ...(input.baseline ? [`## Tests before the change\n\n${testSection(input.baseline, !!ctx.workspace)}`] : []),
-    reachSection(input.plan.files, input.baseline),
+    reachSection(input.plan.files, input.baseline, ctx.status.baseline_environment === true),
     ...(strays.length ? [straySection(strays)] : []),
   ];
   if (input.previous) {

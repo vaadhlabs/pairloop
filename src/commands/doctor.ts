@@ -287,7 +287,7 @@ async function speedLines(config: Config, roles: RoleName[], all: boolean): Prom
 /** What doctor says about tests.baseline when there is a test command. */
 export function baselineNote(on: boolean): string {
   return on
-    ? "a new run runs tests.command once before any change and stops if it fails (--allow-failing-tests carries on; tests.baseline: false skips the check for a slow suite)"
+    ? "a new run runs tests.command once before any change and stops if it can't run, such as a missing program or package (--allow-failing-tests carries on; tests.baseline: false skips the check for a slow suite)"
     : "tests.baseline is false, so a run doesn't check that the tests pass before its change";
 }
 

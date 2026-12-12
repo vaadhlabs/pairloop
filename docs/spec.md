@@ -62,7 +62,7 @@ loop:
 tests:
   command: "npm test"                       # null = no tests; shell string, run in project root
   timeout_s: 900
-  baseline: true                            # run the tests once before any change; stop when they fail
+  baseline: true                            # run the tests once before any change; stop when they can't run
 verify:
   allow: ["npm test", "npx vitest", "pytest", "go test", "cargo test"]   # prefixes a reviewer check may start with
 git:
@@ -79,13 +79,13 @@ A role entry is `{ agent, model?, endpoint?, api_key_env?, timeout_s?, extra_arg
 
 ## The loop
 
-1. **Start.** Refuse if a run is active (lock), if not a git repo, or if the tree is dirty and `require_clean` is true. Snapshot the starting state. With `tests.baseline` on (the default) and a test command, run it once on the unchanged tree as round 0 (`tests-0.txt`). If it fails, stop (exit 3) with the cause, unless the run was started with `--allow-failing-tests`; then carry on, tell the reviewer what failed before the change, and let the tests no longer hold the run back.
+1. **Start.** Refuse if a run is active (lock), if not a git repo, or if the tree is dirty and `require_clean` is true. Snapshot the starting state. With `tests.baseline` on (the default) and a test command, run it once on the unchanged tree as round 0 (`tests-0.txt`). If it can't run (output that says a program, package or test script is missing: `command not found`, `spawn … ENOENT`, `node_modules missing`, `Cannot find module` for a package, `No module named`, `Missing script`), stop (exit 3) with the cause, unless the run was started with `--allow-failing-tests`; then carry on, tell the reviewer what failed before the change, and let the tests no longer hold the run back. If it ran and failed, carry on (`carrying on, since your prompt may be about these failures`): the reviewer sees what failed before, and the tests gate the run as usual.
 2. **Plan.** The planner writes `plan.md` with these headings: `## Goal`, `## Files`, `## Steps`, `## Acceptance checks` (each a shell command in backticks), `## Difficulty` (easy, medium or hard). Missing headings get one retry with the error, then the run stops.
 3. **Gate.** If `difficulty_gate` is on and the plan says hard, skip to escalation; with no escalation agent, stop and ask the human.
 4. **Build.** The implementer gets the prompt, plan and its rules, and edits the project.
 5. **Test.** pairloop runs `tests.command` and saves the output. A run with `tests.command: null` skips this.
 6. **Review.** The reviewer gets the prompt, plan, the diff since the start snapshot, the test output and, from round 2 on, the previous findings. It must return findings as JSON (schema below) with a verdict: `accept`, `fix`, `escalate`, `replan` or `ask_human`.
-7. **Verify.** With `verify_findings` on, each must-fix finding's `check` runs if it starts with an allowed prefix. A must-fix whose check passes becomes should-fix (the check is evidence it is wrong). One whose check errors, times out, is missing or isn't allowed becomes should-fix, tagged `unverified`; the summary and `status.json` list these. At most `max_must_fix` remain must-fix. If `tests.command` is set and the latest test run failed (and the run isn't one started with `--allow-failing-tests` whose tests already failed before the change), a review that would accept becomes `fix` with a synthetic must-fix "Tests fail" whose check is the test command; it counts toward fix rounds like any other.
+7. **Verify.** With `verify_findings` on, each must-fix finding's `check` runs if it starts with an allowed prefix. A must-fix whose check passes becomes should-fix (the check is evidence it is wrong). One whose check errors, times out, is missing or isn't allowed becomes should-fix, tagged `unverified`; the summary and `status.json` list these. At most `max_must_fix` remain must-fix. If `tests.command` is set and the latest test run failed (and the run isn't one started with `--allow-failing-tests` whose tests couldn't run before the change), a review that would accept becomes `fix` with a synthetic must-fix "Tests fail" whose check is the test command; it counts toward fix rounds like any other.
 8. **Decide.**
    - `accept`, or no must-fix left, with the tests passing (or no test command): stop, success.
    - `fix` and rounds left: snapshot, send the findings to the implementer, go to 5.
@@ -128,7 +128,7 @@ A role entry is `{ agent, model?, endpoint?, api_key_env?, timeout_s?, extra_arg
 
 `severity` is `must_fix`, `should_fix` or `optional`. `status` is `fixed`, `partly_fixed`, `not_fixed` or `worse`. Prompt or plan issues with a `fix` verdict are not sent to the implementer; they turn the verdict into `replan` or `ask_human`.
 
-`notes` (optional) are for the person, not the implementer: problems that were there before the change, or that need something outside the paths the implementer may write (installing packages, other files, the environment). The review prompt lists those paths, says the implementer can't run commands or install packages, and shows the test result from before the change when there is one. Notes never go into a fix or escalation prompt; the run gathers them, once per title, and prints them at its end under `Notes for you:`. When the tests failed before the change (a run started with `--allow-failing-tests`), a must-fix whose check is the test command itself can't show the change broke anything, so it is moved to the notes before checks run and starts no fix round.
+`notes` (optional) are for the person, not the implementer: problems that were there before the change, or that need something outside the paths the implementer may write (installing packages, other files, the environment). The review prompt lists those paths, says the implementer can't run commands or install packages, and shows the test result from before the change when there is one. Notes never go into a fix or escalation prompt; the run gathers them, once per title, and prints them at its end under `Notes for you:`. When the tests couldn't run before the change (a run started with `--allow-failing-tests`), a must-fix whose check is the test command itself can't show the change broke anything, so it is moved to the notes before checks run and starts no fix round.
 
 `round-<n>.md` renders this as: summary, previous-round status table, Must fix, Should fix, Optional, each finding with Where / Problem / Why it matters / Fix / Check, then prompt and plan issues and the notes for you.
 
@@ -171,7 +171,7 @@ Save validates against the same schema as `loadConfig` and shows errors next to 
 
 Safety: the server listens on 127.0.0.1 only, on a free port, and every request must carry a random token that `pairloop ui` puts in the URL it opens. Requests with any other `Host` header are refused. It never shows a key's value, only whether the variable is set. It stops when the terminal is closed or after 30 minutes idle. Starting a run from the page is not in v1; runs start from the editor or the CLI.
 
-Exit codes: 0 accepted; 3 stopped for the human (the tests fail before any change; ask_human; a hard plan with no escalation agent; stuck or ran out of fix rounds with no escalation agent; escalated and the escalation still didn't pass the final review; a read-only role changed files; the plan is still invalid after one retry; the reviewer's output can't be read; a second replan; an agent made a commit or switched branches); 1 error, including an agent or tool that failed (non-zero exit, timeout, missing program, HTTP error). An errored run is saved and `resume` runs the failed step again.
+Exit codes: 0 accepted; 3 stopped for the human (the tests fail before any change because they can't run; ask_human; a hard plan with no escalation agent; stuck or ran out of fix rounds with no escalation agent; escalated and the escalation still didn't pass the final review; a read-only role changed files; the plan is still invalid after one retry; the reviewer's output can't be read; a second replan; an agent made a commit or switched branches); 1 error, including an agent or tool that failed (non-zero exit, timeout, missing program, HTTP error). An errored run is saved and `resume` runs the failed step again.
 
 ## Detection (`pairloop init`)
 

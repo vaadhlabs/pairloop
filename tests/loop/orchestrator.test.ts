@@ -22,6 +22,11 @@ console.log(\`Tests: \${p} passed, \${f} failed\`);
 process.exit(f > 0 ? 1 : 0);
 `;
 
+/** check.mjs as a project without its installs: until score.txt exists the test runner isn't there at all. */
+const ENV_CHECK = `import { existsSync } from "node:fs";
+if (!existsSync("score.txt")) { console.log("sh: vitest: command not found"); process.exit(127); }
+${CHECK}`;
+
 const PLAN = (difficulty = "easy") =>
   `## Goal\nMake the tests pass.\n\n## Files\n- \`score.txt\`\n\n## Steps\n1. Write score.txt\n\n## Acceptance checks\n- \`node check.mjs\`\n\n## Difficulty\n${difficulty}\n`;
 
@@ -91,6 +96,20 @@ function agents(s: Script): Record<RoleName, Agent | null> {
     return Array.isArray(v) ? new FakeAgent(v) : v;
   };
   return { planner: pick("planner"), implementer: pick("implementer"), reviewer: pick("reviewer"), escalation: pick("escalation") };
+}
+
+/** Commits what a test set up before its run; the run itself must still leave HEAD and every branch alone. */
+async function commitSetup(): Promise<void> {
+  await git("add", "-A");
+  await git("commit", "-q", "-m", "setup");
+  head = await git("rev-parse", "HEAD");
+  branches = await git("for-each-ref", "refs/heads", "refs/tags");
+}
+
+/** The tests can't run until a step writes score.txt, the way a project without node_modules fails. */
+async function brokenEnvironment(): Promise<void> {
+  await writeFile(join(root, "check.mjs"), ENV_CHECK);
+  await commitSetup();
 }
 
 const run = (s: Script, signal?: AbortSignal) =>
@@ -821,30 +840,24 @@ describe("loop", () => {
   });
   describe("the tests before any change", () => {
     const runDirOf = (id: string) => join(root, ".pairloop", "runs", id);
-    /** Commits what a test set up before its run; the run itself must still leave HEAD and every branch alone. */
-    const commitSetup = async () => {
-      await git("add", "-A");
-      await git("commit", "-q", "-m", "setup");
-      head = await git("rev-parse", "HEAD");
-      branches = await git("for-each-ref", "refs/heads", "refs/tags");
-    };
 
-    it("baseline: failing tests stop a new run with exit 3 before any agent works, and say why and what to do", async () => {
+    it("baseline: tests that can't run stop a new run with exit 3 before any agent works, and say why and what to do", async () => {
       await config({ baseline: true });
+      await brokenEnvironment();
       // no step may run: an empty script fails the run with exit 1 if one is called
       const r = await run({ planner: [], implementer: [], reviewer: [] });
       expect(r.exitCode).toBe(3);
-      expect(r.status).toMatchObject({ state: "stopped", step: "plan", round: 0, baseline_due: true, baseline: { ran: true, exitCode: 1, passed: 0, failed: 1 } });
+      expect(r.status).toMatchObject({ state: "stopped", step: "plan", round: 0, baseline_due: true, baseline_environment: true, baseline: { ran: true, exitCode: 127 } });
       expect(r.status.reason).toBe("the tests fail before any change; fix them, or start the run again with --allow-failing-tests");
       expect(existsSync(join(runDirOf(r.runId), "tests-0.txt"))).toBe(true);
       const es = await entries(r.runId);
       expect(es.map((e) => [e.role, e.step, e.note])).toEqual([["tests", "test", "baseline"]]);
       expect(logs).toContain("[test] before any change: node check.mjs");
-      expect(logs.find((l) => l.startsWith("[test] before any change: failed (exit 1) in "))).toMatch(/ — see .*tests-0\.txt$/);
+      expect(logs.find((l) => l.startsWith("[test] before any change: failed (exit 127) in "))).toMatch(/ — see .*tests-0\.txt$/);
       const at = logs.indexOf("Your tests fail before any change, so pairloop can't tell whether its change works.");
       expect(at).toBeGreaterThan(0);
       // the cause comes just before: the command, its exit code and the last lines of its output
-      expect(logs[at - 1]).toBe("`node check.mjs` exited with code 1\nTests: 0 passed, 1 failed");
+      expect(logs[at - 1]).toBe("`node check.mjs` exited with code 127\nsh: vitest: command not found");
       expect(logs[at + 1]).toBe(
         "Fix that first (for example install dependencies), or narrow tests.command to the part you're changing, or run with --allow-failing-tests.",
       );
@@ -863,6 +876,51 @@ describe("loop", () => {
       expect(logs.at(logs.indexOf("Your tests fail before any change, so pairloop can't tell whether its change works.") + 2)).toBe("Install dependencies: pnpm install");
     });
 
+    it("baseline: Raj's pnpm output (vitest: command not found, node_modules missing) stops the run", async () => {
+      await config({ baseline: true });
+      const out = join(import.meta.dirname, "..", "fixtures", "baseline", "pnpm-vitest-missing.txt");
+      const file = join(root, ".pairloop", "config.yaml");
+      await writeFile(file, (await readFile(file, "utf8")).replace('command: "node check.mjs"', `command: "cat '${out}'; exit 1"`));
+      await commitSetup();
+      const r = await run({ planner: [], implementer: [], reviewer: [] });
+      expect(r.exitCode).toBe(3);
+      expect(r.status.reason).toBe("the tests fail before any change; fix them, or start the run again with --allow-failing-tests");
+    });
+
+    it("baseline: Python's ModuleNotFoundError stops the run", async () => {
+      await config({ baseline: true });
+      const file = join(root, ".pairloop", "config.yaml");
+      await writeFile(file, (await readFile(file, "utf8")).replace('command: "node check.mjs"', `command: "echo \\"E   ModuleNotFoundError: No module named 'requests'\\"; exit 2"`));
+      await commitSetup();
+      const r = await run({ planner: [], implementer: [], reviewer: [] });
+      expect(r.exitCode).toBe(3);
+      expect(r.status).toMatchObject({ state: "stopped", baseline_environment: true, baseline: { exitCode: 2 } });
+      expect(logs.some((l) => l.startsWith("[plan]"))).toBe(false);
+    });
+
+    it("baseline: tests that ran and failed carry on, still gate the run, and it ends accepted once the implementer fixes them", async () => {
+      await config({ baseline: true });
+      // check.mjs fails with an assertion-style count until score.txt says otherwise
+      const r = await run({
+        planner: [{ output: PLAN() }],
+        implementer: [score(2, 1), score(3, 0)],
+        reviewer: [review("accept"), review("accept")],
+      });
+      expect(r.exitCode).toBe(0);
+      expect(r.status).toMatchObject({ state: "accepted", baseline: { exitCode: 1, passed: 0, failed: 1 } });
+      expect(r.status.baseline_environment).toBeUndefined();
+      expect(r.status.baseline_due).toBeUndefined();
+      expect(logs.find((l) => l.startsWith("[test] before any change: failed"))).toMatch(
+        /^\[test\] before any change: failed \(exit 1\) in \d+\.\ds; carrying on, since your prompt may be about these failures$/,
+      );
+      // the reviewer accepted with one test still failing; the tests held the run back for a fix round all the same
+      expect(r.status.verdicts).toEqual(["fix", "accept"]);
+      const prompt = await readFile(join(runDirOf(r.runId), "review-prompt-1.md"), "utf8");
+      expect(prompt).toContain("## Tests before the change");
+      expect(prompt).toContain("Some tests already failed before the change (above); the prompt may be about them.");
+      expect(r.status.notes).toBeUndefined();
+    });
+
     it("baseline: passing tests are recorded as round 0 and the run goes on to plan", async () => {
       await config({ baseline: true });
       await writeFile(join(root, "score.txt"), "1 0\n");
@@ -876,15 +934,16 @@ describe("loop", () => {
       expect(logs.find((l) => l.startsWith("[test] before any change: passed in "))).toMatch(/^\[test\] before any change: passed in \d+\.\ds$/);
     });
 
-    it("baseline: --allow-failing-tests carries on, and the tests then don't hold the run back", async () => {
+    it("baseline: --allow-failing-tests carries on past tests that can't run, and the tests then don't hold the run back", async () => {
       await config({ baseline: true });
+      await brokenEnvironment();
       const r = await runLoop(root, "make the tests pass", {
         agents: agents({ planner: [{ output: PLAN() }], implementer: [score(2, 1)], reviewer: [review("accept")] }),
         log: (m) => logs.push(m),
         allowFailingTests: true,
       });
       expect(r.exitCode).toBe(0);
-      expect(r.status).toMatchObject({ state: "accepted", allow_failing_tests: true, baseline: { exitCode: 1 }, verdicts: ["accept"] });
+      expect(r.status).toMatchObject({ state: "accepted", allow_failing_tests: true, baseline_environment: true, baseline: { exitCode: 127 }, verdicts: ["accept"] });
       expect(logs).toContain("[test] carrying on (--allow-failing-tests): the tests won't hold this run back, and the reviewer sees what failed before the change");
     });
 
@@ -898,6 +957,7 @@ describe("loop", () => {
 
     it("baseline: resuming a run the check stopped checks again; once it passes the run goes on", async () => {
       await config({ baseline: true });
+      await brokenEnvironment();
       const stopped = await run({ planner: [], implementer: [], reviewer: [] });
       expect(stopped.exitCode).toBe(3);
       await writeFile(join(root, "score.txt"), "1 0\n"); // the person fixes the suite
@@ -908,6 +968,7 @@ describe("loop", () => {
       });
       expect(r.exitCode).toBe(0);
       expect(r.status.baseline).toMatchObject({ exitCode: 0 });
+      expect(r.status.baseline_environment).toBeUndefined();
       expect(logs.some((l) => l.startsWith("[test] before any change: passed"))).toBe(true);
     });
 
@@ -956,8 +1017,9 @@ describe("loop", () => {
       expect(at).toBe(logs.length - 4);
     });
 
-    it("notes: with tests that failed before the change, a must-fix checked by the test command starts no fix round", async () => {
+    it("notes: with tests that couldn't run before the change, a must-fix checked by the test command starts no fix round", async () => {
       await config({ baseline: true });
+      await brokenEnvironment();
       const r = await runLoop(root, "make the tests pass", {
         agents: agents({
           planner: [{ output: PLAN() }],
@@ -978,8 +1040,9 @@ describe("loop", () => {
       expect(saved.notes).toHaveLength(1);
     });
 
-    it("notes: a must-fix with its own narrower check still starts a fix round when the tests failed before", async () => {
+    it("notes: a must-fix with its own narrower check still starts a fix round when the tests couldn't run before", async () => {
       await config({ baseline: true });
+      await brokenEnvironment();
       const r = await runLoop(root, "make the tests pass", {
         agents: agents({
           planner: [{ output: PLAN() }],

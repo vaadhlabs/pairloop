@@ -54,7 +54,15 @@ export type Status = {
   notes?: Array<{ title: string; detail: string }>;
   /** A new run that hasn't checked its tests on the unchanged tree yet; its next step does that first. */
   baseline_due?: true;
-  /** The run carries on when the tests fail before any change (--allow-failing-tests); the tests then never gate. */
+  /**
+   * The tests before any change couldn't run (a missing program, package or test script), as opposed to tests that ran
+   * and failed. Such a run stops unless started with --allow-failing-tests.
+   */
+  baseline_environment?: true;
+  /**
+   * The run carries on when the tests can't run before any change (--allow-failing-tests); the tests then never gate.
+   * Tests that ran and failed before the change carry on without it and still gate.
+   */
   allow_failing_tests?: true;
   /** A workspace run applied member by member: the members whose patch is already in their repo's working tree. */
   applied?: string[];

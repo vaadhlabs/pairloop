@@ -26,7 +26,7 @@ const program = new Command();
 program.name(NAME).version(VERSION).showHelpAfterError();
 program.option("--workspace <file>", "work across the repos listed in a .code-workspace file (every command but bench, install, mcp and workspace new takes it)");
 program.option("--here", "a run: work in your own tree for this run, even when worktree.default is true");
-program.option("--allow-failing-tests", "a run: carry on when the tests fail before any change; they then don't hold the run back");
+program.option("--allow-failing-tests", "a run: carry on when the tests can't run before any change (a missing program or package); they then don't hold the run back");
 
 /** --allow-failing-tests, given before or after the prompt, or on `run`. */
 const allowFailing = (own?: boolean): boolean => own === true || program.opts<{ allowFailingTests?: boolean }>().allowFailingTests === true;
@@ -105,7 +105,7 @@ program
   .option("--worktree", "work in a worktree of your current tree and hand back a patch, so you can keep editing")
   .option("--here", "work in your own tree for this run, even when worktree.default is true")
   .option("--no-worktree", "the same as --here")
-  .option("--allow-failing-tests", "carry on when the tests fail before any change; they then don't hold the run back")
+  .option("--allow-failing-tests", "carry on when the tests can't run before any change (a missing program or package); they then don't hold the run back")
   .action((words: string[], opts: { file?: string; worktree?: boolean; allowFailingTests?: boolean }) =>
     execWs(async (root, ws) => {
       const worktree = worktreeChoice(opts.worktree);

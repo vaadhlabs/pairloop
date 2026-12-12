@@ -1,0 +1,19 @@
+
+> test
+> pnpm -r test
+
+Scope: 6 of 7 workspace projects
+admit-conformance test$ node --test test/*.test.mjs
+packages/cli test$ vitest run --coverage
+packages/gateway-templates test$ vitest run
+packages/otel-genai-cost test$ vitest run
+packages/gateway-templates test: sh: vitest: command not found
+packages/cli test: sh: vitest: command not found
+/home/dev/integrations/packages/gateway-templates:
+ ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL  @tensorcost/gateway-templates@0.1.0 test: `vitest run`
+spawn ENOENT
+ WARN   Local package.json exists, but node_modules missing, did you mean to install?
+spec/admit test$ node --test test/*.test.mjs
+packages/otel-genai-cost test: sh: vitest: command not found
+ WARN   Local package.json exists, but node_modules missing, did you mean to install?
+ WARN   Local package.json exists, but node_modules missing, did you mean to install?

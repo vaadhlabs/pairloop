@@ -130,7 +130,7 @@ export async function startMcpServer(opts: { root: string; transport?: Transport
         allow_failing_tests: z
           .boolean()
           .optional()
-          .describe("carry on when the tests fail before any change; the reviewer is told what failed, and the tests don't hold the run back. Left out: such a run stops before any agent works"),
+          .describe("carry on when the tests can't run before any change (a missing program, package or test script); the reviewer is told what failed, and the tests don't hold the run back. Left out: such a run stops before any agent works. Tests that run and fail never stop a run"),
         workspace: WORKSPACE,
       },
     },

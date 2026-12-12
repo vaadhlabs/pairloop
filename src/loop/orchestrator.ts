@@ -21,7 +21,7 @@ import { noteText, ReviewError, runReviewer, type Review } from "../steps/review
 import { AgentFailure, agentFailure, failureCause } from "../steps/output.js";
 import { stuckSignals } from "../steps/stuck.js";
 import { runTests } from "../steps/tests.js";
-import { baselineFailure, runBaseline, testCounts, testOutcome, testsFailed, testsFailedBeforeNotes } from "../steps/baseline.js";
+import { baselineFailure, environmentFailure, runBaseline, testCounts, testOutcome, testsFailedBeforeNotes } from "../steps/baseline.js";
 import { loadPlan, readReview, readReviewIfAny, testResult } from "./files.js";
 import { bestRoundMessage, filesChangedText, nextLines, patchFiles, summaryLines, workspaceLines, worktreeLines, writeResultPatches } from "./finish.js";
 import { Aborted, assertMembersUnmoved, headState, readOnly, requireGreenTests, Stop, unverifiedOf, verifyOrRestore, type TreeOpts } from "./guard.js";
@@ -475,17 +475,21 @@ async function end(run: Run, state: Status["state"], exitCode: LoopResult["exitC
 
 /**
  * A new run's first step: the tests on the unchanged tree (tests-0.txt), so a suite that already fails can't pass
- * for something the change broke. When they fail the run stops before any agent works, unless it was started with
- * --allow-failing-tests. A run resumed after that stop checks again; one from before 0.1.2 never does.
+ * for something the change broke. When they couldn't run (a missing program, package or test script) the run stops
+ * before any agent works, unless it was started with --allow-failing-tests. Tests that ran and failed carry on: the
+ * prompt may be about them, and they still gate the run at the end. A run resumed after that stop checks again; one
+ * from before 0.1.2 never does.
  */
 async function baselineStep(run: Run): Promise<Step> {
   const { status } = run;
   if (run.config.tests.baseline) {
     const t = await runBaseline(run.ctx);
     if (run.signal?.aborted) throw new Aborted();
+    delete status.baseline_environment;
     if (t) {
       status.baseline = testCounts(t);
-      if (testsFailed(t)) {
+      if (environmentFailure(t)) {
+        status.baseline_environment = true;
         if (!status.allow_failing_tests) {
           for (const line of baselineFailure(run.ctx, t)) run.log(line);
           throw new Stop("the tests fail before any change; fix them, or start the run again with --allow-failing-tests");
@@ -602,8 +606,8 @@ async function reviewStep(run: Run, final: boolean): Promise<Step> {
   review = before.review;
   for (const f of before.moved) run.log(`[${final ? "final review" : "review"}] ${f.id} ${f.title}: the tests already failed before the change, so it goes in the notes for you`);
   review = await verifyOrRestore(run.ctx, review, status.round);
-  // tests that failed before the change don't gate a run started with --allow-failing-tests; the reviewer saw both
-  if (!(status.allow_failing_tests && status.baseline && testsFailed(status.baseline))) review = await requireGreenTests(run.ctx, review, tests, status.round);
+  // tests that couldn't run before the change don't gate a run started with --allow-failing-tests; the reviewer saw both
+  if (!(status.allow_failing_tests && status.baseline_environment)) review = await requireGreenTests(run.ctx, review, tests, status.round);
   const unverified = unverifiedOf(review);
   if (unverified.length) status.unverified = unverified;
   else delete status.unverified;

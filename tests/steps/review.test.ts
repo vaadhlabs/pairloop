@@ -208,7 +208,9 @@ describe("review", () => {
   it("review: with tests that failed before the change, the reviewer sees both outputs and is told what that means", async () => {
     const baseline: TestResult = { ran: true, exitCode: 1, passed: null, failed: null, timedOut: false, outputTail: "sh: vitest: command not found" };
     const red = { ...tests, exitCode: 1, outputTail: "AFTER-TAIL" };
-    await runReviewer(ctx(new FakeAgent([{ output: JSON.stringify(review({ verdict: "accept", findings: [] })) }])), 1, { plan, diff: "", tests: red, baseline });
+    const c = ctx(new FakeAgent([{ output: JSON.stringify(review({ verdict: "accept", findings: [] })) }]));
+    c.status.baseline_environment = true;
+    await runReviewer(c, 1, { plan, diff: "", tests: red, baseline });
     const said = await readFile(join(runDir, "review-prompt-1.md"), "utf8");
     const after = said.indexOf("AFTER-TAIL");
     const before = said.indexOf("## Tests before the change\n\nran: true, passed: unknown, failed: unknown, exit code: 1, timed out: false");
@@ -217,6 +219,18 @@ describe("review", () => {
     expect(said.indexOf("sh: vitest: command not found")).toBeGreaterThan(before);
     expect(said).toContain("The tests already failed before the change (above), so failing tests alone don't show the change broke something");
     expect(said).toContain("needs a `check` that runs that test alone, not the whole test command.");
+    expect(said).not.toContain("the prompt may be about them");
+  });
+
+  it("review: with tests that ran and failed before the change, the reviewer is told they still have to pass", async () => {
+    const baseline: TestResult = { ran: true, exitCode: 1, passed: 2, failed: 1, timedOut: false, outputTail: "FAIL test/sum.test.ts > adds\nTests: 2 passed, 1 failed" };
+    await runReviewer(ctx(new FakeAgent([{ output: JSON.stringify(review({ verdict: "accept", findings: [] })) }])), 1, { plan, diff: "", tests, baseline });
+    const said = await readFile(join(runDir, "review-prompt-1.md"), "utf8");
+    expect(said).toContain("## Tests before the change\n\nran: true, passed: 2, failed: 1, exit code: 1, timed out: false");
+    expect(said).toContain("FAIL test/sum.test.ts > adds");
+    expect(said).toContain("Some tests already failed before the change (above); the prompt may be about them.");
+    expect(said).toContain("the run is only accepted once the test command passes");
+    expect(said).not.toContain("a failure that is in both outputs goes in `notes`");
   });
 
   it("review: notes are kept, rendered last for the person, and an old findings file without them still reads", async () => {
