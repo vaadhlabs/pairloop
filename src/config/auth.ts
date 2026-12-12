@@ -1,21 +1,22 @@
 import { ROLES, type Config, type RoleConfig, type RoleName } from "./schema.js";
 
-const used = (config: Config): [RoleName, RoleConfig][] =>
-  ROLES.flatMap((r) => {
+/** The roles a run uses (`only` narrows it, as a solo bench arm runs the implementer alone); "none" is never used. */
+const used = (config: Config, only?: readonly RoleName[]): [RoleName, RoleConfig][] =>
+  (only ?? ROLES).flatMap((r) => {
     const rc = config.roles[r];
     return rc === "none" ? [] : [[r, rc] as [RoleName, RoleConfig]];
   });
 
 /** Roles that run a CLI tool on its sign-in. A role with an endpoint is paid in cash and never counts. */
-export function loginRoles(config: Config): RoleName[] {
-  return used(config)
+export function loginRoles(config: Config, only?: readonly RoleName[]): RoleName[] {
+  return used(config, only)
     .filter(([, rc]) => rc.agent && !rc.endpoint && rc.auth === "login")
     .map(([r]) => r);
 }
 
 /** One refusal per api_key role whose key variable is empty or unset. */
-export function missingKeys(config: Config): string[] {
-  return used(config)
+export function missingKeys(config: Config, only?: readonly RoleName[]): string[] {
+  return used(config, only)
     .filter(([, rc]) => rc.auth === "api_key" && rc.api_key_env && !process.env[rc.api_key_env])
     .map(([r, rc]) => `roles.${r}: auth api_key needs the variable ${rc.api_key_env}, which is not set`);
 }
@@ -24,8 +25,8 @@ export function missingKeys(config: Config): string[] {
  * What an unattended run (the queue, bench) says about roles on a login: one warning each, or with
  * unattended.require_api_key one refusal each.
  */
-export function unattendedLoginLines(config: Config): { lines: string[]; refuse: boolean } {
-  const roles = loginRoles(config);
+export function unattendedLoginLines(config: Config, only?: readonly RoleName[]): { lines: string[]; refuse: boolean } {
+  const roles = loginRoles(config, only);
   if (config.unattended.require_api_key) {
     return { refuse: roles.length > 0, lines: roles.map((r) => `roles.${r} uses a login; unattended.require_api_key is on`) };
   }

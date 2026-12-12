@@ -48,7 +48,7 @@ npm installs these tools as `.cmd` files, and Windows can't pass an argument wit
 
 ## Read-only roles
 
-`claude-code` uses its own sign-in (`claude auth login`) or `ANTHROPIC_API_KEY` from the environment; `api_key_env` is not used for it. `pairloop doctor` checks sign-in for `claude-code` and `cursor-agent`; if the check itself can't run or says nothing, doctor prints `warn ... could not check sign-in` and the exit code is unaffected.
+`claude-code` uses its own sign-in (`claude auth login`) by default. With `auth: api_key` it uses the key in the variable `api_key_env` names (see Running on an API key above); an `ANTHROPIC_API_KEY` that is merely set in your environment may be billed instead of your login, which `doctor` warns about. `pairloop doctor` checks sign-in for `claude-code` and `cursor-agent`; if the check itself can't run or says nothing, doctor prints `warn ... could not check sign-in` and the exit code is unaffected.
 
 The planner and reviewer must not edit files. A preset that cannot run read-only is refused in those two roles when the config loads: `grok`, `gemini`, `agy`, `aider` and `opencode` are fine as implementer or escalation, but not as planner or reviewer. Pick `claude-code`, `cursor-agent`, `codex`, an endpoint, or your own agent with a `read_only` command.
 

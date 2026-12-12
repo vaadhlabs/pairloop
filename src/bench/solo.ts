@@ -22,7 +22,7 @@ export async function runSolo(
   opts: { signal?: AbortSignal; agents?: LoopOptions["agents"] } = {},
 ): Promise<{ exitCode: 0 | 1; runDir: string; error?: string }> {
   const config = await loadConfig(tree);
-  const unset = missingKeys(config);
+  const unset = missingKeys(config, ["implementer"]);
   if (unset.length) throw new RunRefused(unset.join("\n"));
   const agent = opts.agents && "implementer" in opts.agents ? (opts.agents.implementer ?? null) : resolveAgent(config, "implementer");
   const { id, dir } = await createRun(tree, prompt, `solo-${newRunId()}`);

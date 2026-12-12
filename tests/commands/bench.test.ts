@@ -127,6 +127,20 @@ describe("bench command", () => {
     expect(await benchIds()).toEqual([]);
   });
 
+  it("bench: a solo arm checks only the implementer, so an unset key on another role doesn't stop it", async () => {
+    await addTask("a", "test -f out.txt");
+    const cfg = await writeCfg("s.yaml", "unattended: { require_api_key: false }");
+    await writeFile(cfg, (await readFile(cfg, "utf8")).replace("reviewer: { agent: claude-code }", "reviewer: { agent: claude-code, auth: api_key, api_key_env: PAIRLOOP_TEST_NO_SUCH_KEY }"));
+    await commitAll();
+    expect(await benchCommand(root, tasksDir, { config: [], solo: [cfg], repeat: 1 }, { agentsFor: agentsFor() })).toBe(0);
+    expect(out.join("\n")).not.toContain("PAIRLOOP_TEST_NO_SUCH_KEY");
+    expect(out.join("\n")).not.toContain("roles.reviewer");
+    // the same config as a loop arm uses the reviewer, so it is refused
+    out.length = 0;
+    expect(await benchCommand(root, tasksDir, { config: [cfg], repeat: 1 }, { agentsFor: agentsFor() })).toBe(1);
+    expect(out.join("\n")).toContain("s: roles.reviewer: auth api_key needs the variable PAIRLOOP_TEST_NO_SUCH_KEY");
+  });
+
   it("bench: refuses without --config", async () => {
     await addTask("a", "true");
     await commitAll();

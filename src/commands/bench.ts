@@ -73,12 +73,12 @@ export async function benchCommand(root: string, tasksDir: string, opts: BenchOp
     const loginNotes: string[] = [];
     arms.forEach((a, i) => {
       const c = armConfigs[i]!;
-      const login = unattendedLoginLines(c);
+      const login = unattendedLoginLines(c, a.mode === "solo" ? ["implementer"] : undefined);
       for (const l of login.lines) {
         if (login.refuse) refusals.push(`${a.name}: ${l}`);
         else loginNotes.push(`${a.name}: ${l}`);
       }
-      for (const l of missingKeys(c)) refusals.push(`${a.name}: ${l}`);
+      for (const l of missingKeys(c, a.mode === "solo" ? ["implementer"] : undefined)) refusals.push(`${a.name}: ${l}`);
     });
     if (refusals.length) throw new UserError(refusals.join("\n"));
     const loaded = await loadTasks(resolve(tasksDir)).catch((e: NodeJS.ErrnoException) => {
