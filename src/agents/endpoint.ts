@@ -7,6 +7,7 @@ import { visibleFiles } from "../git/git.js";
 import type { Agent, AgentResult, AgentTask } from "./types.js";
 import { splitUserinfo } from "../detect/detect.js";
 import { seconds } from "../util/time.js";
+import { addUsage, type Usage } from "../cost/usage.js";
 import { applyBlocks, isEdit, parseBlocks, type Block, type Rejected } from "./editor.js";
 import { splitMemberPath } from "../run/members.js";
 import { FILE_CAP, NOT_A_MEMBER, readMemberFiles, readVisibleFiles, TOTAL_CAP } from "./visible.js";
@@ -215,7 +216,7 @@ export function authHeaders(api: "openai" | "anthropic" | undefined, key: string
 }
 
 export type ChatResult =
-  | { ok: true; text: string; truncated?: true }
+  | { ok: true; text: string; truncated?: true; usage?: Usage }
   | { ok: false; error: string; stderr?: string; timedOut?: boolean };
 
 /** The first non-empty line of a text, capped, for a one-line error. */
@@ -251,8 +252,32 @@ class StreamError extends Error {
   }
 }
 
+/**
+ * The token counts in a `usage` object, in either API shape, laid over what is already known (a kind the object
+ * doesn't carry keeps its old value). OpenAI-style `prompt_tokens` includes the cached part, so input is the rest.
+ */
+function takeUsage(u: any, anthropic: boolean, known: Usage): Usage {
+  const out = { ...known };
+  if (!u || typeof u !== "object") return out;
+  const num = (v: unknown) => (typeof v === "number" ? v : null);
+  if (anthropic) {
+    if (num(u.input_tokens) !== null) out.input = u.input_tokens;
+    if (num(u.cache_creation_input_tokens) !== null) out.cacheWrite = u.cache_creation_input_tokens;
+    if (num(u.cache_read_input_tokens) !== null) out.cacheRead = u.cache_read_input_tokens;
+    if (num(u.output_tokens) !== null) out.output = u.output_tokens;
+  } else {
+    const cached = num(u.prompt_tokens_details?.cached_tokens);
+    if (num(u.prompt_tokens) !== null) {
+      out.input = cached === null ? u.prompt_tokens : Math.max(0, u.prompt_tokens - cached);
+      out.cacheRead = cached;
+    }
+    if (num(u.completion_tokens) !== null) out.output = u.completion_tokens;
+  }
+  return out;
+}
+
 /** What an answer came to: its text, whether it ended as the API says an answer ends, whether the output limit cut it. */
-type Answer = { text: string; finished: boolean; truncated: boolean };
+type Answer = { text: string; finished: boolean; truncated: boolean; usage?: Usage };
 
 /**
  * Reads server-sent events in either API shape, fed in pieces as they arrive: OpenAI-style `data: {...}` chunks
@@ -268,6 +293,8 @@ class EventReader {
   /** Output tokens as the server counted them, once it says. */
   private usage: number | null = null;
   private reported = -1;
+  /** Every token kind the stream has said so far; a kind it never said stays null. */
+  readonly counted: Usage = { input: null, cacheWrite: null, cacheRead: null, output: null };
 
   constructor(private onTokens?: (tokens: number, approx: boolean) => void) {}
 
@@ -318,6 +345,10 @@ class EventReader {
       throw new StreamError(data, typeof err?.message === "string" ? err.message : typeof err === "string" ? err : data);
     }
     if (json?.type === "message_stop") return (a.finished = true);
+    // message_start carries the input side, message_delta the output total (and sometimes the input side again)
+    if (json?.type === "message_start") Object.assign(this.counted, takeUsage(json.message?.usage, true, this.counted));
+    if (json?.type === "message_delta") Object.assign(this.counted, takeUsage(json.usage, true, this.counted));
+    if (json?.usage && json.type !== "message_start" && json.type !== "message_delta") Object.assign(this.counted, takeUsage(json.usage, false, this.counted));
     if (json?.type === "message_delta" && json.delta?.stop_reason === "max_tokens") a.truncated = true;
     // message_start's count is the answer's first token only; message_delta carries the total
     if (json?.type === "message_delta" && typeof json.usage?.output_tokens === "number") this.usage = json.usage.output_tokens;
@@ -341,8 +372,13 @@ class EventReader {
 async function readEvents(res: IncomingMessage, onTokens?: (tokens: number, approx: boolean) => void): Promise<Answer> {
   const reader = new EventReader(onTokens);
   res.setEncoding("utf8");
-  for await (const chunk of res as AsyncIterable<string>) if (reader.feed(chunk)) return reader.answer;
-  return reader.end();
+  for await (const chunk of res as AsyncIterable<string>) if (reader.feed(chunk)) return withUsage(reader);
+  reader.end();
+  return withUsage(reader);
+}
+
+function withUsage(reader: EventReader): Answer {
+  return { ...reader.answer, usage: reader.counted };
 }
 
 async function readAll(res: IncomingMessage): Promise<string> {
@@ -408,7 +444,7 @@ export async function chat(
   const body = anthropic
     ? { model, max_tokens: opts.maxTokens ?? 16000, stream: true, ...(system ? { system } : {}), messages: [{ role: "user", content: user }] }
     : {
-        model, stream: true, ...(opts.maxTokens ? outputLimit(base, opts.maxTokens) : {}),
+        model, stream: true, stream_options: { include_usage: true }, ...(opts.maxTokens ? outputLimit(base, opts.maxTokens) : {}),
         messages: [...(system ? [{ role: "system", content: system }] : []), { role: "user", content: user }],
       };
   const hide = (text: string) => scrub(text, [key, ...secrets], [...fragments, ...names]);
@@ -416,12 +452,23 @@ export async function chat(
   const signal = opts.signal ? AbortSignal.any([timeout, opts.signal]) : timeout;
   let answered = false;
   try {
-    const res = await post(url, headers, JSON.stringify(body), signal);
+    let res = await post(url, headers, JSON.stringify(body), signal);
     answered = true;
-    const status = res.statusCode ?? 0;
+    let status = res.statusCode ?? 0;
+    let errorBody: string | undefined;
+    if (status === 400 && !anthropic) {
+      // a server that doesn't know stream_options is asked once more without it; it then sends no usage
+      errorBody = await readAll(res);
+      if (/stream_options/i.test(errorBody)) {
+        const { stream_options: _unused, ...plain } = body as typeof body & { stream_options?: unknown };
+        res = await post(url, headers, JSON.stringify(plain), signal);
+        status = res.statusCode ?? 0;
+        errorBody = undefined;
+      }
+    }
     if (status < 200 || status >= 300) {
       // an error body can echo the key back; it never leaves here
-      const shown = hide(await readAll(res));
+      const shown = hide(errorBody ?? (await readAll(res)));
       const line = firstLine(shown);
       const location = status >= 300 && status < 400 && res.headers.location ? ` -> ${hide(res.headers.location)}` : "";
       return { ok: false, error: `HTTP ${status}${line ? `: ${line}` : ""}${location}`, stderr: shown };
@@ -434,7 +481,8 @@ export async function chat(
         // an event stream sent under another content type
         const reader = new EventReader(opts.onTokens);
         reader.feed(raw);
-        answer = reader.end();
+        reader.end();
+        answer = withUsage(reader);
       } else {
         let json: any;
         try {
@@ -444,14 +492,15 @@ export async function chat(
           return { ok: false, error: `the answer from ${base} is neither JSON nor an event stream: ${firstLine(shown, 200)}`, stderr: shown };
         }
         const truncated = anthropic ? json?.stop_reason === "max_tokens" : json?.choices?.[0]?.finish_reason === "length";
-        answer = { text: extractText(json, anthropic), finished: true, truncated };
+        answer = { text: extractText(json, anthropic), finished: true, truncated, usage: takeUsage(json?.usage, anthropic, { input: null, cacheWrite: null, cacheRead: null, output: null }) };
         const used = anthropic ? json?.usage?.output_tokens : json?.usage?.completion_tokens;
         opts.onTokens?.(typeof used === "number" ? used : Math.ceil(answer.text.length / 4), typeof used !== "number");
       }
     }
     // a clean close before the stream said it was done is still an answer cut short
     if (!answer.finished) return { ok: false, error: `the connection to ${base} closed before the answer finished` };
-    return answer.truncated ? { ok: true, text: answer.text, truncated: true } : { ok: true, text: answer.text };
+    const usage = answer.usage ?? { input: null, cacheWrite: null, cacheRead: null, output: null };
+    return answer.truncated ? { ok: true, text: answer.text, truncated: true, usage } : { ok: true, text: answer.text, usage };
   } catch (e) {
     if (timeout.aborted) return { ok: false, error: `timed out after ${seconds(opts.timeoutMs)} s`, timedOut: true };
     if (opts.signal?.aborted) return { ok: false, error: "aborted" };
@@ -474,8 +523,10 @@ export class EndpointAgent implements Agent {
 
   async run(task: AgentTask): Promise<AgentResult> {
     const start = Date.now();
+    // what the calls so far used: once an answer has come back it was paid for, whatever happens to it next
+    let spent: Partial<AgentResult> = {};
     const fail = (error: string, extra: Partial<AgentResult> = {}): AgentResult => ({
-      ok: false, exitCode: null, timedOut: false, stdout: "", stderr: "", durationMs: Date.now() - start, error, ...extra,
+      ok: false, exitCode: null, timedOut: false, stdout: "", stderr: "", durationMs: Date.now() - start, error, ...spent, ...extra,
     });
     const { rc } = this;
     const edit = task.mode === "edit";
@@ -507,11 +558,14 @@ export class EndpointAgent implements Agent {
     const sent = await chat(rc, key, task.model ?? rc.model, task.systemText, prompt, { timeoutMs: task.timeoutMs, signal: task.signal, ...tokenOpt });
     if (!sent.ok) return fail(sent.error, { ...(sent.stderr ? { stderr: sent.stderr } : {}), ...(sent.timedOut ? { timedOut: true } : {}) });
     const text = sent.text;
+    const model = task.model ?? rc.model;
+    let usage = sent.usage;
+    spent = { ...(usage ? { usage } : {}), model };
     // half a file block would be written as the whole file; a read-only step keeps what it got
     if (edit && sent.truncated) return fail("the model stopped at its output limit before finishing", { stdout: text });
 
     const done = (r: Partial<AgentResult>): AgentResult => ({
-      ok: true, exitCode: null, timedOut: false, stdout: text, stderr: "", durationMs: Date.now() - start, ...r,
+      ok: true, exitCode: null, timedOut: false, stdout: text, stderr: "", durationMs: Date.now() - start, ...spent, ...r,
     });
     if (!edit) {
       if (!text.trim()) return fail("empty reply from endpoint", { stdout: text });
@@ -548,6 +602,10 @@ export class EndpointAgent implements Agent {
         ? await chat(rc, key, task.model ?? rc.model, task.systemText, prompt + note, { timeoutMs: left, signal: task.signal, ...tokenOpt })
         : ({ ok: false, error: "", timedOut: true } as const);
       log = `${text}\n\n## retry\n${note}\n## second answer\n\n${again.ok ? again.text : ""}`;
+      if (again.ok) {
+        usage = addUsage(usage, again.usage);
+        spent = { ...(usage ? { usage } : {}), model };
+      }
       if (!again.ok) {
         if (again.timedOut) return fail(`timed out after ${seconds(task.timeoutMs)} s`, { stdout: log, timedOut: true });
         return fail(again.error, { stdout: log, ...(again.stderr ? { stderr: again.stderr } : {}) });

@@ -63,7 +63,7 @@ describe("endpoint agent", () => {
     expect(await readFile(t.outputFile!, "utf8")).toBe("the reply");
     expect(s.seen[0]!.url).toBe("/v1/chat/completions");
     expect(s.seen[0]!.headers.authorization).toBeUndefined();
-    expect(s.seen[0]!.body).toEqual({ model: "m1", stream: true, messages: [{ role: "system", content: "SYS" }, { role: "user", content: "PROMPT" }] });
+    expect(s.seen[0]!.body).toEqual({ model: "m1", stream: true, stream_options: { include_usage: true }, messages: [{ role: "system", content: "SYS" }, { role: "user", content: "PROMPT" }] });
   });
 
   it("endpoint: omits the system message when systemText is empty", async () => {
@@ -602,7 +602,7 @@ describe("endpoint chat: streamed answers", () => {
       res.end("data: [DONE]\n\n");
     });
     const r = await chat({ endpoint: s.base }, "", "m", "SYS", "hi", { timeoutMs: 20_000 });
-    expect(r).toEqual({ ok: true, text: "one two three four" });
+    expect(r).toMatchObject({ ok: true, text: "one two three four" });
   });
 
   it("a server that is slower than the role timeout gives timedOut, also mid-stream", async () => {
@@ -647,10 +647,10 @@ describe("endpoint chat: streamed answers", () => {
       res.end(JSON.stringify({ content: [{ type: "text", text: "héllo wörld" }, { type: "text", text: " — done" }] }));
     });
     const opts = { timeoutMs: 10_000 };
-    expect(await chat({ endpoint: oa.base }, "", "m", undefined, "hi", opts)).toEqual({ ok: true, text });
-    expect(await chat({ endpoint: an.base, api: "anthropic" }, "k", "m", undefined, "hi", opts)).toEqual({ ok: true, text });
-    expect(await chat({ endpoint: plainOa.base }, "", "m", undefined, "hi", opts)).toEqual({ ok: true, text });
-    expect(await chat({ endpoint: plainAn.base, api: "anthropic" }, "k", "m", undefined, "hi", opts)).toEqual({ ok: true, text });
+    expect(await chat({ endpoint: oa.base }, "", "m", undefined, "hi", opts)).toMatchObject({ ok: true, text });
+    expect(await chat({ endpoint: an.base, api: "anthropic" }, "k", "m", undefined, "hi", opts)).toMatchObject({ ok: true, text });
+    expect(await chat({ endpoint: plainOa.base }, "", "m", undefined, "hi", opts)).toMatchObject({ ok: true, text });
+    expect(await chat({ endpoint: plainAn.base, api: "anthropic" }, "k", "m", undefined, "hi", opts)).toMatchObject({ ok: true, text });
   });
 
   it("asks for a stream and keeps the auth headers as they were", async () => {
@@ -726,7 +726,7 @@ describe("endpoint chat: streamed answers", () => {
       res.writeHead(200, sse);
       res.end(`${oaChunk("all ")}data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "done" }, finish_reason: "stop" }] })}\n\n`);
     });
-    expect(await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 5000 })).toEqual({ ok: true, text: "all done" });
+    expect(await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 5000 })).toMatchObject({ ok: true, text: "all done" });
   });
 
   it("an answer cut at the model's output limit is marked, streamed or whole, in either shape", async () => {
@@ -750,7 +750,7 @@ describe("endpoint chat: streamed answers", () => {
     });
     for (const [s, api] of [[oa, undefined], [an, "anthropic"], [oaJson, undefined], [anJson, "anthropic"]] as const) {
       const r = await chat({ endpoint: s.base, ...(api ? { api } : {}) }, "", "m", undefined, "hi", { timeoutMs: 5000 });
-      expect(r).toEqual({ ok: true, text: "cut", truncated: true });
+      expect(r).toMatchObject({ ok: true, text: "cut", truncated: true });
     }
   });
 
@@ -807,7 +807,7 @@ describe("endpoint chat: streamed answers", () => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(`${oaChunk("streamed ")}${oaChunk("anyway")}data: [DONE]\n\n`);
     });
-    expect(await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 5000 })).toEqual({ ok: true, text: "streamed anyway" });
+    expect(await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 5000 })).toMatchObject({ ok: true, text: "streamed anyway" });
   });
 });
 
@@ -822,7 +822,7 @@ describe("endpoint chat: token counts for progress", () => {
     });
     const seen: Array<[number, boolean]> = [];
     const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 5000, onTokens: (n, a) => seen.push([n, a]) });
-    expect(r).toEqual({ ok: true, text: "12345678" });
+    expect(r).toMatchObject({ ok: true, text: "12345678" });
     expect(seen.at(-1)).toEqual([4, true]);
     expect(seen.map(([n]) => n)).toEqual([...seen.map(([n]) => n)].sort((a, b) => a - b));
   });
@@ -883,5 +883,103 @@ describe("endpoint: output limit field", () => {
     expect(outputLimit("https://openrouter.ai/api/v1", 64)).toEqual({ max_tokens: 64 });
     expect(outputLimit("https://api.openai.com.evil.example/v1", 64)).toEqual({ max_tokens: 64 });
     expect(outputLimit("not a url", 64)).toEqual({ max_tokens: 64 });
+  });
+});
+
+describe("endpoint usage", () => {
+  const none = { input: null, cacheWrite: null, cacheRead: null, output: null };
+  const opts = { timeoutMs: 10_000 };
+  const an = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+
+  it("an OpenAI-style stream reports prompt, cached and completion tokens", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.end(`${oaChunk("hi")}data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1200, prompt_tokens_details: { cached_tokens: 1000 }, completion_tokens: 80 } })}\n\ndata: [DONE]\n\n`);
+    });
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m1" }).run(await task());
+    expect(r.usage).toEqual({ input: 200, cacheWrite: null, cacheRead: 1000, output: 80 });
+    expect(r.model).toBe("m1");
+    expect(s.bodies[0].body.stream_options).toEqual({ include_usage: true });
+  });
+
+  it("an OpenAI-style usage without cached tokens leaves cacheRead null", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "x" } }], usage: { prompt_tokens: 30, completion_tokens: 4 } }));
+    });
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", opts);
+    expect(r.ok && r.usage).toEqual({ input: 30, cacheWrite: null, cacheRead: null, output: 4 });
+  });
+
+  it("an Anthropic-style stream reports all four token kinds", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.end(
+        an("message_start", { message: { usage: { input_tokens: 50, cache_creation_input_tokens: 10, cache_read_input_tokens: 900, output_tokens: 1 } } }) +
+        anChunk("hello") +
+        an("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 70 } }) +
+        an("message_stop", {}),
+      );
+    });
+    const r = await new EndpointAgent({ endpoint: s.base, model: "claude-x", api: "anthropic" }).run(await task());
+    expect(r.usage).toEqual({ input: 50, cacheWrite: 10, cacheRead: 900, output: 70 });
+  });
+
+  it("a whole Anthropic JSON answer reports its usage too", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ content: [{ type: "text", text: "x" }], usage: { input_tokens: 5, output_tokens: 6 } }));
+    });
+    const r = await chat({ endpoint: s.base, api: "anthropic" }, "k", "m", undefined, "hi", opts);
+    expect(r.ok && r.usage).toEqual({ input: 5, cacheWrite: null, cacheRead: null, output: 6 });
+  });
+
+  it("a server that says nothing about usage gives all nulls, never zeros", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.end(`${oaChunk("hi")}data: [DONE]\n\n`);
+    });
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m1" }).run(await task());
+    expect(r.usage).toEqual(none);
+  });
+
+  it("a server that rejects stream_options is asked again without it", async () => {
+    const s = await raw((_req, res, body) => {
+      if (body.stream_options) {
+        res.writeHead(400, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ error: "unknown field stream_options" }));
+      }
+      res.writeHead(200, sse);
+      res.end(`${oaChunk("hi")}data: [DONE]\n\n`);
+    });
+    const res = await new EndpointAgent({ endpoint: s.base, model: "m1" }).run(await task());
+    expect(res.ok).toBe(true);
+    expect(s.bodies).toHaveLength(2);
+    expect(s.bodies[1].body.stream_options).toBeUndefined();
+    expect(res.usage).toEqual(none);
+  });
+
+  it("a 400 that doesn't mention stream_options is not asked again", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "bad model" }));
+    });
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", opts);
+    expect(r.ok).toBe(false);
+    expect(s.bodies).toHaveLength(1);
+  });
+
+  it("an edit answer re-asked by the retry adds both calls' usage", async () => {
+    let n = 0;
+    const s = await raw((_req, res) => {
+      n++;
+      res.writeHead(200, sse);
+      const text = n === 1 ? "no blocks here" : "FILE: a.txt\n```\nhello\n```\n";
+      res.end(`${oaChunk(text)}data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 100 * n, prompt_tokens_details: { cached_tokens: 10 }, completion_tokens: 5 } })}\n\ndata: [DONE]\n\n`);
+    });
+    const t = await gitTask({ mode: "edit", role: "implementer", allowedPaths: ["a.txt"] });
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m1" }).run(t);
+    expect(s.bodies).toHaveLength(2);
+    expect(r.usage).toEqual({ input: 90 + 190, cacheWrite: null, cacheRead: 20, output: 10 });
   });
 });

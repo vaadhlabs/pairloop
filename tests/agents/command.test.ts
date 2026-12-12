@@ -251,6 +251,39 @@ describe("command agent on Windows", () => {
     expect(r.costUsd).toBeCloseTo(0.07, 5);
   });
 
+  it("claude-code result carries usage from its JSON", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pairloop-usage-"));
+    dirs.push(dir);
+    const script = join(dir, "usage.mjs");
+    await writeFile(script, `process.stdout.write(JSON.stringify({result:"ok",total_cost_usd:0.5,usage:{input_tokens:100,cache_creation_input_tokens:20,cache_read_input_tokens:3000,output_tokens:40}}));`);
+    const res = await new CommandAgent("claude-code", PRESETS["claude-code"]!, rc(), [process.execPath, script]).run(await setup());
+    expect(res.usage).toEqual({ input: 100, cacheWrite: 20, cacheRead: 3000, output: 40 });
+    expect(res.costUsd).toBe(0.5);
+  });
+
+  it("claude-code usage keeps null for a count its JSON leaves out, and none without a usage object", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pairloop-usage-"));
+    dirs.push(dir);
+    const partial = join(dir, "partial.mjs");
+    await writeFile(partial, `process.stdout.write(JSON.stringify({result:"ok",usage:{input_tokens:7,output_tokens:2}}));`);
+    const bare = join(dir, "bare.mjs");
+    await writeFile(bare, `process.stdout.write(JSON.stringify({result:"ok",total_cost_usd:0.1}));`);
+    const a = await new CommandAgent("claude-code", PRESETS["claude-code"]!, rc(), [process.execPath, partial]).run(await setup());
+    expect(a.usage).toEqual({ input: 7, cacheWrite: null, cacheRead: null, output: 2 });
+    const b = await new CommandAgent("claude-code", PRESETS["claude-code"]!, rc(), [process.execPath, bare]).run(await setup());
+    expect(b.usage).toBeUndefined();
+  });
+
+  it("claude-code usage survives the parseFailure path", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pairloop-usage-"));
+    dirs.push(dir);
+    const script = join(dir, "fail.mjs");
+    await writeFile(script, `process.stdout.write(JSON.stringify({type:"result",is_error:true,result:"boom",usage:{input_tokens:5,cache_creation_input_tokens:0,cache_read_input_tokens:0,output_tokens:1}}));process.exit(1);`);
+    const r = await new CommandAgent("claude-code", PRESETS["claude-code"]!, rc(), [process.execPath, script]).run(await setup());
+    expect(r.ok).toBe(false);
+    expect(r.usage).toEqual({ input: 5, cacheWrite: 0, cacheRead: 0, output: 1 });
+  });
+
   it("command: is_error false with exit 0 stays ok", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pairloop-okjson-"));
     dirs.push(dir);

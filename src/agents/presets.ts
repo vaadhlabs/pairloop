@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import type { RoleConfig } from "../config/schema.js";
 import { stripUserinfo } from "../util/userinfo.js";
+import type { Usage } from "../cost/usage.js";
 import type { AgentTask } from "./types.js";
 
 /** One model a tool or endpoint offers: the id that goes in `model:`, and the name people know it by. */
@@ -22,6 +23,8 @@ export type Preset = {
   /** Extra child environment, e.g. a key copied from the env var named in api_key_env. */
   env?(rc: RoleConfig): Record<string, string>;
   parseCost?(stdout: string): number | null;
+  /** The tokens the tool says it used; null when its output holds no usage. */
+  parseUsage?(stdout: string): Usage | null;
   parseOutput?(stdout: string): string | null;
   /** The tool's own error text when its output says it failed (`is_error: true`), else null. */
   parseFailure?(stdout: string): string | null;
@@ -115,6 +118,12 @@ const claudeCode: Preset = {
   parseCost: (s) => {
     const v = jsonField(s, "total_cost_usd");
     return typeof v === "number" ? v : null;
+  },
+  parseUsage: (s) => {
+    const u = jsonField(s, "usage");
+    if (!u || typeof u !== "object") return null;
+    const n = (k: string) => (typeof (u as Record<string, unknown>)[k] === "number" ? ((u as Record<string, unknown>)[k] as number) : null);
+    return { input: n("input_tokens"), cacheWrite: n("cache_creation_input_tokens"), cacheRead: n("cache_read_input_tokens"), output: n("output_tokens") };
   },
   parseOutput: (s) => {
     const v = jsonField(s, "result");

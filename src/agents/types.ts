@@ -1,4 +1,5 @@
 import type { RoleName } from "../config/schema.js";
+import type { Usage } from "../cost/usage.js";
 
 export type AgentTask = {
   role: RoleName;
@@ -36,6 +37,10 @@ export type AgentResult = {
   stderr: string;
   output?: string;
   costUsd?: number | null;
+  /** Tokens the call used, when the agent can tell. A kind it didn't report is null. */
+  usage?: Usage;
+  /** The model the call actually used, when known. */
+  model?: string;
   durationMs: number;
   error?: string;
   /**

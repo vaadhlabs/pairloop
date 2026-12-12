@@ -172,16 +172,19 @@ export class CommandAgent implements Agent {
       const failure = raw.timedOut || t.signal?.aborted ? null : this.preset.parseFailure?.(raw.stdout);
       if (failure) {
         const cost = this.preset.parseCost?.(raw.stdout);
+        const usage = this.preset.parseUsage?.(raw.stdout);
         return {
           ok: false, exitCode: raw.exitCode, timedOut: false, stdout: raw.stdout, stderr: raw.stderr,
           durationMs: raw.durationMs, error: failure,
           ...(cost === undefined ? {} : { costUsd: cost }),
+          ...(usage ? { usage } : {}),
         };
       }
       await fillOutput(t, raw, this.preset.parseOutput);
       const result = await finishResult(t, raw);
       const cost = this.preset.parseCost?.(raw.stdout);
-      return cost === undefined ? result : { ...result, costUsd: cost };
+      const usage = this.preset.parseUsage?.(raw.stdout);
+      return { ...result, ...(cost === undefined ? {} : { costUsd: cost }), ...(usage ? { usage } : {}) };
     } catch (e) {
       return {
         ok: false, exitCode: null, timedOut: false, stdout: "", stderr: "",
