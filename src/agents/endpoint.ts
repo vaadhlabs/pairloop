@@ -442,7 +442,7 @@ export async function chat(
   const url = anthropic ? `${base}/messages` : `${base}/chat/completions`;
   const headers: Record<string, string> = { "content-type": "application/json", ...authHeaders(rc.api, key, basic) };
   const body = anthropic
-    ? { model, max_tokens: opts.maxTokens ?? 16000, stream: true, ...(system ? { system } : {}), messages: [{ role: "user", content: user }] }
+    ? { model, max_tokens: opts.maxTokens ?? 16000, stream: true, ...(system ? { system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }] } : {}), messages: [{ role: "user", content: user }] }
     : {
         model, stream: true, stream_options: { include_usage: true }, ...(opts.maxTokens ? outputLimit(base, opts.maxTokens) : {}),
         messages: [...(system ? [{ role: "system", content: system }] : []), { role: "user", content: user }],

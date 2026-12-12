@@ -200,10 +200,11 @@ export async function runPlanner(ctx: StepContext, opts: { feedback?: string } =
   const answer = agent.writesOutput?.("read_only") ? `Write the plan to ${outputFile}.` : "Reply with the plan as your final answer.";
   const ws = workspaceText(ctx);
   const base =
-    `${ctx.status.prompt}\n\n` +
-    (opts.feedback ? `Feedback on the previous plan:\n${opts.feedback}\n\n` : "") +
+    `${PLAN_FORMAT}\n\n` +
     (ws ? `${ws}\n\n` : "") +
-    `${PLAN_FORMAT}\n\n${answer}`;
+    `${answer}\n\n` +
+    `${ctx.status.prompt}` +
+    (opts.feedback ? `\n\nFeedback on the previous plan:\n${opts.feedback}` : "");
 
   let error: string | undefined;
   for (let attempt = 0; attempt < 2; attempt++) {

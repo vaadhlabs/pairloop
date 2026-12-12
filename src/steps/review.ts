@@ -210,6 +210,12 @@ function capTail(tail: string, max = MAX_DIFF_CHARS): string {
   return joined.length > max ? `[tail cut]\n${joined.slice(-max)}` : joined;
 }
 
+/** `Failing tests: a, b` (above the output tail), or nothing when no names were found. */
+function failingLine(t: TestResult): string {
+  const names = t.members ? t.members.flatMap((m) => (m.failing ?? []).map((n) => `${m.name}: ${n}`)) : (t.failing ?? []);
+  return names.length ? `Failing tests: ${names.join(", ")}\n\n` : "";
+}
+
 function testSection(t: TestResult, workspace: boolean): string {
   if (!t.ran) return workspace ? "Tests were not run (no member has a test command)." : "Tests were not run (no test command is configured).";
   const counts = `ran: true, passed: ${t.passed ?? "unknown"}, failed: ${t.failed ?? "unknown"}, exit code: ${t.exitCode ?? "none"}, timed out: ${t.timedOut}`;
@@ -220,11 +226,11 @@ function testSection(t: TestResult, workspace: boolean): string {
     const share = Math.floor(MAX_DIFF_CHARS / t.members.length);
     const tails = groupedTail(t.members.map((m) => ({ name: m.name, outputTail: capTail(m.outputTail, share) })));
     return (
-      `${counts}\n\n${each.join("\n")}\n\n` +
+      `${counts}\n\n${each.join("\n")}\n\n${failingLine(t)}` +
       `Last ${TAIL_LINES} lines of each member's output, each cut to its last ${share.toLocaleString("en-US")} characters at most:\n\n\`\`\`\n${tails}\n\`\`\``
     );
   }
-  return `${counts}\n\nLast ${TAIL_LINES} lines:\n\n\`\`\`\n${capTail(t.outputTail)}\n\`\`\``;
+  return `${counts}\n\n${failingLine(t)}Last ${TAIL_LINES} lines:\n\n\`\`\`\n${capTail(t.outputTail)}\n\`\`\``;
 }
 
 /** What the reviewer is told about files at the top of a workspace run's working folder, outside every repo. */
@@ -276,14 +282,32 @@ export type ReviewInput = {
 /** A round's review, and whether its answer came from a session that held earlier history (resumed, or forked from the planner's). */
 export type ReviewOutcome = { review: Review; carried: boolean };
 
-function opening(ctx: StepContext, round: number): string[] {
+/**
+ * The part of a review prompt that is the same every round of a run (and for the full and the resumed prompt), so
+ * a provider's prompt cache can reuse it: the role line, the workspace note, the one-call note, the output example
+ * (with `R<round>` placeholders, the round's number is in `roundHead`) and the rules for `check`.
+ */
+function stablePart(ctx: StepContext, single: boolean): string[] {
   const ws = workspaceText(ctx);
   return [
     "You are the reviewer. Judge the prompt, the plan and the code, and return only JSON in the schema below.",
-    `Finding ids must be R${round}.<n>, counting from 1, so this round's ids read R${round}.1, R${round}.2 and so on (R<round>.<n>).`,
     ...(ws
       ? [`${ws} A finding's \`where\` starts with the repo's folder name too, and its \`check\` runs in that repo: write the check without a \`<repo>: \` prefix. Only ${NAME}'s own "Tests fail" finding writes its check with that prefix, one line per failing repo, the way acceptance checks are written.`]
       : []),
+    ...(single ? [singleCallSection(ctx)] : []),
+    `## Output\n\nExample shape:\n\n\`\`\`json\n${JSON.stringify(SCHEMA_EXAMPLE, null, 2)}\n\`\`\``,
+    checkRulesText(ctx.config.verify.allow),
+  ];
+}
+
+/** The first of the round's own material: this round's finding ids, and where the answer goes. */
+function roundHead(round: number, outputFile: string | undefined): string[] {
+  const answer = outputFile
+    ? `Write one JSON object, nothing else, to ${outputFile}.`
+    : "Reply with only the JSON object, nothing else.";
+  return [
+    `Finding ids must be R${round}.<n>, counting from 1, so this round's ids read R${round}.1, R${round}.2 and so on (R<round>.<n>). In the example, R<round> is ${round} and R<round-1> is ${round - 1}.`,
+    answer,
   ];
 }
 
@@ -294,26 +318,18 @@ function previousSection(previous: Review): string {
   );
 }
 
-function closing(ctx: StepContext, round: number, outputFile: string | undefined, single = false): string[] {
-  const example = JSON.parse(JSON.stringify(SCHEMA_EXAMPLE).replaceAll("R<round>", `R${round}`).replaceAll("R<round-1>", `R${round - 1}`)) as unknown;
-  const answer = outputFile
-    ? `Write one JSON object, nothing else, to ${outputFile}.`
-    : "Reply with only the JSON object, nothing else.";
-  return [...(single ? [singleCallSection(ctx)] : []), `## Output\n\n${answer} Example shape:\n\n\`\`\`json\n${JSON.stringify(example, null, 2)}\n\`\`\``, checkRulesText(ctx.config.verify.allow)];
-}
-
 function buildPrompt(ctx: StepContext, round: number, input: ReviewInput, outputFile?: string, strays: string[] = [], single = false): string {
   const parts = [
-    ...opening(ctx, round),
+    ...stablePart(ctx, single),
     `## User prompt\n\n${ctx.status.prompt}`,
     `## Plan\n\n${input.plan.raw}`,
+    ...roundHead(round, outputFile),
     `## Diff\n\n\`\`\`diff\n${capDiff(input.diff)}\n\`\`\``,
     `## Test result\n\n${testSection(input.tests, !!ctx.workspace)}`,
     ...(input.baseline ? [`## Tests before the change\n\n${testSection(input.baseline, !!ctx.workspace)}`] : []),
     reachSection(input.plan.files, input.baseline, ctx.status.baseline_environment === true),
     ...(strays.length ? [straySection(strays)] : []),
     ...(input.previous ? [previousSection(input.previous)] : []),
-    ...closing(ctx, round, outputFile, single),
   ];
   return parts.join("\n\n") + "\n";
 }
@@ -324,7 +340,8 @@ function buildPrompt(ctx: StepContext, round: number, input: ReviewInput, output
  */
 function resumedPrompt(ctx: StepContext, round: number, input: ReviewInput & { since: string }, diffFile: string, outputFile?: string, strays: string[] = [], single = false): string {
   const parts = [
-    ...opening(ctx, round),
+    ...stablePart(ctx, single),
+    ...roundHead(round, outputFile),
     `## What changed since your last review\n\n\`\`\`diff\n${capDiff(input.since)}\n\`\`\``,
     // a reviewer with no tools can't open the file
     ...(single ? [] : [`## Full diff\n\nThe full diff since the start is in ${diffFile}; read it if you need it.`]),
@@ -337,7 +354,6 @@ function resumedPrompt(ctx: StepContext, round: number, input: ReviewInput & { s
         : "Files changed since your last review may differ from what you read before; read them again before judging them.",
       "Check the whole change for new problems, including ones the fixes introduced, not only your earlier findings.",
     ].join("\n"),
-    ...closing(ctx, round, outputFile, single),
   ];
   return parts.join("\n\n") + "\n";
 }

@@ -104,6 +104,15 @@ describe("plan", () => {
     expect(entry).toMatchObject({ tokens: { input: 10, cache_write: 0, cache_read: 100, output: 5 }, cost_usd: 0.25, cash_usd: 0, priced: "tool" });
   });
 
+  it("plan: the format and the answer line come first, then the user prompt, then feedback", async () => {
+    await runPlanner(ctx(new FakeAgent([{ output: GOOD }])), { feedback: "FEEDBACK-TEXT" });
+    const text = await readFile(join(runDir, "plan-prompt.md"), "utf8");
+    const at = (x: string) => text.indexOf(x);
+    expect(text.startsWith("Write the plan as markdown with exactly these headings:")).toBe(true);
+    expect(at("Reply with the plan as your final answer.")).toBeLessThan(at("make it so"));
+    expect(at("make it so")).toBeLessThan(at("Feedback on the previous plan:\nFEEDBACK-TEXT"));
+  });
+
   it("plan: parses all sections", async () => {
     const p = await runPlanner(ctx(new FakeAgent([{ output: GOOD }])));
     expect(p.goal).toBe("Add a thing.");

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { configSchema } from "../../src/config/schema.js";
 import type { StepContext } from "../../src/steps/plan.js";
-import { parseCounts, runTests } from "../../src/steps/tests.js";
+import { failingTestNames, parseCounts, runTests } from "../../src/steps/tests.js";
 import { makeRepo } from "../helpers/repo.js";
 
 let repo: Awaited<ReturnType<typeof makeRepo>>;
@@ -91,5 +91,20 @@ describe("parseCounts", () => {
     expect(parseCounts("bun test v1.1\n\n 6 pass\n 2 fail\n 14 expect() calls\nRan 8 tests across 2 files. [20.00ms]")).toEqual({ passed: 6, failed: 2 });
     expect(parseCounts("  thing\n    ✓ works\n\n  9 passing (30ms)\n  1 pending\n  2 failing\n\n  1) thing\n")).toEqual({ passed: 9, failed: 2 });
     expect(parseCounts("  12 passing (5ms)\n")).toEqual({ passed: 12, failed: 0 });
+  });
+});
+
+describe("failingTestNames", () => {
+  it("finds vitest, pytest and go failures", () => {
+    expect(failingTestNames(" FAIL  tests/a.test.ts > adds\nFAILED tests/test_b.py::test_x - assert\n--- FAIL: TestC (0.00s)")).toEqual([
+      "tests/a.test.ts > adds",
+      "tests/test_b.py::test_x",
+      "TestC",
+    ]);
+  });
+  it("finds jest marks and cargo failures, each name once, at most 30", () => {
+    expect(failingTestNames("  ✕ subtracts (3 ms)\n  × multiplies\ntest mod::t ... FAILED\ntest mod::t ... FAILED")).toEqual(["subtracts", "multiplies", "mod::t"]);
+    const many = Array.from({ length: 40 }, (_, i) => `FAILED t${i}`).join("\n");
+    expect(failingTestNames(many)).toHaveLength(30);
   });
 });

@@ -305,6 +305,28 @@ describe("review", () => {
     expect(said).not.toContain("output file");
   });
 
+  it("the stable part of the review prompt is identical across rounds", async () => {
+    const run = async (round: number, previous?: Review) => {
+      await runReviewer(ctx(new FakeAgent([{ output: JSON.stringify(review({ verdict: "accept", findings: [] })) }])), round, { plan, diff: `d${round}`, tests, ...(previous ? { previous } : {}) });
+      return readFile(join(runDir, `review-prompt-${round}.md`), "utf8");
+    };
+    const p1 = await run(1);
+    const p2 = await run(2, parseReview(JSON.stringify(review())));
+    const cut = (p: string) => p.slice(0, p.indexOf("Finding ids must be"));
+    expect(cut(p1)).toBe(cut(p2));
+    expect(cut(p1)).toContain("## Rules for `check`");
+    expect(cut(p1)).toContain("## User prompt");
+    expect(cut(p1)).toContain("## Plan");
+    expect(cut(p1)).not.toContain("## Diff");
+  });
+
+  it("the test result names the failing tests above the tail", async () => {
+    const failing: TestResult = { ...tests, ran: true, exitCode: 1, failed: 1, failing: ["tests/a.test.ts > adds"] };
+    await runReviewer(ctx(new FakeAgent([{ output: JSON.stringify(review({ verdict: "accept", findings: [] })) }])), 1, { plan, diff: "d", tests: failing });
+    const p = await readFile(join(runDir, "review-prompt-1.md"), "utf8");
+    expect(p).toContain("Failing tests: tests/a.test.ts > adds\n\nLast 200 lines:");
+  });
+
   describe("chained review", () => {
     const accept = JSON.stringify(review({ verdict: "accept", findings: [] }));
     /** A reviewer with sessions that resumes r-1, recording each task and prompt. */
@@ -343,7 +365,7 @@ describe("review", () => {
       const prompt = prompts[0]!;
       const file = join(runDir, "review-diff-2.diff");
       expect(await readFile(file, "utf8")).toBe("+FULL-DIFF-LINE\n");
-      expect(prompt.startsWith("You are the reviewer. Judge the prompt, the plan and the code, and return only JSON in the schema below.\n\nFinding ids must be R2.<n>")).toBe(true);
+      expect(prompt.startsWith("You are the reviewer. Judge the prompt, the plan and the code, and return only JSON in the schema below.\n\n## Output\n\nExample shape:")).toBe(true);
       expect(prompt).toContain("## What changed since your last review\n\n```diff\n+SINCE-LINE\n```");
       expect(prompt).toContain(`## Full diff\n\nThe full diff since the start is in ${file}; read it if you need it.`);
       expect(prompt).not.toContain("+FULL-DIFF-LINE");
@@ -360,8 +382,11 @@ describe("review", () => {
         "Files changed since your last review may differ from what you read before; read them again before judging them.\nCheck the whole change for new problems, including ones the fixes introduced, not only your earlier findings.",
       );
       expect(at("Check the whole change for new problems, including ones the fixes introduced, not only your earlier findings.")).toBeGreaterThan(at("## Previous findings"));
-      expect(at("## Output")).toBeGreaterThan(at("Check the whole change"));
-      expect(prompt).toContain("## Rules for `check`");
+      // the stable part leads, the round's material follows, and the two closing lines come last
+      expect(at("## Rules for `check`")).toBeLessThan(at("Finding ids must be R2.<n>"));
+      expect(at("Finding ids must be R2.<n>")).toBeLessThan(at("## What changed since your last review"));
+      expect(at("## Output")).toBeLessThan(at("## What changed since your last review"));
+      expect(prompt.trimEnd().endsWith("Check the whole change for new problems, including ones the fixes introduced, not only your earlier findings.")).toBe(true);
     });
 
     it("the saved full diff is copied where the reviewer can read it when the run folder is outside its folder", async () => {

@@ -13,6 +13,8 @@ export type TestResult = {
   failed: number | null;
   timedOut: boolean;
   outputTail: string;
+  /** Names of the failing tests, judged on the whole output (the tail may have lost some). */
+  failing?: string[];
   /** They failed because they couldn't run (a missing program, package or test script), judged on the whole output. */
   environment?: boolean;
   /** A workspace run's result per member that has a test command, in member order. Single-repo runs have none. */
@@ -28,6 +30,7 @@ export type MemberTestResult = {
   failed: number | null;
   timedOut: boolean;
   outputTail: string;
+  failing?: string[];
   environment?: boolean;
 };
 
@@ -103,6 +106,26 @@ export function boundedTail(text: string): string {
   return joined.length > MAX_TAIL_CHARS ? `[tail cut]\n${joined.slice(-MAX_TAIL_CHARS)}` : joined;
 }
 
+const MAX_FAILING_NAMES = 30;
+
+/** Names of the failing tests in a run's output: vitest/jest, pytest, go and cargo lines; at most 30, each once. */
+export function failingTestNames(output: string): string[] {
+  const names: string[] = [];
+  const add = (raw: string | undefined) => {
+    const n = raw?.trim();
+    if (n && !names.includes(n) && names.length < MAX_FAILING_NAMES) names.push(n);
+  };
+  for (const line of stripAnsi(output).split(/\r?\n/)) {
+    let m: RegExpMatchArray | null;
+    if ((m = line.match(/^\s*FAIL\s+(.+?)\s*$/))) add(m[1]);
+    else if ((m = line.match(/^\s*(?:✕|×)\s+(.+?)(?:\s+\(\d+\s*ms\))?\s*$/))) add(m[1]);
+    else if ((m = line.match(/^\s*FAILED\s+(\S+)/))) add(m[1]);
+    else if ((m = line.match(/^\s*--- FAIL:\s+(\S+)/))) add(m[1]);
+    else if ((m = line.match(/^\s*test\s+(\S+)\s+\.\.\.\s+FAILED\s*$/))) add(m[1]);
+  }
+  return names;
+}
+
 export type ShellResult = { exitCode: number | null; timedOut: boolean; output: string };
 
 /** Run one command through the shell; the whole process group is killed on timeout or abort. */
@@ -142,7 +165,8 @@ async function runOne(ctx: StepContext, command: string, cwd: string, file: stri
   const { passed, failed } = parseCounts(clean);
   // judged here on the whole output: the tail may have lost the line that says so
   const environment = !timedOut && exitCode !== 0 && testsCouldNotRun(clean, { exitCode, dir: cwd });
-  return { exitCode, passed, failed, timedOut, outputTail: boundedTail(clean), environment };
+  const failing = failingTestNames(clean);
+  return { exitCode, passed, failed, timedOut, outputTail: boundedTail(clean), environment, ...(failing.length ? { failing } : {}) };
 }
 
 /** A workspace run's members' output for the reviewer: each member's tail under `### <name>`, in member order. */

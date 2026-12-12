@@ -83,7 +83,7 @@ describe("endpoint agent", () => {
     expect(seen.url).toBe("/v1/messages");
     expect(seen.headers["x-api-key"]).toBe("sk-secret-123");
     expect(seen.headers["anthropic-version"]).toBe("2023-06-01");
-    expect(seen.body).toEqual({ model: "claude-x", max_tokens: 16000, stream: true, system: "SYS", messages: [{ role: "user", content: "PROMPT" }] });
+    expect(seen.body).toEqual({ model: "claude-x", max_tokens: 16000, stream: true, system: [{ type: "text", text: "SYS", cache_control: { type: "ephemeral" } }], messages: [{ role: "user", content: "PROMPT" }] });
   });
 
   it("endpoint: key read from env and never in output or log", async () => {
