@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { NAME } from "../constants.js";
 import { diffSince, hasRef, restore, snapshot, snapshotRef } from "../git/git.js";
 import { runMembers, snapshotMembers, restoreMembers } from "../run/members.js";
+import { dropSessions } from "../run/sessions.js";
 import { acquireLock, acquireLockIn, readStatus, runDir, runDirIn, RUN_ID, writeStatus, type Status } from "../run/store.js";
 import type { Workspace } from "../workspace/file.js";
 import { workspaceArg } from "../util/shell.js";
@@ -79,6 +80,8 @@ export async function restoreRun(root: string, runId: string, which: string, ws?
     let kept = "before-restore";
     for (let n = 2; kept in status.snapshots; n++) kept = `before-restore-${n}`;
     status.snapshots[kept] = await snapshot(tree, runId, kept, links);
+    // the implementer's and reviewer's sessions remember the tree being replaced; a resumed run starts them over
+    dropSessions(status, ["implementer", "reviewer"]);
     await writeStatus(dir, status);
     await restore(tree, ref, links);
     // result.patch described the worktree before the restore; apply and the end of a resume build it again
@@ -128,6 +131,7 @@ async function restoreAll(dir: string, runId: string, which: string, ws: Workspa
     const shas = await snapshotMembers(members, runId, kept);
     for (const m of status.members) m.snapshots[kept] = shas[m.name]!;
     status.snapshots[kept] = snapshotRef(runId, kept);
+    dropSessions(status, ["implementer", "reviewer"]);
     await writeStatus(dir, status);
     const done: string[] = [];
     for (const m of members) {

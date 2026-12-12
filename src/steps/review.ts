@@ -7,6 +7,7 @@ import { DEFAULTS } from "../config/schema.js";
 import { NAME } from "../constants.js";
 import { loadRules } from "../rules/load.js";
 import { strayEntries } from "../run/members.js";
+import { noteSession, sessionFor, sessionLog } from "../run/sessions.js";
 import { appendLog } from "../run/store.js";
 import { checkRulesText } from "./verify.js";
 import { agentFailure, saveOutput } from "./output.js";
@@ -278,6 +279,7 @@ export async function runReviewer(
     await writeFile(promptFile, text);
     await prepareOutput(outputFile);
 
+    const session = await sessionFor(ctx, "reviewer");
     const started = new Date();
     const res: AgentResult = await agent.run({
       role: "reviewer",
@@ -292,7 +294,9 @@ export async function runReviewer(
       ...(ctx.signal ? { signal: ctx.signal } : {}),
       ...(ctx.workspace ? { members: ctx.members } : {}),
       ...(error ? { progressNote: "re-asked for findings in the right format" } : {}),
+      ...(session ? { session } : {}),
     });
+    noteSession(ctx, "reviewer", step, res);
     await appendLog(ctx.runDir, {
       role: "reviewer",
       agent: agent.name,
@@ -301,6 +305,7 @@ export async function runReviewer(
       ended: new Date().toISOString(),
       exit: res.exitCode,
       ...costFields(res, rc, ctx.config.prices),
+      ...sessionLog(res),
       ...(error ? { note: "re-asked for findings in the right format" } : {}),
     });
     const saved = await saveOutput(ctx.runDir, "review", round, res);

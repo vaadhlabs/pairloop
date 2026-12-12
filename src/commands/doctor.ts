@@ -9,6 +9,8 @@ import { loadConfigWithWarnings, loadWorkspaceConfigWithWarnings, memberTests, t
 import { ROLES } from "../config/schema.js";
 import { findOnPath, hideUserinfo, splitUserinfo } from "../detect/detect.js";
 import { helperIgnoredNote, roleHelper } from "../helper/wire.js";
+import { resolveAgent } from "../agents/registry.js";
+import { chains, type ChainRole } from "../run/sessions.js";
 import { inspectLevel, loadRules, singleRepoSources, type RuleSources } from "../rules/load.js";
 import { personalRulesDir } from "../rules/personal.js";
 import { DIR, NAME } from "../constants.js";
@@ -60,6 +62,23 @@ export function roleNotes(config: Config, role: RoleName): string[] {
     notes.push(`${rc.agent} may refuse edits it can't get approved; check its approval setting (add the flag under extra_args)`);
   }
   return notes;
+}
+
+/**
+ * What doctor says when a role is set to chain sessions (sessions: chain, or its own session: chain) and its agent
+ * can't: only the claude-code and cursor-agent presets can. Null when the role doesn't ask to chain, or can.
+ */
+export function sessionNote(config: Config, role: ChainRole): string | null {
+  const rc = config.roles[role];
+  if ((rc.session ?? config.sessions ?? "fresh") !== "chain") return null;
+  let agent;
+  try {
+    agent = resolveAgent(config, role);
+  } catch {
+    return null; // the role's own check says what is wrong with it
+  }
+  if (!agent || chains(config, role, agent)) return null;
+  return `roles.${role}: ${agent.name} starts a new session every call; sessions: chain has no effect for it`;
 }
 
 /**
@@ -234,6 +253,8 @@ export async function doctorCommand(root: string, ws?: Workspace, opts: { speed?
       else answered.push(role);
       console.log(`${!r.ok ? "FAIL" : r.warn ? "warn" : "ok  "} ${role}: ${r.message}`);
       for (const note of roleNotes(config, role)) console.log(`warn ${role}: ${note}`);
+      const session = role === "escalation" ? null : sessionNote(config, role);
+      if (session) console.log(`warn ${session}`);
       const rc = config.roles[role];
       if (r.ok && rc !== "none" && rc.model) {
         // a list that can't be had says nothing here: the check above has already said what's wrong, if anything is

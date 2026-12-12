@@ -29,6 +29,9 @@ const helperSchema = z.object({
   api_key_env: z.string().nullable().optional(),
 });
 
+// fresh: every call starts a new session; chain: a role keeps one session across the run, where its tool supports it.
+const sessionModeSchema = z.enum(["fresh", "chain"]);
+
 const roleSchema = z
   .object({
     agent: z.string().optional(),
@@ -41,6 +44,8 @@ const roleSchema = z
     timeout_s: z.number().positive().default(DEFAULTS.role.timeout_s),
     extra_args: z.array(z.string()).optional(),
     helper: helperSchema.optional(),
+    // overrides the top-level sessions for this role
+    session: sessionModeSchema.optional(),
   })
   .superRefine((r, ctx) => {
     if (r.auth === "api_key" && !r.endpoint && !r.api_key_env) {
@@ -120,10 +125,14 @@ const configSchema = z
     parallel: z.object({ max: z.number().int().min(1).max(8).default(DEFAULTS.parallel.max) }).default(() => ({ ...DEFAULTS.parallel })),
     agents: z.record(z.string(), commandAgentSchema).default(() => ({})),
     prices: z.record(z.string(), priceSchema).default(() => ({})),
+    sessions: sessionModeSchema.default("fresh"),
   })
   .superRefine((cfg, ctx) => {
     const known = [...PRESET_NAMES, ...Object.keys(cfg.agents)];
     for (const [name, role] of Object.entries(cfg.roles)) {
+      if (role !== "none" && name === "escalation" && role.session === "chain") {
+        ctx.addIssue({ code: "custom", path: ["roles", name, "session"], message: "escalation always starts a new session; remove session: chain" });
+      }
       if (role !== "none" && role.helper && name !== "implementer" && name !== "escalation") {
         ctx.addIssue({
           code: "custom",

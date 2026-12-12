@@ -14,6 +14,7 @@ import { clearActiveRun, setActiveRun, updateActiveStatus } from "../run/active.
 import { RunRefused } from "../run/refused.js";
 import { diffMembers, labelRefs, restoreMembers, runMembers, snapshotMembers, strayEntries, type RunMember } from "../run/members.js";
 import { RUN_ID, acquireLock, acquireLockIn, createRun, lockFile, lockFileIn, newRunId, newRunMarks, readStatus, runDirIn, writeStatus, type RoundRecord, type Status, type Step } from "../run/store.js";
+import { dropSessions } from "../run/sessions.js";
 import { removeMemberTrees, startWorkspaceRun, treeGoneMessage, unusedRunId } from "../run/workspace-run.js";
 import { runBuild, runEscalation, runFix } from "../steps/build.js";
 import { PlanError, runPlanner, type Plan, type StepContext } from "../steps/plan.js";
@@ -382,13 +383,17 @@ async function filesLines(run: Run): Promise<string[]> {
   return text ? [text] : [];
 }
 
-/** An edit step that was cut short starts again from the tree it began with; the half-done tree is kept. */
+/**
+ * An edit step that was cut short starts again from the tree it began with; the half-done tree is kept. The
+ * implementer's and reviewer's sessions remember files that are no longer there, so they go.
+ */
 async function restartEditStep(run: Run): Promise<void> {
   const { status } = run;
   const label = status.label ?? "start";
   if ((await diffAt(run, label)) === "") return;
   const kept = await keepTree(run, "before-resume");
   await restoreMembers(run.members, refs(run, label));
+  dropSessions(status, ["implementer", "reviewer"]);
   run.log(`Retrying ${status.step}. Your files from the failed attempt are saved; to get them back: ${NAME} restore ${status.id} ${kept}${workspaceArg(status.workspace)}`);
 }
 
@@ -541,6 +546,8 @@ async function planStep(run: Run): Promise<Step> {
       run.log(`[replan] back to the starting tree; the earlier attempt is kept: ${NAME} restore ${status.id} ${kept}${workspaceArg(status.workspace)}`);
     }
     status.label = "start";
+    // the new plan starts over from the starting tree; only the planner keeps its session
+    dropSessions(status, ["implementer", "reviewer"]);
     if (status.last_review_round) feedback = issues(await readReview(run.dir, status.last_review_round));
   }
   run.log(`[plan] ${agentName(run, "planner")}`);

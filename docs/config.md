@@ -36,6 +36,7 @@ A role is either a tool or an endpoint.
 | `timeout_s` | 1800 | Seconds before the step is stopped. |
 | `extra_args` | none | Extra arguments added to the end of the tool's command line. |
 | `helper` | none | `implementer` and `escalation` only: a model endpoint (`endpoint`, `model`, optional `api`, `api_key_env`) that reads files for the agent. See [helper.md](helper.md). |
+| `session` | none | `fresh` or `chain`. Replaces the top-level `sessions` for this role. Not allowed as `chain` on `escalation`. See [sessions](#sessions). |
 
 A role needs `agent`, or `endpoint` and `model`. Among the presets only `aider` accepts an `endpoint` next to its `agent`; a custom agent can use `{endpoint}`. The planner and reviewer must use something that can run read-only; see [agents.md](agents.md).
 
@@ -125,6 +126,18 @@ This list, `tests.command` and `worktree.setup` are the only things pairloop run
 | Key | Default | Meaning |
 |---|---|---|
 | `max_tokens` | 1500 | Warn when the shared rules plus one role's rules exceed this. Tokens are estimated as characters divided by four. |
+
+## sessions
+
+`fresh` (the default) or `chain`. With `fresh`, every call to a tool starts a new conversation, as it always has. With `chain`, the planner, the implementer and the reviewer each keep one conversation for the whole run: the implementer's fix continues the conversation its build started, and the reviewer's second round continues its first. A tool that already has the plan and its earlier reads in that conversation may need fewer tokens on later calls. It stays off by default until `pairloop bench` shows that it pays.
+
+A role's own `session` setting replaces this one for that role, so `sessions: chain` with `reviewer: { agent: claude-code, session: fresh }` chains the planner and implementer only.
+
+Only the `claude-code` and `cursor-agent` presets can chain. An endpoint, an agent of your own under `agents:` and every other preset start a new conversation on every call, with or without this setting, and `pairloop doctor` names each such role when chaining is asked for. claude keeps its conversations per folder, so a chained run always calls it in the same folder.
+
+The run's `status.json` keeps each chaining role's conversation under `sessions`, so `pairloop resume` carries on with the same ones. Whenever pairloop changes files behind a role's back, the implementer's and the reviewer's conversations are dropped and their next calls start new ones: when a replan puts the starting tree back, when `resume` puts back the files of a step that was cut short, and when you run `pairloop restore` on the run. The planner keeps its conversation across a replan. If a conversation to continue is gone (deleted, or made on another machine), the call runs once in a new one and the run log says so.
+
+The escalation agent always starts a new conversation.
 
 ## Costs and prices
 

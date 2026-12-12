@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Config } from "../../src/config/load.js";
-import { baselineNote, checkRole, checkSpeed, doctorCommand, roleNotes } from "../../src/commands/doctor.js";
+import { baselineNote, checkRole, checkSpeed, doctorCommand, roleNotes, sessionNote } from "../../src/commands/doctor.js";
+import { configSchema } from "../../src/config/schema.js";
 import { EndpointAgent } from "../../src/agents/endpoint.js";
 import { makeRepo } from "../helpers/repo.js";
 import { writeConfig } from "./helpers.js";
@@ -294,6 +295,37 @@ describe("doctor", () => {
     expect(roleNotes(cfg({ agent: "aider", endpoint: "http://127.0.0.1:1/v1" }), "implementer")).toEqual([]);
     const tpl = { ...cfg({ agent: "mine", endpoint: "http://alice:s3cret@127.0.0.1:1/v1" }), agents: { mine: { read_only: ["mine"], edit: ["mine", "{endpoint}"] } } } as unknown as Config;
     expect(roleNotes(tpl, "implementer")).toEqual([note.replace("aider", "mine")]);
+  });
+
+  it("doctor: under sessions: chain, names each role whose agent starts a new session every call", async () => {
+    const roles = {
+      planner: { agent: "claude-code" },
+      implementer: { agent: "codex" },
+      reviewer: { endpoint: "http://127.0.0.1:1/v1", model: "q" },
+    };
+    const chained = configSchema.parse({ version: 1, roles, sessions: "chain" });
+    expect(sessionNote(chained, "planner")).toBeNull();
+    expect(sessionNote(chained, "implementer")).toBe("roles.implementer: codex starts a new session every call; sessions: chain has no effect for it");
+    expect(sessionNote(chained, "reviewer")).toBe("roles.reviewer: endpoint starts a new session every call; sessions: chain has no effect for it");
+    // fresh says nothing; one role's own session: chain is checked on its own
+    expect(sessionNote(configSchema.parse({ version: 1, roles }), "reviewer")).toBeNull();
+    const one = configSchema.parse({ version: 1, roles: { ...roles, implementer: { agent: "codex", session: "chain" } } });
+    expect(sessionNote(one, "implementer")).toMatch(/^roles\.implementer: codex starts a new session every call/);
+    expect(sessionNote(one, "reviewer")).toBeNull();
+    // a template of the user's own has no sessions, even under a preset's name
+    const tpl = configSchema.parse({ version: 1, sessions: "chain", roles: { ...roles, planner: { agent: "claude-code" } }, agents: { "claude-code": { read_only: ["x"], edit: ["x"] } } });
+    expect(sessionNote(tpl, "planner")).toBe("roles.planner: claude-code starts a new session every call; sessions: chain has no effect for it");
+
+    await mkdir(join(repo.root, ".pairloop"), { recursive: true });
+    await writeFile(
+      join(repo.root, ".pairloop", "config.yaml"),
+      ["version: 1", "sessions: chain", "roles:", "  planner: { agent: claude-code }", "  implementer: { agent: claude-code }", '  reviewer: { endpoint: "http://127.0.0.1:1/v1", model: q }', "tests: { command: null }", ""].join("\n"),
+    );
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await doctorCommand(repo.root);
+    const lines = log.mock.calls.flat();
+    expect(lines).toContain("warn roles.reviewer: endpoint starts a new session every call; sessions: chain has no effect for it");
+    expect(lines.join("\n")).not.toMatch(/roles\.(planner|implementer): /);
   });
 
   it("doctor: helper on cursor-agent warns it will be ignored", async () => {

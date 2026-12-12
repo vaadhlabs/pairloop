@@ -8,6 +8,7 @@ import { DIR } from "../constants.js";
 import { loadRules, singleRepoSources, type RuleSources } from "../rules/load.js";
 import { personalRulesDir } from "../rules/personal.js";
 import { splitMemberPath, type RunMember } from "../run/members.js";
+import { noteSession, sessionFor, sessionLog } from "../run/sessions.js";
 import { appendLog, type Status } from "../run/store.js";
 import { agentFailure, saveOutput } from "./output.js";
 
@@ -210,6 +211,7 @@ export async function runPlanner(ctx: StepContext, opts: { feedback?: string } =
     await writeFile(promptFile, text);
     await prepareOutput(outputFile);
 
+    const session = await sessionFor(ctx, "planner");
     const started = new Date();
     const res: AgentResult = await agent.run({
       role: "planner",
@@ -224,7 +226,9 @@ export async function runPlanner(ctx: StepContext, opts: { feedback?: string } =
       ...(ctx.signal ? { signal: ctx.signal } : {}),
       ...(ctx.workspace ? { members: ctx.members } : {}),
       ...(error ? { progressNote: "re-asked for a plan in the right format" } : {}),
+      ...(session ? { session } : {}),
     });
+    noteSession(ctx, "planner", "plan", res);
     await appendLog(ctx.runDir, {
       role: "planner",
       agent: agent.name,
@@ -233,6 +237,7 @@ export async function runPlanner(ctx: StepContext, opts: { feedback?: string } =
       ended: new Date().toISOString(),
       exit: res.exitCode,
       ...costFields(res, rc, ctx.config.prices),
+      ...sessionLog(res),
       ...(error ? { note: "re-asked for a plan in the right format" } : {}),
     });
     const saved = await saveOutput(ctx.runDir, "plan", 1, res);

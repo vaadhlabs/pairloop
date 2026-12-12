@@ -5,6 +5,7 @@ import type { Agent, AgentResult } from "../agents/types.js";
 import { DEFAULTS, type RoleName } from "../config/schema.js";
 import { helperSupported, type HelperStep, HELPER_RULE, removeMcpFile, roleHelper, writeHelperFiles } from "../helper/wire.js";
 import { loadRules } from "../rules/load.js";
+import { noteSession, sessionFor, sessionLog } from "../run/sessions.js";
 import { appendLog, type Step } from "../run/store.js";
 import { findingPath, ruleSources, type Plan, type StepContext } from "./plan.js";
 import { saveOutput } from "./output.js";
@@ -12,7 +13,10 @@ import { capDiff, NOTES_HEADING, renderFinding, renderRound, type Finding, type 
 
 const NO_GIT = "Do not commit, push, or run git commands that change history.";
 
-/** One agent step: rules, helper wiring, the role's timeout, saved output and a cost-bearing log entry. */
+/**
+ * One agent step: rules, helper wiring, the role's timeout, saved output and a cost-bearing log entry. The implementer
+ * carries its session when it chains; escalation always starts a new one.
+ */
 export async function runAgent(
   ctx: StepContext,
   o: { role: RoleName; agent: Agent; step: Step; n: number; promptFile: string; prompt: string; allowedPaths?: string[]; note?: string },
@@ -23,6 +27,7 @@ export async function runAgent(
   if (rules.warning) ctx.log(rules.warning);
 
   await writeFile(o.promptFile, o.prompt);
+  const session = o.role === "escalation" ? undefined : await sessionFor(ctx, o.role);
   const helper = roleHelper(ctx.config, o.role);
   // in a workspace run the helper reads the members' files, by paths that start with the member's name
   const members = ctx.workspace ? ctx.members : undefined;
@@ -44,10 +49,12 @@ export async function runAgent(
       ...(o.allowedPaths ? { allowedPaths: o.allowedPaths } : {}),
       ...(mcpFile ? { mcpConfigPath: mcpFile } : {}),
       ...(members ? { members } : {}),
+      ...(session ? { session } : {}),
     });
   } finally {
     if (mcpFile) await removeMcpFile(mcpFile);
   }
+  if (o.role !== "escalation") noteSession(ctx, o.role, o.step, res);
   const savedTo = await saveOutput(ctx.runDir, o.step, o.n, res);
   await appendLog(ctx.runDir, {
     role: o.role,
@@ -57,6 +64,7 @@ export async function runAgent(
     ended: new Date().toISOString(),
     exit: res.exitCode,
     ...costFields(res, role ?? { auth: "login" as const }, ctx.config.prices),
+    ...sessionLog(res),
     ...(o.note ? { note: o.note } : {}),
   });
   return { ...res, savedTo };

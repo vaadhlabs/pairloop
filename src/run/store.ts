@@ -69,6 +69,11 @@ export type Status = {
   cost?: RunCost;
   /** A workspace run applied member by member: the members whose patch is already in their repo's working tree. */
   applied?: string[];
+  /**
+   * The session each chaining role carries across the run (sessions: chain). Left out when no role chains. A role's
+   * entry goes when pairloop changes the files behind its back, so its next call starts a new session.
+   */
+  sessions?: { planner?: string; implementer?: string; reviewer?: string };
 };
 
 /** One member of a workspace run. */
@@ -119,6 +124,8 @@ export type LogEntry = {
   cash_usd?: number | null;
   /** Where cost_usd came from. */
   priced?: "tool" | "table" | "local" | "unpriced";
+  /** How the call used its role's session; left out when it had none. fell_back: the one to resume was gone. */
+  session?: "new" | "resumed" | "fell_back";
   note?: string;
 };
 
