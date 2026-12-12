@@ -553,7 +553,7 @@ async function planStep(run: Run): Promise<Step> {
   run.log(`[plan] ${agentName(run, "planner")}`);
   let plan: Plan;
   try {
-    plan = await readOnly(run.members, run.status.id, "planner", () => runPlanner(run.ctx, feedback ? { feedback } : {}), heads(run), treeOpts(run));
+    plan = await readOnly(run.members, run.status.id, "planner", () => runPlanner(run.ctx, feedback ? { feedback } : {}), heads(run), treeOpts(run), dropOwnSession(run, "planner"));
   } catch (e) {
     if (e instanceof PlanError && !run.signal?.aborted) throw new Stop(e.message);
     throw e;
@@ -637,7 +637,7 @@ async function reviewStep(run: Run, final: boolean): Promise<Step> {
   run.log(`[${final ? "final review" : "review"}] ${agentName(run, "reviewer")}`);
   let review: Review;
   try {
-    review = await readOnly(run.members, run.status.id, "reviewer", () => runReviewer(run.ctx, status.round, { plan, diff, tests, ...(baseline ? { baseline } : {}), ...(previous ? { previous } : {}) }), heads(run), treeOpts(run));
+    review = await readOnly(run.members, run.status.id, "reviewer", () => runReviewer(run.ctx, status.round, { plan, diff, tests, ...(baseline ? { baseline } : {}), ...(previous ? { previous } : {}) }), heads(run), treeOpts(run), dropOwnSession(run, "reviewer"));
   } catch (e) {
     if (e instanceof ReviewError && !run.signal?.aborted) throw new Stop(e.message);
     throw e;
@@ -732,6 +732,12 @@ function reset(status: Status, before: Status): void {
   for (const k of Object.keys(status)) delete (status as Record<string, unknown>)[k];
   Object.assign(status, before);
 }
+
+/**
+ * For the read-only guard: a planner or reviewer that wrote files had them put back, so its session remembers edits
+ * that are gone and goes. The guard's Stop is not reset, and end() saves the status with the session dropped.
+ */
+const dropOwnSession = (run: Run, role: "planner" | "reviewer") => () => dropSessions(run.status, [role]);
 
 /** The snapshot of `label` in each member, by name. */
 const refs = (run: Run, label: string) => labelRefs(run.status, label);

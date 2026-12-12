@@ -27,7 +27,7 @@ const score = (passed: number, failed: number): FakeStep => ({ write: { "score.t
 let repo: Awaited<ReturnType<typeof makeRepo>>;
 let root: string;
 let logs: string[];
-let seen: Array<{ role: RoleName; session: AgentTask["session"] }>;
+let seen: Array<{ role: RoleName; session: AgentTask["session"]; cwd: string }>;
 const git = async (...args: string[]) => (await execa("git", args, { cwd: root })).stdout.trim();
 
 async function config(extra: string[] = []): Promise<void> {
@@ -72,7 +72,7 @@ function agent(script: FakeStep[], o: { sessions?: boolean } = {}): Agent {
     name: "fake",
     ...(fake.sessions ? { sessions: fake.sessions } : {}),
     run: async (task) => {
-      seen.push({ role: task.role, session: task.session });
+      seen.push({ role: task.role, session: task.session, cwd: task.cwd });
       return fake.run(task);
     },
   };
@@ -86,7 +86,7 @@ const agents = (s: Script): Record<RoleName, Agent | null> => {
   };
   return { planner: pick("planner"), implementer: pick("implementer"), reviewer: pick("reviewer"), escalation: pick("escalation") };
 };
-const run = (s: Script) => runLoop(root, "make the tests pass", { agents: agents(s), log: (m) => logs.push(m) });
+const run = (s: Script, worktree?: boolean) => runLoop(root, "make the tests pass", { agents: agents(s), log: (m) => logs.push(m), ...(worktree ? { worktree } : {}) });
 const resume = (id: string, s: Script) => resumeLoop(root, id, { agents: agents(s), log: (m) => logs.push(m) });
 const sessionsOf = (role: RoleName) => seen.filter((x) => x.role === role).map((x) => x.session);
 const runDir = (id: string) => join(root, ".pairloop", "runs", id);
@@ -189,6 +189,41 @@ describe("sessions", () => {
     const done = await restoreRun(root, r.runId, "start");
     expect(done.ok).toBe(true);
     expect((await savedStatus(r.runId)).sessions).toEqual({ planner: "fake-1" });
+  });
+
+  it("a read-only role that wrote files loses its session when the guard puts them back", async () => {
+    const r = await run({ planner: [{ output: PLAN() }], implementer: [score(3, 0)], reviewer: [{ ...review("accept"), write: { "sneaky.txt": "x" } }] });
+    expect(r.status).toMatchObject({ state: "stopped", step: "review", reason: "reviewer changed files in a read-only step" });
+    expect(r.status.sessions).toEqual({ planner: "fake-1", implementer: "fake-1" });
+    expect((await savedStatus(r.runId)).sessions).toEqual({ planner: "fake-1", implementer: "fake-1" });
+    seen = [];
+    const again = await resume(r.runId, { reviewer: [review("accept")] });
+    expect(again.exitCode).toBe(0);
+    expect(sessionsOf("reviewer")).toEqual([{ id: "fake-1", resume: false }]);
+  });
+
+  it("a planner that wrote files loses its session too", async () => {
+    const r = await run({ planner: [{ output: PLAN(), write: { "sneaky.txt": "x" } }] });
+    expect(r.status).toMatchObject({ state: "stopped", step: "plan", reason: "planner changed files in a read-only step" });
+    expect(r.status.sessions).toBeUndefined();
+    expect(await savedStatus(r.runId)).not.toHaveProperty("sessions");
+  });
+
+  it("in a worktree run every call of a session runs in the folder that started it, across steps and a resume", async () => {
+    const first = await run({ ...fixRound, implementer: [score(2, 1), { exitCode: 1 }] }, true);
+    expect(first.status).toMatchObject({ state: "error", step: "fix" });
+    const tree = first.status.worktree!;
+    expect(tree).toContain(join(".pairloop", "worktrees"));
+    const again = await resume(first.runId, { implementer: [score(3, 0)], reviewer: [review("accept")] });
+    expect(again.exitCode).toBe(0);
+    const withSession = seen.filter((x) => x.session);
+    expect(withSession.filter((x) => x.session!.resume).map((x) => x.role).sort()).toEqual(["implementer", "implementer", "reviewer"]);
+    for (const role of ["planner", "implementer", "reviewer"] as const) {
+      const calls = withSession.filter((x) => x.role === role);
+      const started = calls.find((x) => !x.session!.resume)!;
+      for (const c of calls) expect(c.cwd).toBe(started.cwd);
+    }
+    expect(new Set(withSession.map((x) => x.cwd))).toEqual(new Set([tree]));
   });
 
   it("an endpoint reviewer runs fresh under sessions: chain", async () => {

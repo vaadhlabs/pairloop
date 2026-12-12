@@ -32,7 +32,10 @@ export class Aborted extends Error {
  */
 export type TreeOpts = { links?: readonly string[]; worktree?: boolean; member?: string };
 
-/** Runs a read-only step; if it changed files in any member, puts them back and stops the run. A commit stops it too. */
+/**
+ * Runs a read-only step; if it changed files in any member, puts them back and stops the run. A commit stops it too.
+ * `onRestored` runs once the files are back, before the stop: the role's session remembers edits that are gone.
+ */
 export async function readOnly<T>(
   members: readonly RunMember[],
   runId: string,
@@ -40,6 +43,7 @@ export async function readOnly<T>(
   fn: () => Promise<T>,
   heads: ReadonlyArray<Status["head"]>,
   tree: TreeOpts = {},
+  onRestored?: () => void,
 ): Promise<T> {
   const guard = await snapshotMembers(members, runId, "guard");
   let result: T | undefined;
@@ -53,6 +57,7 @@ export async function readOnly<T>(
   for (const m of members) if ((await diffSince(m.tree, guard[m.name]!, m.links)) !== "") changed.push(m);
   if (changed.length) {
     await restoreMembers(changed, guard);
+    onRestored?.();
     const where = changed.every((m) => m.name !== "") ? ` (in ${changed.map((m) => m.name).join(", ")})` : "";
     throw new Stop(`${role} changed files in a read-only step${where}`);
   }

@@ -38,7 +38,7 @@ export function recordSession(status: Status, role: ChainRole, res: AgentResult)
 }
 
 /** Forgets the roles' sessions, so their next calls start new ones. An emptied sessions entry goes from the status. */
-export function dropSessions(status: Status, roles: Array<"implementer" | "reviewer">): void {
+export function dropSessions(status: Status, roles: ChainRole[]): void {
   if (!status.sessions) return;
   for (const r of roles) delete status.sessions[r];
   if (Object.keys(status.sessions).length === 0) delete status.sessions;
