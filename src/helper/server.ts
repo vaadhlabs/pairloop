@@ -10,6 +10,7 @@ import { readMemberFiles, readVisibleFiles } from "../agents/visible.js";
 import { NAME } from "../constants.js";
 import { splitUserinfo } from "../detect/detect.js";
 import { costFields } from "../cost/log.js";
+import { addDaySpend, stateDirOfRun } from "../cost/limits.js";
 import { appendLog, type LogEntry } from "../run/store.js";
 import { VERSION } from "../version.js";
 
@@ -97,6 +98,9 @@ export async function startHelperServer(opts: {
       ...cost,
       note,
     }).catch(() => {});
+    // the call has happened: it counts toward the day's cap, and the next agent call's check sees it (it can't be stopped mid-call)
+    const state = stateDirOfRun(runDir);
+    if (state && typeof cost.cash_usd === "number" && cost.cash_usd > 0) await addDaySpend(state, cost.cash_usd).catch(() => {});
   }
 
   /** Sends the model one request. The key is read from its variable on every call; answers and errors are scrubbed of it. */

@@ -128,6 +128,8 @@ const configSchema = z
     parallel: z.object({ max: z.number().int().min(1).max(8).default(DEFAULTS.parallel.max) }).default(() => ({ ...DEFAULTS.parallel })),
     agents: z.record(z.string(), commandAgentSchema).default(() => ({})),
     prices: z.record(z.string(), priceSchema).default(() => ({})),
+    // Caps on cash (not list price): what one run may spend, and what all runs started from this project or workspace may spend in a local day.
+    limits: z.object({ run_usd: z.number().positive().optional(), day_usd: z.number().positive().optional() }).default(() => ({})),
     sessions: sessionModeSchema.default("fresh"),
     review: z
       .object({

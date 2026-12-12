@@ -1,5 +1,6 @@
 import { rm, readFile, writeFile } from "node:fs/promises";
 import { costFields } from "../cost/log.js";
+import { beforeCall, logCall } from "../cost/limits.js";
 import { join } from "node:path";
 import type { Agent, AgentResult } from "../agents/types.js";
 import type { Config, RoleName } from "../config/schema.js";
@@ -10,7 +11,7 @@ import { loadRules, singleRepoSources, type RuleSources } from "../rules/load.js
 import { personalRulesDir } from "../rules/personal.js";
 import { splitMemberPath, type RunMember } from "../run/members.js";
 import { noteSession, sessionFor, sessionLog } from "../run/sessions.js";
-import { appendLog, type Status } from "../run/store.js";
+import { type Status } from "../run/store.js";
 import { agentFailure, saveOutput } from "./output.js";
 
 export type StepContext = {
@@ -214,6 +215,7 @@ export async function runPlanner(ctx: StepContext, opts: { feedback?: string } =
     await prepareOutput(outputFile);
 
     const session = await sessionFor(ctx, "planner");
+    const cap = await beforeCall(ctx, rc, text);
     const started = new Date();
     const res: AgentResult = await withHelper(ctx, "planner", "plan", ({ mcpConfigPath, ruleSuffix }) =>
       agent.run({
@@ -230,11 +232,12 @@ export async function runPlanner(ctx: StepContext, opts: { feedback?: string } =
       ...(ctx.workspace ? { members: ctx.members } : {}),
       ...(mcpConfigPath ? { mcpConfigPath } : {}),
       ...(error ? { progressNote: "re-asked for a plan in the right format" } : {}),
+      ...cap,
       ...(session ? { session } : {}),
       }),
     );
     noteSession(ctx, "planner", "plan", res);
-    await appendLog(ctx.runDir, {
+    await logCall(ctx, {
       role: "planner",
       agent: agent.name,
       step: "plan",

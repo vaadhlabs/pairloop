@@ -31,6 +31,8 @@ export type AgentTask = {
    * Ignored by agents that have no sessions.
    */
   session?: { id: string; resume: boolean; forkFrom?: string };
+  /** What the call may still spend in cash. Set only for a call on an API key under a spend cap; claude passes it as --max-budget-usd, other tools ignore it. */
+  budgetUsd?: number;
   /** Run with every tool turned off, for a one-call review. Ignored by agents that can't turn tools off. */
   noTools?: true;
   /** Called as an endpoint's answer streams in: the tokens it has written so far, and whether that is an estimate. */

@@ -107,6 +107,25 @@ worktree:
 |---|---|---|
 | `max` | 2 | How many worktree runs may be active at once, 1 to 8. One more is refused with the ids of the running ones. A run in your own working tree still goes one at a time. |
 
+## Spend caps
+
+```yaml
+limits:
+  run_usd: 5
+  day_usd: 20
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `run_usd` | none | The most one run may spend in cash. |
+| `day_usd` | none | The most all runs started from this project (or this workspace) may spend in one local day. The total is kept in `.pairloop/spend/<date>.json`, and runs take turns writing it, so a queue running several runs at once adds up correctly. |
+
+Both caps count cash, not list price. A call on an API key or an endpoint is cash; a call on a tool's sign-in is listed at its price but costs no cash, so it never counts toward a cap.
+
+Before every call to the planner, implementer, reviewer or escalation agent, pairloop adds up what is spent and stops the run if a cap has no room left. The run ends as stopped with a line like `spend cap reached: $1.20 of the $1.00 run cap; raise limits.run_usd to continue`. `pairloop resume` checks again and refuses with the same line until you raise the cap or, for the day cap, the day turns over.
+
+A cap can't stop a call that has already started. Claude Code on an API key is told what is left (`--max-budget-usd`) and stops itself there. An endpoint call is refused up front when its worst case, the prompt at the model's input price plus a full answer (16,000 tokens) at its output price, is more than what is left; a model with no known price is never refused this way. Every other tool can't be capped mid-call, so one call can go over the cap, and the stop comes before the next call. Helper-model calls are counted after they happen, so the check before the next agent call sees them.
+
 ## unattended
 
 | Key | Default | Meaning |

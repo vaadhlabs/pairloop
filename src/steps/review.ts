@@ -1,5 +1,6 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { costFields } from "../cost/log.js";
+import { beforeCall, logCall } from "../cost/limits.js";
 import { join } from "node:path";
 import { z } from "zod";
 import type { AgentResult } from "../agents/types.js";
@@ -11,7 +12,6 @@ import { readMemberFiles, readVisibleFiles, type VisibleFiles } from "../agents/
 import { loadRules } from "../rules/load.js";
 import { strayEntries } from "../run/members.js";
 import { chains, dropSessions, noteSession, plannerFork, recordSession, sessionFor, sessionLog } from "../run/sessions.js";
-import { appendLog } from "../run/store.js";
 import { checkRulesText } from "./verify.js";
 import { agentFailure, saveOutput } from "./output.js";
 import { prepareOutput, ruleSources, workspaceText, type Plan, type StepContext } from "./plan.js";
@@ -407,6 +407,7 @@ export async function reviewRound(ctx: StepContext, round: number, input: Review
   const call = async (text: string, s: typeof session, notes: string[]): Promise<AgentResult> => {
     await writeFile(promptFile, text);
     await prepareOutput(outputFile);
+    const cap = await beforeCall(ctx, rc, text);
     const started = new Date();
     const run = ({ mcpConfigPath, ruleSuffix }: { mcpConfigPath?: string; ruleSuffix: string }): Promise<AgentResult> =>
       agent.run({
@@ -424,6 +425,7 @@ export async function reviewRound(ctx: StepContext, round: number, input: Review
       ...(mcpConfigPath ? { mcpConfigPath } : {}),
       ...(single ? { noTools: true as const } : {}),
       ...(notes.length ? { progressNote: notes.join("; ") } : {}),
+      ...cap,
       ...(s ? { session: s } : {}),
       });
     // a one-call reviewer has no tools to call a helper with, so none is started for it
@@ -438,7 +440,7 @@ export async function reviewRound(ctx: StepContext, round: number, input: Review
         ctx.log(`[${step}] the planner's session was gone; started a new one`);
       } else ctx.log(`[${step}] started from the planner's session`);
     } else noteSession(ctx, "reviewer", step, res);
-    await appendLog(ctx.runDir, {
+    await logCall(ctx, {
       role: "reviewer",
       agent: agent.name,
       step: "review",

@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { resolveAgent } from "../agents/registry.js";
 import { missingKeys } from "../config/auth.js";
+import { SpendCapReached } from "../cost/limits.js";
 import { loadConfig } from "../config/load.js";
 import type { LoopOptions } from "../loop/orchestrator.js";
 import { RunRefused } from "../run/refused.js";
@@ -39,7 +40,12 @@ export async function runSolo(
     ...(opts.signal ? { signal: opts.signal } : {}),
     log: () => {},
   };
-  const res = await runAgent(ctx, { role: "implementer", agent, step: "build", n: 1, promptFile: join(dir, "build-prompt.md"), prompt: soloPrompt(prompt) + "\n" });
+  const res = await runAgent(ctx, { role: "implementer", agent, step: "build", n: 1, promptFile: join(dir, "build-prompt.md"), prompt: soloPrompt(prompt) + "\n" }).catch((e) => {
+    // a cap refuses the call before it starts; that is this arm's result, not a crash
+    if (e instanceof SpendCapReached) return e;
+    throw e;
+  });
+  if (res instanceof SpendCapReached) return { exitCode: 1, runDir: dir, error: res.message };
   if (res.ok) return { exitCode: 0, runDir: dir };
   return { exitCode: 1, runDir: dir, error: res.error ?? `the implementer exited ${res.exitCode ?? "without a code"}` };
 }

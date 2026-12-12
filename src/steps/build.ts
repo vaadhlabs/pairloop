@@ -1,12 +1,13 @@
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { costFields } from "../cost/log.js";
+import { beforeCall, logCall } from "../cost/limits.js";
 import { join } from "node:path";
 import type { Agent, AgentResult } from "../agents/types.js";
 import { DEFAULTS, type RoleName } from "../config/schema.js";
 import { type HelperStep, withHelper } from "../helper/wire.js";
 import { loadRules } from "../rules/load.js";
 import { noteSession, sessionFor, sessionLog } from "../run/sessions.js";
-import { appendLog, type Step } from "../run/store.js";
+import { type Step } from "../run/store.js";
 import { findingPath, ruleSources, type Plan, type StepContext } from "./plan.js";
 import { saveOutput } from "./output.js";
 import { capDiff, NOTES_HEADING, renderFinding, renderRound, type Finding, type Review } from "./review.js";
@@ -37,6 +38,7 @@ export async function runAgent(
 
   const call = async (prompt: string, s: typeof session, note: string | undefined): Promise<AgentResult> => {
     await writeFile(o.promptFile, prompt);
+    const cap = await beforeCall(ctx, role, prompt);
     const started = new Date();
     const res = await withHelper(ctx, o.role, o.step as HelperStep, ({ mcpConfigPath, ruleSuffix }) =>
       o.agent.run({
@@ -52,12 +54,13 @@ export async function runAgent(
         ...(o.allowedPaths ? { allowedPaths: o.allowedPaths } : {}),
         ...(mcpConfigPath ? { mcpConfigPath } : {}),
         ...(members ? { members } : {}),
+        ...cap,
         ...(s ? { session: s } : {}),
       }),
     );
     if (chainRole) noteSession(ctx, chainRole, o.step, res);
     const savedTo = await saveOutput(ctx.runDir, o.step, o.n, res);
-    await appendLog(ctx.runDir, {
+    await logCall(ctx, {
       role: o.role,
       agent: o.agent.name,
       step: o.step,

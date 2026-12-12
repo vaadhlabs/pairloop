@@ -25,6 +25,7 @@ import { stuckSignals } from "../steps/stuck.js";
 import { combineTests, runTests, type TestResult } from "../steps/tests.js";
 import { baselineFailure, baselineTimedOut, environmentFailure, runBaseline, stillUntestable, testCounts, testOutcome, testsFailedBeforeNotes } from "../steps/baseline.js";
 import { loadPlan, readReview, readReviewIfAny, testResult } from "./files.js";
+import { assertWithinCaps, SpendCapReached } from "../cost/limits.js";
 import { readRunLog, summarizeCost } from "../cost/summary.js";
 import { bestRoundMessage, filesChangedText, nextLines, patchFiles, stoppedAtBaseline, summaryLines, workspaceLines, worktreeLines, writeResultPatches } from "./finish.js";
 import { Aborted, assertMembersUnmoved, headState, readOnly, requireGreenTests, Stop, unverifiedOf, verifyOrRestore, type TreeOpts } from "./guard.js";
@@ -308,6 +309,10 @@ export async function resumeLoop(root: string, runId: string, opts: LoopOptions 
     if ((status.worktree !== undefined) !== inWorktree) throw new RunRefused(`run ${runId} changed while starting; try again`);
     const gone = await treeGoneMessage(status);
     if (gone) throw new RunRefused(gone);
+    // a run stopped at a cap stays stopped until the cap is raised (or the day turns)
+    await assertWithinCaps(config, dir, state).catch((e) => {
+      throw e instanceof SpendCapReached ? new RunRefused(e.message) : e;
+    });
     // a patch on disk always matches the worktree: this one goes now, and the end of the run writes it again
     if (status.worktree !== undefined) for (const f of patchFiles(status)) await rm(join(dir, f), { force: true });
     const work = status.worktree ?? root;
@@ -437,6 +442,11 @@ async function drive(run: Run): Promise<LoopResult> {
       }
       if (e instanceof Stop) {
         if (e.resumeAt) status.step = e.resumeAt;
+        return end(run, "stopped", 3, e.message);
+      }
+      if (e instanceof SpendCapReached) {
+        // the call never started; the step runs again on resume, once the cap is raised
+        reset(status, before);
         return end(run, "stopped", 3, e.message);
       }
       reset(status, before);

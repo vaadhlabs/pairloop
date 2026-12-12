@@ -131,6 +131,8 @@ const claudeCode: Preset = {
     ...(rc.auth === "api_key" ? ["--bare", "--add-dir", task.cwd] : []),
     ...(task.systemText ? ["--append-system-prompt", task.systemText] : []),
     ...model(task, rc),
+    // claude stops itself at this figure (claude --help, 2.1.148: --max-budget-usd, only with --print); a cent at least, as 0.00 would mean none
+    ...(task.budgetUsd !== undefined && rc.auth === "api_key" ? ["--max-budget-usd", Math.max(0.01, task.budgetUsd).toFixed(2)] : []),
     ...(task.mode === "read_only" && task.noTools
       ? // --tools covers only the built-in set; --strict-mcp-config with no --mcp-config also leaves out the user's and
         // the project's MCP servers, so the call has no tools at all and pays for no tool schemas (claude --help, 2.1.148)
