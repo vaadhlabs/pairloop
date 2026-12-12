@@ -1,6 +1,6 @@
 import { tmpdir } from "node:os";
 import { rm, mkdir, readFile, readdir, appendFile, writeFile, unlink, rmdir, realpath, copyFile, stat, lstat, utimes } from "node:fs/promises";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { basename, join, resolve, dirname, relative, isAbsolute, sep } from "node:path";
 import { execFileSync } from "node:child_process";
 import { rmSync, readdirSync, readFileSync, realpathSync } from "node:fs";
@@ -579,6 +579,9 @@ async function cloneRoot(): Promise<string> {
   return join(await realpath(tmpdir()), "pairloop-bench");
 }
 
+/** What the marker holds: a hash, never the path, so a shell in the clone can't read the repository's location from it. */
+const repoHash = (top: string): string => createHash("sha256").update(top).digest("hex");
+
 /** Hidden-task clones made by this process, and the temporary refs a bundle is cut from, for the exit-time clean-up. */
 const liveClones = new Map<string, string>();
 const liveBenchRefs = new Map<string, string>();
@@ -591,7 +594,7 @@ function ownedClone(path: string, repoTop: string): boolean {
   const parent = dirname(path);
   if (dirname(parent) !== join(realpathSync(tmpdir()), "pairloop-bench") || basename(path) === "" || basename(path).includes("..")) return false;
   try {
-    return readFileSync(join(parent, CLONE_MARKER), "utf8").trim() === repoTop;
+    return readFileSync(join(parent, CLONE_MARKER), "utf8").trim() === repoHash(repoTop);
   } catch {
     return false;
   }
@@ -601,7 +604,7 @@ function ownedClone(path: string, repoTop: string): boolean {
  * Makes a standalone clone of `commit` for the bench task whose worktree would have been `input`
  * (`.pairloop/bench/<bench id>/wt-<n>`). The clone holds `commit` and its history and nothing else: no later commits,
  * no other branches, no remote. It lives outside the repository, at `<tmp>/pairloop-bench/<bench id>/wt-<n>`, next to
- * a marker file naming the repository, so a shell run inside it can't walk up to the repo's own history.
+ * a marker file holding a hash of the repository's path, so a shell run inside it can't walk up to the repo's own history.
  * A bundle cut from a temporary ref carries the history. HEAD is detached at `commit`; the clone has the source
  * repo's `user.name`/`user.email` (or pairloop's own identity when the repo sets none) and ignores `.pairloop`.
  * Returns the clone's path.
@@ -615,7 +618,7 @@ export async function addBundleClone(root: string, input: string, commit: string
   const path = join(folder, name);
   const bundle = `${path}.bundle`;
   await mkdir(folder, { recursive: true });
-  await writeFile(join(folder, CLONE_MARKER), `${top}\n`);
+  await writeFile(join(folder, CLONE_MARKER), `${repoHash(top)}\n`);
   const ref = `refs/${NAME}/bench/${randomBytes(8).toString("hex")}`;
   liveClones.set(path, top);
   liveBenchRefs.set(ref, root);
@@ -631,6 +634,7 @@ export async function addBundleClone(root: string, input: string, commit: string
     await git(root, ["clone", "--quiet", "--no-checkout", bundle, path]);
     await git(path, ["fetch", "--quiet", "origin", ref]);
     await git(path, ["remote", "remove", "origin"]);
+    await rm(bundle, { force: true });
     const uname = (await git(root, ["config", "user.name"]).catch(() => "")).trim() || IDENTITY.GIT_AUTHOR_NAME;
     const email = (await git(root, ["config", "user.email"]).catch(() => "")).trim() || IDENTITY.GIT_AUTHOR_EMAIL;
     await git(path, ["config", "user.name", uname]);
@@ -817,7 +821,7 @@ async function sweepBundleClones(top: string): Promise<void> {
   const base = await cloneRoot();
   for (const id of await readdir(base).catch(() => [])) {
     const dir = join(base, id);
-    const marked = await readFile(join(dir, CLONE_MARKER), "utf8").then((t) => t.trim() === top, () => false);
+    const marked = await readFile(join(dir, CLONE_MARKER), "utf8").then((t) => t.trim() === repoHash(top), () => false);
     if (marked) await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
   const refs = (await git(top, ["for-each-ref", "--format=%(refname)", `refs/${NAME}/bench/`]).catch(() => "")).split("\n").filter(Boolean);

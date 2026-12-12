@@ -246,6 +246,25 @@ describe("bench task trees", () => {
     expect(await git("for-each-ref", "refs/pairloop")).toBe("");
   });
 
+  it("nothing in the clone's parent folder or the clone names the repo's path", async () => {
+    const { c1, c2 } = await twoCommits();
+    const { readdir } = await import("node:fs/promises");
+    const task: BenchTask = { ...plain, base: c1, hidden: { from: c2, paths: ["a.txt"] } };
+    await withTaskTree(repo.root, wt, task, async (tree) => {
+      const hits: string[] = [];
+      const walk = async (dir: string) => {
+        for (const e of await readdir(dir, { withFileTypes: true })) {
+          const f = join(dir, e.name);
+          if (e.isDirectory()) await walk(f);
+          else if (e.isFile() && (await readFile(f)).includes(repo.root)) hits.push(f);
+        }
+      };
+      await walk(dirname(tree));
+      expect(hits).toEqual([]);
+      expect(await readFile(join(dirname(tree), ".pairloop-bench-clone"), "utf8")).toMatch(/^[0-9a-f]{64}\n$/);
+    });
+  });
+
   it("the clone is removed when the callback throws", async () => {
     const { c1, c2 } = await twoCommits();
     const task: BenchTask = { ...plain, base: c1, hidden: { from: c2, paths: ["a.txt"] } };
