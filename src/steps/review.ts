@@ -69,6 +69,16 @@ const reviewSchema = z.object({
   previous: z.array(z.object({ id: z.string(), status: z.enum(["fixed", "partly_fixed", "not_fixed", "worse"]) })).default([]),
 });
 
+/** A rejection reason short enough for a progress line: the reviewer's text after the schema's prefix, cut at 160. */
+export function shortReason(error: string): string {
+  const one = error
+    .replace(/^the reviewer JSON does not match the schema: /, "")
+    .replace(/^the reviewer output is not valid JSON$/, "not valid JSON")
+    .replace(/\s+/g, " ")
+    .trim();
+  return one.length > 160 ? `${one.slice(0, 159)}…` : one;
+}
+
 function tryJson(s: string): unknown {
   try {
     return JSON.parse(s);
@@ -254,8 +264,10 @@ export async function runReviewer(
 
   let review: Review | undefined;
   let error: string | undefined;
+  const step = ctx.status.step === "final_review" ? "final review" : "review";
   for (let attempt = 0; attempt < 2 && !review; attempt++) {
     const text = error ? `${base}\nYour last answer was rejected: ${error}\nFix that and write the whole JSON object again.\n` : base;
+    if (error) ctx.log(`[${step}] the answer wasn't in the findings format (${shortReason(error)}); asking once more`);
     await writeFile(promptFile, text);
     await prepareOutput(outputFile);
 
@@ -272,6 +284,7 @@ export async function runReviewer(
       timeoutMs: (rc.timeout_s ?? DEFAULTS.role.timeout_s) * 1000,
       ...(ctx.signal ? { signal: ctx.signal } : {}),
       ...(ctx.workspace ? { members: ctx.members } : {}),
+      ...(error ? { progressNote: "re-asked for findings in the right format" } : {}),
     });
     await appendLog(ctx.runDir, {
       role: "reviewer",
@@ -281,6 +294,7 @@ export async function runReviewer(
       ended: new Date().toISOString(),
       exit: res.exitCode,
       cost_usd: res.costUsd ?? null,
+      ...(error ? { note: "re-asked for findings in the right format" } : {}),
     });
     const saved = await saveOutput(ctx.runDir, "review", round, res);
     if (!res.ok) throw agentFailure("reviewer", res, saved);

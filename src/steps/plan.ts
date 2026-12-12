@@ -205,6 +205,7 @@ export async function runPlanner(ctx: StepContext, opts: { feedback?: string } =
   let error: string | undefined;
   for (let attempt = 0; attempt < 2; attempt++) {
     const text = error ? `${base}\n\nYour last plan was rejected: ${error}\nFix that and write the whole plan again.` : base;
+    if (error) ctx.log(`[plan] the plan wasn't in the right format (${error.replace(/^Plan is not valid: /, "")}); asking once more`);
     await writeFile(promptFile, text);
     await prepareOutput(outputFile);
 
@@ -221,6 +222,7 @@ export async function runPlanner(ctx: StepContext, opts: { feedback?: string } =
       timeoutMs: (rc.timeout_s ?? DEFAULTS.role.timeout_s) * 1000,
       ...(ctx.signal ? { signal: ctx.signal } : {}),
       ...(ctx.workspace ? { members: ctx.members } : {}),
+      ...(error ? { progressNote: "re-asked for a plan in the right format" } : {}),
     });
     await appendLog(ctx.runDir, {
       role: "planner",
@@ -230,6 +232,7 @@ export async function runPlanner(ctx: StepContext, opts: { feedback?: string } =
       ended: new Date().toISOString(),
       exit: res.exitCode,
       cost_usd: res.costUsd ?? null,
+      ...(error ? { note: "re-asked for a plan in the right format" } : {}),
     });
     const saved = await saveOutput(ctx.runDir, "plan", 1, res);
     if (!res.ok) throw agentFailure("planner", res, saved);

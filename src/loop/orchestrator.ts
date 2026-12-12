@@ -21,7 +21,7 @@ import { noteText, ReviewError, runReviewer, type Review } from "../steps/review
 import { AgentFailure, agentFailure, failureCause } from "../steps/output.js";
 import { stuckSignals } from "../steps/stuck.js";
 import { runTests } from "../steps/tests.js";
-import { baselineFailure, runBaseline, testCounts, testsFailed, testsFailedBeforeNotes } from "../steps/baseline.js";
+import { baselineFailure, runBaseline, testCounts, testOutcome, testsFailed, testsFailedBeforeNotes } from "../steps/baseline.js";
 import { loadPlan, readReview, readReviewIfAny, testResult } from "./files.js";
 import { bestRoundMessage, filesChangedText, nextLines, patchFiles, summaryLines, workspaceLines, worktreeLines, writeResultPatches } from "./finish.js";
 import { Aborted, assertMembersUnmoved, headState, readOnly, requireGreenTests, Stop, unverifiedOf, verifyOrRestore, type TreeOpts } from "./guard.js";
@@ -571,8 +571,10 @@ async function escalateStep(run: Run): Promise<Step> {
 async function testStep(run: Run): Promise<Step> {
   const ws = run.ctx.workspace;
   run.log(`[test] ${ws ? run.members.map((m) => `${m.name}: ${ws.tests[m.name] ?? "no test command"}`).join("; ") : (run.config.tests.command ?? "no test command")}`);
+  const started = Date.now();
   const t = await runTests(run.ctx, run.status.round);
   if (run.signal?.aborted) throw new Aborted();
+  run.log(`[test] ${t.ran ? testOutcome(t, Date.now() - started, run.dir, run.status.round) : "skipped: nothing to run"}`);
   current(run).tests = testCounts(t);
   return run.status.label === "escalate" ? "final_review" : "review";
 }

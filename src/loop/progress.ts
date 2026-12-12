@@ -42,6 +42,8 @@ const count = (n: number, approx: boolean) => `${n.toLocaleString("en-US")} ${ap
 
 type Current = {
   step: string;
+  /** What this call is beyond the step's plain first try (a re-ask); said after the step's name. */
+  note: string | undefined;
   who: string;
   /** The agent reports tokens (an endpoint); a command agent shows its name and the time only. */
   counts: boolean;
@@ -80,7 +82,7 @@ export class Progress {
     const c = this.cur;
     if (!c) return null;
     const elapsed = this.now() - c.started;
-    const parts = [`[${c.step}] ${c.who}`, clock(elapsed)];
+    const parts = [`[${c.step}] ${c.note ? `${c.note} · ` : ""}${c.who}`, clock(elapsed)];
     if (c.counts) {
       if (c.tokens === 0) {
         if (elapsed >= WAITING_MS) parts.push("waiting for the model to start answering (reading the prompt)");
@@ -93,12 +95,12 @@ export class Progress {
     return parts.join(" · ");
   }
 
-  start(step: string, who: string, counts: boolean): void {
+  start(step: string, who: string, counts: boolean, note?: string): void {
     this.stop();
     const tty = "tty" in this.sink;
     const timer = setInterval(() => (tty ? this.draw() : this.plain()), tty ? REDRAW_MS : PLAIN_EVERY_MS);
     timer.unref?.();
-    this.cur = { step, who, counts, started: this.now(), tokens: 0, approx: false, firstAt: null, timer };
+    this.cur = { step, note, who, counts, started: this.now(), tokens: 0, approx: false, firstAt: null, timer };
     if (tty) {
       live.add(this.around);
       this.draw();
@@ -121,7 +123,7 @@ export class Progress {
     const took = clock(this.now() - c.started);
     this.stop();
     const totals = c.counts && c.tokens > 0 ? ` · ${count(c.tokens, c.approx)}` : "";
-    this.log(`[${c.step}] ${ok ? "done in" : "ended after"} ${took}${totals}`);
+    this.log(`[${c.step}] ${c.note ? `${c.note}, ` : ""}${ok ? "done in" : "ended after"} ${took}${totals}`);
   }
 
   /** Logs a line without tearing the live line: it is cleared first and drawn again under the new line. */
@@ -141,7 +143,7 @@ export class Progress {
       ...(agent.label !== undefined ? { label: agent.label } : {}),
       ...(counts ? { countsTokens: true as const } : {}),
       run: async (task: AgentTask) => {
-        this.start(step(), counts ? (task.model ?? who) : who, counts);
+        this.start(step(), counts ? (task.model ?? who) : who, counts, task.progressNote);
         let ok = false;
         try {
           const res = await agent.run({ ...task, onTokens: (n, approx) => this.tokens(n, approx) });

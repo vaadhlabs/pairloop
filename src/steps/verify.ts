@@ -7,6 +7,7 @@ import { appendLog } from "../run/store.js";
 import { findingPath, type StepContext } from "./plan.js";
 import { renderRound, type Finding, type Review } from "./review.js";
 import { runShell } from "./tests.js";
+import { took } from "../util/time.js";
 
 const SHELL_META = [";", "&", "|", "`", "$", "(", ")", ">", "<", "\n", "\r"];
 
@@ -54,8 +55,10 @@ async function verifyOne(ctx: StepContext, f: Finding, place: () => Promise<Chec
 
   const timeoutMs = (ctx.config.tests.timeout_s ?? DEFAULTS.tests.timeout_s) * 1000;
   const started = new Date();
+  ctx.log(`[verify] ${f.id}: ${check}`);
   const r = await runShell(check, { cwd, timeoutMs, ...(ctx.signal ? { signal: ctx.signal } : {}) });
   if (ctx.signal?.aborted) throw new Error("aborted");
+  const ms = Date.now() - started.getTime();
   let dirty = false;
   for (const t of trees) {
     if ((await diffSince(t.tree, t.ref, t.links)) === "") continue;
@@ -71,11 +74,18 @@ async function verifyOne(ctx: StepContext, f: Finding, place: () => Promise<Chec
     exit: r.exitCode,
     note: f.id,
   });
-  if (dirty) return demote(f, "check changed files");
-  if (r.timedOut) return demote(f, "check timed out");
-  if (r.exitCode === null || r.exitCode === 126 || r.exitCode === 127) return demote(f, "check did not run");
-  if (r.exitCode === 0) return refute(f);
-  return f;
+  const lowered = "the finding is lowered to should-fix, unverified";
+  const end = (what: string, out: Finding) => {
+    ctx.log(`[verify] ${f.id}: ${what}`);
+    return out;
+  };
+  if (dirty) return end(`the check changed files, which were put back; ${lowered}`, demote(f, "check changed files"));
+  if (r.timedOut) return end(`the check timed out after ${took(ms)}; ${lowered}`, demote(f, "check timed out"));
+  if (r.exitCode === null || r.exitCode === 126 || r.exitCode === 127) {
+    return end(`the check didn't run (exit ${r.exitCode ?? "none"}); ${lowered}`, demote(f, "check did not run"));
+  }
+  if (r.exitCode === 0) return end(`the check passed in ${took(ms)}, so the finding is lowered to should-fix`, refute(f));
+  return end(`the check failed (exit ${r.exitCode}) in ${took(ms)}, so the finding stands`, f);
 }
 
 /** Past the cap: lowered without running its check. Not unverified; there were simply enough must-fix already. */

@@ -61,6 +61,16 @@ describe("progress reporter", () => {
     expect(logged).toEqual(["[fix] done in 2m05s · 900 ~tokens"]);
   });
 
+  it("a call that re-asks says so after the step's name, in the live line and in its ending line", async () => {
+    const lines: string[] = [];
+    const logged: string[] = [];
+    const p = new Progress({ line: (m) => lines.push(m) }, (m) => logged.push(m));
+    const agent = p.wrap(streaming([{ afterMs: 61_000, tokens: 0 }], { counts: false }), () => "review");
+    await agent.run({ ...task(), progressNote: "re-asked for findings in the right format" });
+    expect(lines).toEqual(["[review] re-asked for findings in the right format · claude-code · 1m00s"]);
+    expect(logged).toEqual(["[review] re-asked for findings in the right format, done in 1m01s"]);
+  });
+
   it("says the model is reading the prompt once an endpoint has sent nothing for 30 s", async () => {
     const writes: string[] = [];
     const p = new Progress({ tty: { write: (s) => writes.push(s) } }, () => {});

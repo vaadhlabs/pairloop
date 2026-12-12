@@ -145,6 +145,63 @@ describe("loop", () => {
     expect((await entries(r.runId)).map((e) => e.agent)).toContain("endpoint");
   });
 
+  it("loop: every step that starts ends with exactly one line; tests say how they ended, checks say what they showed, a re-ask says so", async () => {
+    const r = await run({
+      planner: [{ output: PLAN() }],
+      implementer: [score(2, 1), score(3, 0)],
+      // the first answer isn't in the findings format, so the reviewer is asked once more
+      reviewer: [review("maybe"), review("fix", [must("R1.1", "one test fails")]), review("accept")],
+    });
+    expect(r.exitCode).toBe(0);
+    const dir = join(root, ".pairloop", "runs", r.runId);
+    const steps = logs
+      .filter((l) => /^\[(plan|build|test|review|fix|verify)\] /.test(l))
+      .map((l) => l.replace(/\d+m\d\ds|\d+(\.\d)?s\b/g, "T").replace(dir, "<run>"));
+    expect(steps).toEqual([
+      "[plan] fake",
+      "[plan] done in T",
+      "[build] fake",
+      "[build] done in T",
+      "[test] node check.mjs",
+      "[test] failed (exit 1) in T — see <run>/tests-1.txt",
+      "[review] fake",
+      "[review] done in T",
+      '[review] the answer wasn\'t in the findings format (verdict: Invalid option: expected one of "accept"|"fix"|"escalate"|"replan"|"ask_human"); asking once more',
+      "[review] re-asked for findings in the right format, done in T",
+      "[verify] R1.1: node check.mjs",
+      "[verify] R1.1: the check failed (exit 1) in T, so the finding stands",
+      "[fix] fake",
+      "[fix] done in T",
+      "[test] node check.mjs",
+      "[test] passed in T",
+      "[review] fake",
+      "[review] done in T",
+    ]);
+    // the second reviewer call is named in the run's log too
+    expect((await entries(r.runId)).filter((e) => e.role === "reviewer").map((e) => e.note)).toEqual([undefined, "re-asked for findings in the right format", undefined]);
+  });
+
+  it("loop: a plan that isn't in the right format is re-asked once, and the lines say so", async () => {
+    const r = await run({ planner: [{ output: "no headings at all" }, { output: PLAN() }], implementer: [score(3, 0)], reviewer: [review("accept")] });
+    expect(r.exitCode).toBe(0);
+    const plan = logs.filter((l) => l.startsWith("[plan] ")).map((l) => l.replace(/\d+m\d\ds/, "T"));
+    expect(plan[0]).toBe("[plan] fake");
+    expect(plan[1]).toBe("[plan] done in T");
+    expect(plan[2]).toMatch(/^\[plan\] the plan wasn't in the right format \(.*## Goal.*\); asking once more$/);
+    expect(plan[3]).toBe("[plan] re-asked for a plan in the right format, done in T");
+    expect(plan).toHaveLength(4);
+  });
+
+  it("loop: a check that passes on the current code says the finding is lowered", async () => {
+    const r = await run({
+      planner: [{ output: PLAN() }],
+      implementer: [score(3, 0)],
+      reviewer: [review("fix", [must("R1.1", "looks wrong")])],
+    });
+    expect(r.exitCode).toBe(0);
+    expect(logs.find((l) => l.startsWith("[verify] R1.1: the check"))).toMatch(/^\[verify\] R1\.1: the check passed in \d+\.\ds, so the finding is lowered to should-fix$/);
+  });
+
   it("loop: happy path accepts in round 1", async () => {
     const r = await run({ planner: [{ output: PLAN() }], implementer: [score(3, 0)], reviewer: [review("accept")] });
     expect(r.exitCode).toBe(0);

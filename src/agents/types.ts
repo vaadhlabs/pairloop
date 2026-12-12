@@ -22,6 +22,8 @@ export type AgentTask = {
   members?: ReadonlyArray<{ name: string; tree: string; links?: readonly string[] }>;
   /** Set by the command agent for a workspace run: the Read rules for the folders the agent may read (claude-code passes them as --allowedTools). */
   readRoots?: { rules: string[] };
+  /** What this call is, when it isn't the step's plain first try: the progress lines say it after the step's name. */
+  progressNote?: string;
   /** Called as an endpoint's answer streams in: the tokens it has written so far, and whether that is an estimate. */
   onTokens?: (tokens: number, approx: boolean) => void;
 };

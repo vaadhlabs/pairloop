@@ -246,7 +246,7 @@ describe("workspace steps: checks", () => {
     await writeFile(join(root, "already.txt"), "old\n");
     const logs: string[] = [];
     await verifyFindings(ctx({}, { log: (m) => logs.push(m) }), review([finding("R1.1", "strapi/a.ts", "node check.mjs")]), 1);
-    expect(logs).toEqual([`warning: x.txt appeared at the top of ${root} while finding checks ran; it is in no repo, so no patch carries it`]);
+    expect(logs.filter((l) => !l.startsWith("[verify] "))).toEqual([`warning: x.txt appeared at the top of ${root} while finding checks ran; it is in no repo, so no patch carries it`]);
   });
 
   it("ws steps: a finding with no or an unknown member is unverified and never runs", async () => {
