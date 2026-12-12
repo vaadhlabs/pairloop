@@ -3,6 +3,9 @@ import type { RoleConfig } from "../config/schema.js";
 import { stripUserinfo } from "../util/userinfo.js";
 import type { AgentTask } from "./types.js";
 
+/** One model a tool or endpoint offers: the id that goes in `model:`, and the name people know it by. */
+export type ModelEntry = { id: string; label: string };
+
 export type Preset = {
   /** Executable name. argv() does not include it. */
   bin: string;
@@ -35,6 +38,11 @@ export type Preset = {
   checkedOutsideRepo?: true;
   /** A flag that takes a file of rules; used where the rules can't ride in a flag value (Windows). */
   rulesFileFlag?: string;
+  /**
+   * How to list the models `--model` takes: a fixed list, or a free command (arguments after the program) whose
+   * output `parse` reads. Absent: there is no known way, and the settings page offers a text box.
+   */
+  models?: { builtin: ModelEntry[] } | { argv: string[]; parse(stdout: string): ModelEntry[] };
   /** A cheap, free command that says whether the tool is signed in. Run by doctor. */
   signIn?: {
     argv: string[];
@@ -118,6 +126,15 @@ const claudeCode: Preset = {
   helperArgs: (path) => [`--mcp-config=${path}`, "--allowedTools=mcp__pairloop-helper"],
   // `claude --help` lists --append-system-prompt-file.
   rulesFileFlag: "--append-system-prompt-file",
+  // `claude --help` documents the aliases 'sonnet' and 'opus' (and full names such as claude-sonnet-4-5); there is no
+  // command that lists models. 'haiku' isn't in the help text: it is assumed to work the same way, as it does today.
+  models: {
+    builtin: [
+      { id: "opus", label: "Opus (latest)" },
+      { id: "sonnet", label: "Sonnet (latest)" },
+      { id: "haiku", label: "Haiku (latest)" },
+    ],
+  },
   // `claude auth status` prints {"loggedIn": false, ...} and costs nothing.
   signIn: {
     argv: ["auth", "status"],
@@ -146,7 +163,19 @@ const codex: Preset = {
     ...model(task, rc),
     "-",
   ],
+  // TODO: codex may have a command that lists its models; it isn't installed where this was written, so its output
+  // format is unknown and no list is guessed. Until then the settings page offers a text box.
 };
+
+/** `id - Label` lines, as `cursor-agent --list-models` prints them; anything else (a header, a tip) is skipped. */
+export function parseDashList(stdout: string): ModelEntry[] {
+  const out: ModelEntry[] = [];
+  for (const line of stdout.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "").split(/\r?\n/)) {
+    const m = /^\s*(\S+) - (.+?)\s*$/.exec(line);
+    if (m && !out.some((x) => x.id === m[1])) out.push({ id: m[1]!, label: m[2]! });
+  }
+  return out;
+}
 
 // cursor-agent 2026.04.17-787b533: -p, --output-format, --force, --model, --mode and --trust
 // appear in `cursor-agent --help`. Its help says -p has write and shell access, so read-only
@@ -171,6 +200,9 @@ const cursorAgent: Preset = {
     return typeof v === "string" ? v : null;
   },
   parseFailure: errorResult,
+  // `cursor-agent --list-models` prints "Available models", a blank line, then one `id - Label` line per model,
+  // starting with `auto - Auto (default)`. Free; checked on a machine.
+  models: { argv: ["--list-models"], parse: parseDashList },
   // `cursor-agent status` prints "Not logged in" when signed out.
   signIn: {
     argv: ["status"],

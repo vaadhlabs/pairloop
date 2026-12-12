@@ -23,6 +23,8 @@ These names work in `agent:` with no further setup.
 
 `agy` is Antigravity CLI, which replaced Gemini CLI on 2026-06-18. It only works with credentials cached from an earlier interactive login. When it can't get approval for a step it denies that step and still exits 0, so a run can look finished when nothing happened. That is why pairloop's no-output and no-change checks matter for it: a step with no answer or no changed files fails, whatever the exit code says.
 
+To see which model ids a tool takes, run `pairloop models <role>`, or pick one on the settings page. claude-code's list is built in (`opus`, `sonnet` and `haiku`, each the latest of its family); cursor-agent's comes from `cursor-agent --list-models`. pairloop doesn't know how to list codex's, grok's, gemini's, aider's or opencode's models yet, so for those you type the id or leave `model:` out for the tool's default.
+
 agy has no model option, so a role's `model:` is ignored with it. `pairloop doctor` prints a warning for that. agy also has no approval flag in the argv pairloop uses. When it can't get approval for an edit it refuses the edit and still exits 0. So an agy implementer or escalation role may never edit anything, and doctor warns about that too. If your agy has an approval setting, add its flag under `extra_args` on the role:
 
 ```yaml

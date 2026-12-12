@@ -10,6 +10,7 @@ import { ROLES } from "../config/schema.js";
 import { DIR } from "../constants.js";
 import { detectAgents, detectEndpoints, findOnPath, hideUserinfo } from "../detect/detect.js";
 import { PRESETS } from "../agents/presets.js";
+import { listModels, type ModelRole } from "../agents/models.js";
 import { openTerminal, type TerminalOpener } from "./terminal.js";
 import { RULE_NAMES, STARTER_RULES } from "../rules/templates.js";
 import { LevelRefused, readLevel, workspaceLevels, writeLevelRule, type Level } from "../rules/levels.js";
@@ -50,6 +51,39 @@ const fail = (status: number, error: string): ApiResult => ({ status, body: { er
 const isRule = (n: string): n is (typeof RULE_NAMES)[number] => (RULE_NAMES as readonly string[]).includes(n);
 const isRole = (n: string): n is RoleName => (ROLES as string[]).includes(n);
 const tokens = (text: string) => Math.ceil(text.length / 4);
+
+/**
+ * The models a role can pick from, for the page's Model dropdown. The role is the page's draft (`role` in the body),
+ * which may not be saved yet; a masked `user:***@` address is put back from the saved config first, as a save does.
+ * Without a draft the saved role is used. `refresh: true` skips the cache.
+ */
+async function roleModels(root: string, role: RoleName, body: unknown, deps: ApiDeps): Promise<ApiResult> {
+  const b = objectBody(body);
+  let saved: Config | null = null;
+  try {
+    saved = await loadPlaceConfig(root, deps);
+  } catch (e) {
+    if (!(e instanceof ConfigError)) throw e;
+  }
+  let rc: unknown = b.role ?? saved?.roles[role];
+  if (b.role !== undefined) {
+    const un = await unmaskEndpoints(root, { roles: { [role]: b.role } }, deps);
+    if (un.errors.length) return fail(400, un.errors[0]!.message);
+    rc = objectBody(objectBody(un.body).roles)[role];
+  }
+  if (rc === "none" || rc === undefined) return ok({ models: [], source: "none", note: `${role} isn't used` });
+  const r = objectBody(rc);
+  const str = (k: string) => (typeof r[k] === "string" && r[k] ? (r[k] as string) : undefined);
+  const endpoint = str("endpoint");
+  if (endpoint && !/^https?:\/\//i.test(endpoint)) return fail(400, "the endpoint address must start with http:// or https://");
+  const draft: ModelRole = {
+    ...(str("agent") ? { agent: str("agent") } : {}),
+    ...(endpoint ? { endpoint } : {}),
+    ...(r.api === "anthropic" || r.api === "openai" ? { api: r.api } : {}),
+    ...(str("api_key_env") ? { api_key_env: str("api_key_env") } : {}),
+  };
+  return ok(await listModels(draft, { refresh: b.refresh === true, custom: Object.keys(saved?.agents ?? {}) }));
+}
 
 /** Opens a terminal running the role's tool's own sign-in command; the user finishes it there. */
 async function signIn(root: string, role: RoleName, deps: ApiDeps): Promise<ApiResult> {
@@ -462,6 +496,10 @@ export async function handleApi(root: string, method: string, pathname: string, 
         if (!isRole(b!)) return fail(404, `no role named ${b}`);
         const config = await loadPlaceConfig(root, deps);
         return ok({ ...(await checkRole(config, b)), notes: roleNotes(config, b) });
+      }
+      case "POST /models/:x": {
+        if (!isRole(b!)) return fail(404, `no role named ${b}`);
+        return await roleModels(root, b, body, deps);
       }
       case "POST /signin/:x": {
         if (!isRole(b!)) return fail(404, `no role named ${b}`);

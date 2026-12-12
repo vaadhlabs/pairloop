@@ -29,7 +29,7 @@ A role is either a tool or an endpoint.
 |---|---|---|
 | `agent` | none | A preset name (see [agents.md](agents.md)) or a name from `agents:`. |
 | `endpoint` | none | Base URL of an OpenAI-compatible or Anthropic-compatible API. pairloop asks for a streamed answer and reads it as it comes; a server that answers with plain JSON works too. The role's `timeout_s` is the only time limit, however long the model takes to start answering. |
-| `model` | none | Model name. Required when `endpoint` is set without `agent`. |
+| `model` | none | Model id. Required when `endpoint` is set without `agent`; left out for an agent, the tool uses its own default. `pairloop models <role>` lists the ids the tool or endpoint offers, and `doctor` warns about one that isn't in that list. |
 | `api_key_env` | none | Name of the environment variable that holds the key. `null` means no key. The key itself is never in the file. |
 | `api` | `openai` | `openai` or `anthropic`. Only used when there is no `agent`. |
 | `timeout_s` | 1800 | Seconds before the step is stopped. |

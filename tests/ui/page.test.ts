@@ -121,13 +121,36 @@ describe("page", () => {
     expect(b[1].confirm).toBe("Put the working tree back to round 1 of r1? The current tree is kept as a before-restore snapshot.");
   });
 
-  it("page: an endpoint's models are found whatever the host spelling or trailing slash", async () => {
-    const { endpointModels } = await import("../../ui/app.js");
-    const detected = [{ url: "http://127.0.0.1:11434/v1", models: ["qwen"] }];
-    expect(endpointModels({ endpoint: "http://localhost:11434/v1/" }, detected)).toEqual(["qwen"]);
-    expect(endpointModels({ endpoint: "http://127.0.0.1:11434/v1" }, detected)).toEqual(["qwen"]);
-    expect(endpointModels({ endpoint: "http://localhost:8080/v1" }, detected)).toEqual([]);
-    expect(endpointModels({ endpoint: "not a url" }, detected)).toEqual([]);
+  it("page: the Model dropdown says it is loading, then lists label (id), keeps an unknown current id, and ends with Other…", async () => {
+    const { modelChoices } = await import("../../ui/app.js");
+    const shown = (c: { options: { text: string; selected?: boolean }[] }) => c.options.map((o) => (o.selected ? `[${o.text}]` : o.text));
+    expect(modelChoices("opus", undefined, false)).toMatchObject({ loading: true, box: false, options: [{ value: "", text: "Loading models…", selected: true }] });
+    expect(modelChoices("opus", { loading: true }, false).loading).toBe(true);
+    const list = { source: "builtin", models: [{ id: "opus", label: "Opus (latest)" }, { id: "sonnet", label: "Sonnet (latest)" }, { id: "qwen", label: "qwen" }] };
+    // a command agent: the tool's default first, which means no model: key
+    expect(shown(modelChoices(undefined, { list }, false))).toEqual(["[Tool's default]", "Opus (latest) (opus)", "Sonnet (latest) (sonnet)", "qwen", "Other…"]);
+    expect(modelChoices(undefined, { list }, false).options[0].value).toBe("");
+    expect(shown(modelChoices("sonnet", { list }, false))).toEqual(["Tool's default", "Opus (latest) (opus)", "[Sonnet (latest) (sonnet)]", "qwen", "Other…"]);
+    // an endpoint must have a model, so it asks for one
+    expect(shown(modelChoices(undefined, { list }, true))[0]).toBe("[Choose a model]");
+    // a current id the list lacks stays selected and says so
+    const odd = modelChoices("my-finetune", { list }, false);
+    expect(shown(odd)).toEqual(["Tool's default", "Opus (latest) (opus)", "Sonnet (latest) (sonnet)", "qwen", "[my-finetune (not in the list)]", "Other…"]);
+    expect(odd).toMatchObject({ box: false, note: null });
+    // Other… opens the box
+    expect(modelChoices("opus", { list, other: true }, false)).toMatchObject({ box: true });
+    expect(shown(modelChoices("opus", { list, other: true }, false)).at(-1)).toBe("[Other…]");
+  });
+
+  it("page: a list that couldn't be had keeps the text box and says why in plain words", async () => {
+    const { modelChoices } = await import("../../ui/app.js");
+    const note = "couldn't list cursor-agent's models: it didn't answer within 20 s";
+    const c = modelChoices("gpt-5", { list: { models: [], source: "none", note } }, false);
+    expect(c).toMatchObject({ loading: false, box: true, note });
+    expect(c.options.map((o: { text: string }) => o.text)).toEqual(["Tool's default", "gpt-5 (not in the list)", "Other…"]);
+    const js = await readFile(fileURLToPath(new URL("../../ui/app.js", import.meta.url)), "utf8");
+    expect(js).toContain("/api/models/");
+    expect(js).toContain('text: "Refresh"');
   });
 
   it("page: a check that could not verify everything shows an amber Check chip, and notes are listed", async () => {

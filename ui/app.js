@@ -13,6 +13,7 @@ let section = "roles";
 let errors = []; // field errors from the last failed save: { path, message }
 let uiMode = {}; // role -> "agent" | "other" | "endpoint", for choices not yet visible in the config
 let chips = {}; // role -> { ok, message } from the last check
+let models = {}; // role -> { key, loading, list, other } behind the Model dropdown
 let rulesTab = "shared";
 let levelTab = "personal"; // in a workspace: which level's rules are shown
 let drafts = {}; // rules file (in a workspace "<level>/<file>") -> unsaved text
@@ -151,23 +152,6 @@ function modeOf(role) {
   return "endpoint";
 }
 
-/** An endpoint URL in one spelling: localhost for loopback, no trailing slash. Null when it isn't a URL. */
-function endpointKey(url) {
-  try {
-    const u = new URL(String(url));
-    const host = u.hostname === "127.0.0.1" || u.hostname === "[::1]" ? "localhost" : u.hostname;
-    return `${u.protocol}//${host}:${u.port}${u.pathname.replace(/\/+$/, "")}`;
-  } catch {
-    return null;
-  }
-}
-
-/** The models detection found for a role's endpoint. */
-export function endpointModels(rc, detected = state.detected.endpoints) {
-  const key = endpointKey(rc.endpoint);
-  return (key && detected.find((e) => endpointKey(e.url) === key)?.models) || [];
-}
-
 function switchTool(role, choice) {
   const was = cfg.roles[role];
   chips[role] = null;
@@ -240,19 +224,58 @@ function commandFields(role) {
   ];
 }
 
+const OTHER = "\u0000other";
+/** What decides a role's models: a change to any of these asks again. */
+const modelKey = (rc) => JSON.stringify([rc.agent ?? null, rc.endpoint ?? null, rc.api ?? null, rc.api_key_env ?? null]);
+
+/**
+ * The Model dropdown for a role's model and its list (`entry`): first the tool's default (an endpoint has none, so
+ * it asks for a choice), then the list as `label (id)`, a current id the list lacks, and Other…, which opens a box
+ * for any id. A list that couldn't be had keeps the box open and says why.
+ */
+export function modelChoices(model, entry, endpoint) {
+  if (!entry || entry.loading) return { options: [{ value: "", text: "Loading models…", selected: true }], loading: true, box: false, note: null };
+  const list = entry.list?.models ?? [];
+  const failed = !list.length && entry.list?.source === "none";
+  const picked = entry.other ? OTHER : (model ?? "");
+  const options = [{ value: "", text: endpoint ? "Choose a model" : "Tool's default" }];
+  for (const m of list) options.push({ value: m.id, text: m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id });
+  if (model && !list.some((m) => m.id === model)) options.push({ value: model, text: `${model} (not in the list)` });
+  options.push({ value: OTHER, text: "Other…" });
+  for (const o of options) o.selected = o.value === picked;
+  return { options, loading: false, box: Boolean(entry.other) || failed, note: failed ? (entry.list.note ?? null) : null };
+}
+
+async function loadModels(role, refresh) {
+  const rc = cfg.roles[role];
+  const key = modelKey(rc);
+  // Other… stays open on a refresh, not when the role moves to another tool or endpoint
+  const other = models[role]?.key === key ? models[role].other : false;
+  models[role] = { key, loading: true, other };
+  if (refresh) redrawModel(role);
+  const r = await api("POST", `/api/models/${role}`, { role: rc, ...(refresh ? { refresh: true } : {}) });
+  if (models[role]?.key !== key) return; // the role changed while it was asked
+  const list = r.status === 200 ? r.json : { models: [], source: "none", note: `couldn't list the models: ${failure(r)}` };
+  models[role] = { key, loading: false, list, other };
+  redrawModel(role);
+}
+
+const redrawModel = (role) => document.querySelector(`[data-model="${role}"]`)?.replaceWith(modelField(role));
+
+function pickModel(role, value) {
+  models[role].other = value === OTHER;
+  if (value !== OTHER) setKey(role, "model", value);
+  redrawModel(role);
+}
+
 function modelField(role) {
   const rc = cfg.roles[role];
-  const known = endpointModels(rc);
-  const path = `roles.${role}.model`;
-  if (known.length) {
-    const list = rc.model && !known.includes(rc.model) ? [rc.model, ...known] : known;
-    const sel = h("select", { value: rc.model ?? "", onchange: (e) => setKey(role, "model", e.target.value) }, [
-      h("option", { value: "", text: "Choose a model" }),
-      ...list.map((m) => h("option", { value: m, text: m })),
-    ]);
-    return field(path, "Model", sel);
-  }
-  return field(path, "Model", h("input", { type: "text", value: rc.model ?? "", onchange: (e) => setKey(role, "model", e.target.value.trim()) }));
+  if (models[role]?.key !== modelKey(rc)) void loadModels(role, false);
+  const c = modelChoices(rc.model, models[role], modeOf(role) === "endpoint");
+  const sel = h("select", { disabled: c.loading, onchange: (e) => pickModel(role, e.target.value) }, c.options.map((o) => h("option", o)));
+  const box = c.box ? h("input", { type: "text", "aria-label": "Model id", placeholder: "Model id", value: rc.model ?? "", onchange: (e) => setKey(role, "model", e.target.value.trim()) }) : null;
+  const again = h("button", { type: "button", class: "link", text: "Refresh", disabled: c.loading, onclick: () => loadModels(role, true) });
+  return h("div", { "data-model": role }, field(`roles.${role}.model`, "Model", sel, c.note), box, again);
 }
 
 function endpointFields(role) {

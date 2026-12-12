@@ -35,6 +35,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 button { min-height: 2.25rem; padding: 0.35rem 0.9rem; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); cursor: pointer; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
 button:disabled { opacity: 0.55; cursor: default; }
+button.link { min-height: 1.5rem; padding: 0 0.1rem; border: 0; background: none; color: var(--accent); text-decoration: underline; font-size: 0.9rem; }
+[data-model] > input { margin: 0.35rem 0; }
 input[type="text"], input[type="number"], select, textarea { width: 100%; min-height: 2.25rem; padding: 0.35rem 0.5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
 textarea { font: 0.875rem/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; resize: vertical; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }

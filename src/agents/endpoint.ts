@@ -224,7 +224,7 @@ function firstLine(text: string, cap = 300): string {
 }
 
 /** Why a request never got an answer, in plain words. */
-function noAnswer(e: unknown): string {
+export function noAnswer(e: unknown): string {
   const code = (e as { code?: unknown }).code;
   switch (code) {
     case "ECONNREFUSED":

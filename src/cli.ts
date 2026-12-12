@@ -6,6 +6,7 @@ import { helperCommand } from "./commands/helper.js";
 import { guard, resolveRoot, UserError } from "./commands/common.js";
 import { EDITORS, installCommand } from "./commands/install.js";
 import { mcpCommand } from "./commands/mcp.js";
+import { modelsCommand } from "./commands/models.js";
 import { initCommand, initWorkspaceCommand } from "./commands/init.js";
 import { workspaceNewCommand, workspaceShowCommand } from "./commands/workspace.js";
 import { findWorkspace, readWorkspace, type Workspace } from "./workspace/file.js";
@@ -150,6 +151,15 @@ program
   .description("check each role's program, endpoint and key variable; in a workspace, each member repo too")
   .option("--speed", "time endpoints that aren't on this machine too (each costs one short answer)")
   .action((o: { speed?: boolean }) => execWs((root, ws) => doctorCommand(root, ws, o.speed ? { speed: true } : {})));
+
+program
+  .command("models")
+  .description("list the models each role's tool or endpoint offers, marking the one in the config with *")
+  .argument("[role]", "planner, implementer, reviewer or escalation; every role when left out")
+  .option("--refresh", "ask the tools and endpoints again instead of using the list saved in the last 24 hours")
+  .action((role: string | undefined, o: { refresh?: boolean }) =>
+    execWs((root, ws) => modelsCommand(root, role, { ...(o.refresh ? { refresh: true } : {}), ...(ws ? { workspace: ws } : {}) })),
+  );
 
 program
   .command("status")

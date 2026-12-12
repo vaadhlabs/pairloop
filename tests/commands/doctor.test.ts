@@ -382,6 +382,32 @@ describe("doctor", () => {
     expect(said()).toEqual([`ok   tests: ${baselineNote(false)}`]);
   });
 
+  it("doctor: a model that isn't in the tool's list warns and points at pairloop models; one that is, or a list that failed, doesn't", async () => {
+    vi.stubEnv("XDG_CACHE_HOME", dir); // a cache of this test's own
+    await fakeBin("claude");
+    await fakeBin("codex");
+    const cursor = join(dir, "cursor-agent");
+    await writeFile(cursor, `#!/bin/sh\ncase "$1" in\n  --list-models) printf 'Available models\\n\\nauto - Auto (default)\\ngpt-5.3-codex - Codex 5.3\\n' ;;\n  *) echo 'Logged in as someone' ;;\nesac\n`);
+    await chmod(cursor, 0o755);
+    await writeConfig(repo.root);
+    const file = join(repo.root, ".pairloop", "config.yaml");
+    await writeFile(
+      file,
+      (await readFile(file, "utf8"))
+        .replace("planner: { agent: claude-code }", "planner: { agent: claude-code, model: opux }")
+        .replace("reviewer: { agent: claude-code }", "reviewer: { agent: cursor-agent, model: gpt-5.3-codex }")
+        .replace("implementer: { agent: codex }", "implementer: { agent: codex, model: gpt-5-codex }")
+        .replace("escalation: none", "escalation: { agent: cursor-agent, model: composer-9 }"),
+    );
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await doctorCommand(repo.root);
+    const warned = log.mock.calls.flat().map(String).filter((l) => l.includes(".model "));
+    expect(warned).toEqual([
+      `warn planner: roles.planner.model "opux" isn't one of claude-code's models; see pairloop models planner`,
+      `warn escalation: roles.escalation.model "composer-9" isn't one of cursor-agent's models; see pairloop models escalation`,
+    ]);
+  });
+
   it("doctor: a .gitignore that ignores all of .pairloop gets one note; one that doesn't, none", async () => {
     vi.unstubAllEnvs(); // git is needed here
     await writeConfig(repo.root);

@@ -1,3 +1,4 @@
+import { listModels, modelMismatch } from "../agents/models.js";
 import { authHeaders, chat } from "../agents/endpoint.js";
 import { runProcess } from "../agents/process.js";
 import { PRESETS, type Preset } from "../agents/presets.js";
@@ -237,6 +238,12 @@ export async function doctorCommand(root: string, ws?: Workspace, opts: { speed?
       else answered.push(role);
       console.log(`${!r.ok ? "FAIL" : r.warn ? "warn" : "ok  "} ${role}: ${r.message}`);
       for (const note of roleNotes(config, role)) console.log(`warn ${role}: ${note}`);
+      const rc = config.roles[role];
+      if (r.ok && rc !== "none" && rc.model) {
+        // a list that can't be had says nothing here: the check above has already said what's wrong, if anything is
+        const odd = modelMismatch(role, rc, await listModels(rc, { custom: Object.keys(config.agents) }), NAME);
+        if (odd) console.log(`warn ${role}: ${odd}`);
+      }
       if (config.roles[role] !== "none") {
         const rules = await loadRules(sources, role, config.rules.max_tokens);
         if (rules.warning) console.log(`warn ${role}: ${rules.warning}`);

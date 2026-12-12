@@ -1,4 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createServer, type IncomingHttpHeaders } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config/load.js";
@@ -505,5 +507,57 @@ describe("ui api", () => {
       const { dir } = await createRun(repo.root, "p", id);
       await writeStatus(dir, status(id, over));
     }
+  });
+
+  describe("models", () => {
+    it("ui: models for a saved claude-code role come from its built-in list", async () => {
+      const r = await api("POST", "/api/models/planner", {});
+      expect(r.status).toBe(200);
+      expect(r.json).toEqual({
+        source: "builtin",
+        models: [{ id: "opus", label: "Opus (latest)" }, { id: "sonnet", label: "Sonnet (latest)" }, { id: "haiku", label: "Haiku (latest)" }],
+      });
+      expect((await api("POST", "/api/models/nobody", {})).status).toBe(404);
+    });
+
+    it("ui: models for an unsaved endpoint draft ask the endpoint, with the saved password put back and never shown", async () => {
+      const seen: { url: string; headers: IncomingHttpHeaders }[] = [];
+      const server = createServer((req, res) => {
+        seen.push({ url: req.url ?? "", headers: req.headers });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "qwen3-coder" }] }));
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const port = (server.address() as AddressInfo).port;
+        const stored = `http://alice:s3cret-pass@127.0.0.1:${port}/v1`;
+        await writeFile(cfgPath(), (await readFile(cfgPath(), "utf8")).replace("planner: { agent: claude-code }", `planner: { endpoint: "${stored}", model: m }`));
+        const page = (await api("GET", "/api/state")).json.config.roles.planner;
+        // GET /api/state's local detection may have probed the server too; only what follows counts
+        seen.length = 0;
+        // the page sends its draft: the masked address, a model not saved yet
+        const r = await api("POST", "/api/models/planner", { role: { ...page, model: "other" }, refresh: true });
+        expect(r.status).toBe(200);
+        expect(r.json).toEqual({ source: "endpoint", models: [{ id: "qwen3-coder", label: "qwen3-coder" }] });
+        expect(JSON.stringify(r.json)).not.toContain("s3cret");
+        expect(seen.map((x) => x.url)).toEqual(["/v1/models"]);
+        expect(seen[0]!.headers.authorization).toBe(`Basic ${Buffer.from("alice:s3cret-pass").toString("base64")}`);
+        // cached: a second ask doesn't reach the server; refresh does
+        await api("POST", "/api/models/planner", { role: page });
+        expect(seen).toHaveLength(1);
+        await api("POST", "/api/models/planner", { role: page, refresh: true });
+        expect(seen).toHaveLength(2);
+      } finally {
+        await new Promise<void>((r) => server.close(() => r()));
+      }
+    });
+
+    it("ui: a draft tool that can't list its models says so, and a non-http endpoint is refused", async () => {
+      const r = await api("POST", "/api/models/implementer", { role: { agent: "codex" } });
+      expect(r.json).toEqual({ models: [], source: "none", note: "there is no known way to list codex's models" });
+      expect((await api("POST", "/api/models/planner", { role: { endpoint: "file:///etc/passwd", model: "m" } })).json).toEqual({
+        error: "the endpoint address must start with http:// or https://",
+      });
+    });
   });
 });

@@ -26,7 +26,7 @@ pairloop init
 
 This looks for agent tools on your PATH (`claude`, `codex`, `cursor-agent`, `grok`, `gemini`, `agy`, `aider`, `opencode`) and for local model servers on any port: it asks the usual ports (11434, 1234, 8080, 8000), whatever `OPENAI_BASE_URL` or `OLLAMA_HOST` names on this machine, and every port something is listening on, for an OpenAI-style `/v1/models` list. If yours still isn't found, name it: `pairloop init --endpoint http://127.0.0.1:47823/v1`. It writes `.pairloop/config.yaml` and starter rules in `.pairloop/rules/`, and `.pairloop/.gitignore`, which ignores only run state (runs, locks, worktrees, the queue, bench results). It leaves your own `.gitignore` alone. The config and rules are meant to be committed, so everyone on the team gets the same setup: `git status` shows them as new files, and a run doesn't count them as a change until you commit them. Things only you want go in your personal rules folder (see [docs/rules.md](docs/rules.md)), not in the project. If your `.gitignore` already ignores all of `.pairloop/` (init did that before 0.1.2), it is left as it is and runs still work; `init` and `doctor` say once that config and rules aren't shared until you remove that line. It never overwrites a file that exists, and it doesn't ask anything: check what it wrote afterwards.
 
-Open `.pairloop/config.yaml` and check each role. Then run `pairloop doctor` to see whether each program is on PATH, each tool that can report it is signed in (`claude` and `cursor-agent`), each endpoint answers with the credentials a run will send, and each key variable is set. It also warns about settings a tool ignores, such as a model for `agy`. For a model server on this machine it asks for one short answer and says how fast it writes, for example `writes about 9 tokens/s; a small edit takes about 3 min`, and calls anything under 5 tokens a second slow for everyday edits. Hosted endpoints aren't timed, since each answer costs money; `pairloop doctor --speed` times them too.
+Open `.pairloop/config.yaml` and check each role. Then run `pairloop doctor` to see whether each program is on PATH, each tool that can report it is signed in (`claude` and `cursor-agent`), each endpoint answers with the credentials a run will send, and each key variable is set. It also warns about settings a tool ignores, such as a model for `agy`, and about a model that isn't in the tool's or endpoint's own list (`roles.planner.model "opux" isn't one of claude-code's models`). For a model server on this machine it asks for one short answer and says how fast it writes, for example `writes about 9 tokens/s; a small edit takes about 3 min`, and calls anything under 5 tokens a second slow for everyday edits. Hosted endpoints aren't timed, since each answer costs money; `pairloop doctor --speed` times them too.
 
 ## Run it
 
@@ -51,13 +51,14 @@ A run made with init's config works in its own git worktree, so you can keep wor
 Other commands:
 
 - `pairloop runs` lists the last 20 runs, newest first: id, state, age, whether it worked in a worktree, and the first line of its prompt. `--all` lists every run.
+- `pairloop models [role]` lists the models each role's tool or endpoint offers, one per line as `id  label`, with `*` on the one in your config, so you don't have to know model ids by heart. Claude Code's come from a list built into pairloop (`opus`, `sonnet`, `haiku`), cursor-agent's from `cursor-agent --list-models`, and an endpoint's from its `/models`. Lists are kept for 24 hours in `~/.cache/pairloop/models.json` (or `$XDG_CACHE_HOME/pairloop`); `--refresh` asks again. Tools with no known way to list their models (codex and the rest, for now) say so.
 - `pairloop status [run]` shows the latest run or a named one, with its snapshots and their round numbers.
 - `pairloop resume [run]` continues a stopped run from its last finished step. When the step it retries had left files half changed, those are saved first, and the run says how to get them back (`pairloop restore <run> before-resume`).
 - `pairloop restore <run> <round>` puts a round's snapshot back, for example `pairloop restore <run> 2`. A snapshot label such as `start` or `before-restore` works too. The tree it replaces is kept as a `before-restore` snapshot.
 - `pairloop apply <run>` puts a finished worktree run's changes into your working tree (never the index) and removes its worktree. If your edits conflict, nothing changes and it prints the `git apply --3way` command to run.
 - `pairloop discard <run>` removes a worktree run's worktree and snapshots; the run folder stays.
 - `pairloop install <cursor|claude|vscode>` writes a small file so your editor can call pairloop.
-- `pairloop ui` opens the settings page.
+- `pairloop ui` opens the settings page, where each role's model is picked from the same lists.
 - `pairloop queue add "<prompt>"`, `queue list`, `queue remove <id>` and `queue work` line up prompts and run them as worktree runs, up to `parallel.max` at a time. The settings page has a Queue section for the same.
 - `pairloop bench <tasks-dir> --config <file>... [--repeat N]` runs a folder of tasks under each config and reports pass rate, rounds, time and cost per success. See [docs/bench.md](docs/bench.md).
 - `pairloop workspace new <name> <repo>...` and `workspace show` make and list a workspace; see below.
@@ -74,7 +75,7 @@ pairloop run --workspace site.code-workspace "show the new pricing fields on the
 pairloop apply <run> --workspace site.code-workspace
 ```
 
-A workspace run works in a worktree of each member repo and hands back one patch per repo. Rules come in three levels: your own (every run on this machine), the workspace's, and each repo's. `status`, `resume`, `restore`, `apply` (with `--only <member>` for one repo), `discard`, `queue`, `ui` and `doctor` all take `--workspace`, and you can leave it out in a folder that isn't a git repo and holds a single `.code-workspace` file. See [docs/workspaces.md](docs/workspaces.md).
+A workspace run works in a worktree of each member repo and hands back one patch per repo. Rules come in three levels: your own (every run on this machine), the workspace's, and each repo's. `status`, `resume`, `restore`, `apply` (with `--only <member>` for one repo), `discard`, `queue`, `ui`, `models` and `doctor` all take `--workspace`, and you can leave it out in a folder that isn't a git repo and holds a single `.code-workspace` file. See [docs/workspaces.md](docs/workspaces.md).
 
 ## Use from an MCP client
 
