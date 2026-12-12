@@ -12,7 +12,8 @@ import { capDiff, NOTES_HEADING, renderFinding, renderRound, type Finding, type 
 
 const NO_GIT = "Do not commit, push, or run git commands that change history.";
 
-async function runAgent(
+/** One agent step: rules, helper wiring, the role's timeout, saved output and a cost-bearing log entry. */
+export async function runAgent(
   ctx: StepContext,
   o: { role: RoleName; agent: Agent; step: Step; n: number; promptFile: string; prompt: string; allowedPaths?: string[]; note?: string },
 ): Promise<AgentResult> {

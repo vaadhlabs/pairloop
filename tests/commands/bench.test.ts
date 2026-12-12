@@ -93,6 +93,35 @@ describe("bench command", () => {
     expect(out.join("\n")).toMatch(/same/);
   });
 
+  it("bench: names a solo arm solo-<file> and reports it beside config arms", async () => {
+    await addTask("a", "test -f out.txt");
+    const cfg = await writeCfg("a.yaml");
+    await commitAll();
+    expect(await benchCommand(root, tasksDir, { config: [cfg], solo: [cfg], repeat: 1 }, { agentsFor: agentsFor() })).toBe(0);
+    const id = (await benchIds())[0]!;
+    const res = JSON.parse(await readFile(join(root, ".pairloop", "bench", id, "results.json"), "utf8")) as { configs: string[]; results: Array<{ config: string; passed: boolean; rounds: number }> };
+    expect(res.configs).toEqual(["a", "solo-a"]);
+    expect(res.results.map((r) => [r.config, r.passed])).toEqual([["a", true], ["solo-a", true]]);
+    expect(res.results[1]!.rounds).toBe(0);
+  });
+
+  it("bench: a bench of only --solo arms runs", async () => {
+    await addTask("a", "test -f out.txt");
+    const cfg = await writeCfg("a.yaml");
+    await commitAll();
+    expect(await benchCommand(root, tasksDir, { config: [], solo: [cfg], repeat: 1 }, { agentsFor: agentsFor() })).toBe(0);
+  });
+
+  it("bench: a solo arm may not clash with a config arm's name", async () => {
+    await addTask("a", "true");
+    const clash = await writeCfg("solo-a.yaml");
+    const a = await writeCfg("a.yaml");
+    await commitAll();
+    expect(await benchCommand(root, tasksDir, { config: [clash], solo: [a], repeat: 1 })).toBe(1);
+    expect(out.join("\n")).toContain('two arms are both named "solo-a"');
+    expect(await benchIds()).toEqual([]);
+  });
+
   it("bench: refuses a dirty tree when require_clean is on, and says which commit it tests otherwise", async () => {
     await addTask("a", "true");
     const cfg = await writeCfg("c.yaml");

@@ -6,6 +6,7 @@ import { readRunLog, summarizeCost } from "../cost/summary.js";
 import { RUN_ID } from "../run/store.js";
 import { runShell } from "../steps/tests.js";
 import type { BenchTask } from "./tasks.js";
+import { runSolo } from "./solo.js";
 import { revealHidden, withTaskTree } from "./worktree.js";
 
 export type BenchResult = {
@@ -44,9 +45,10 @@ export async function runOne(
   configPath: string,
   task: BenchTask,
   repeat: number,
-  opts: { signal?: AbortSignal; agents?: LoopOptions["agents"] } = {},
+  opts: { signal?: AbortSignal; agents?: LoopOptions["agents"]; mode?: "loop" | "solo" } = {},
 ): Promise<BenchResult> {
-  const config = basename(configPath, extname(configPath));
+  const mode = opts.mode ?? "loop";
+  const config = (mode === "solo" ? "solo-" : "") + basename(configPath, extname(configPath));
   for (const [what, v] of [["config", config], ["task", task.name]] as const) {
     if (badName(v)) throw new Error(`bench ${what} name ${JSON.stringify(v)} may not contain "/", "\\" or ".."`);
   }
@@ -64,13 +66,22 @@ export async function runOne(
         const runsDir = join(wt, DIR, "runs");
         const runDirs = async () => (await readdir(runsDir, { withFileTypes: true }).catch(() => [])).filter((d) => d.isDirectory() && RUN_ID.test(d.name)).map((d) => d.name);
         const before = new Set(await runDirs());
-        let loop: Awaited<ReturnType<typeof runLoop>> | undefined;
+        let loop: { runId: string } | undefined;
         try {
-          loop = await runLoop(wt, task.prompt, { worktree: false, ...(opts.signal ? { signal: opts.signal } : {}), ...(opts.agents ? { agents: opts.agents } : {}) });
-          result.exitCode = loop.exitCode;
-          result.runId = loop.runId;
-          result.rounds = loop.status.round;
           const keep = join(benchDir, "runs", config, task.name, String(repeat));
+          if (mode === "solo") {
+            const solo = await runSolo(wt, task.prompt, { ...(opts.signal ? { signal: opts.signal } : {}), ...(opts.agents ? { agents: opts.agents } : {}) });
+            loop = { runId: basename(solo.runDir) };
+            result.exitCode = solo.exitCode;
+            result.runId = loop.runId;
+            if (solo.error) result.error = solo.error;
+          } else {
+            const done = await runLoop(wt, task.prompt, { worktree: false, ...(opts.signal ? { signal: opts.signal } : {}), ...(opts.agents ? { agents: opts.agents } : {}) });
+            loop = done;
+            result.exitCode = done.exitCode;
+            result.runId = done.runId;
+            result.rounds = done.status.round;
+          }
           await mkdir(dirname(keep), { recursive: true });
           await cp(join(runsDir, loop.runId), keep, { recursive: true });
         } catch (e) {

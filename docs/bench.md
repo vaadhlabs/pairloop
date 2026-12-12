@@ -22,6 +22,16 @@ The same goes for a Python project (`python -m venv .venv && .venv/bin/pip insta
 
 A config is named after its file without the extension (`cheap.yaml` is `cheap`). Two configs with the same name are refused.
 
+## Solo baseline
+
+`--solo <file>` adds an arm that skips the loop. It takes the config's implementer, loads the same rules and applies the same role timeout and model as a build, and runs it once on the task prompt. There is no planner, no reviewer, no tests and no fix rounds, so the arm shows what one agent does alone. Its check runs afterwards like any other, and its cost counts from the one implementer step.
+
+```
+pairloop bench examples/bench --config team.yaml --solo team.yaml
+```
+
+A solo arm is named `solo-` plus the file's name without the extension, so the line above reports `team` and `solo-team` side by side. Give it the same file as a loop arm to compare a loop against its own implementer. A solo arm may not share a name with a `--config` arm, and a bench with only `--solo` arms is allowed. Solo runs have zero rounds in the report.
+
 ## Task folders
 
 The tasks folder holds one subfolder per task. A subfolder needs a `task.yaml`; folders without one are skipped.

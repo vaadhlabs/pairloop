@@ -139,12 +139,13 @@ program
   .description("run every task in a folder under each config and report which setup earns its cost")
   .argument("<tasks-dir>", "a folder of task folders, each with a task.yaml")
   .option("--config <file...>", "a config to test (repeat the option for more)")
+  .option("--solo <file...>", "a config whose implementer runs alone on each task, as a baseline (repeat the option for more)")
   .option("--repeat <n>", "runs per config and task (default 1)", (v) => {
     const n = Number(v);
     if (!Number.isInteger(n) || n < 1) throw new InvalidArgumentError("not a positive whole number");
     return n;
   }, 1)
-  .action((dir: string, opts: { config?: string[]; repeat: number }) => exec((root) => benchCommand(root, dir, { config: opts.config ?? [], repeat: opts.repeat }), "bench"));
+  .action((dir: string, opts: { config?: string[]; solo?: string[]; repeat: number }) => exec((root) => benchCommand(root, dir, { config: opts.config ?? [], solo: opts.solo ?? [], repeat: opts.repeat }), "bench"));
 
 program
   .command("doctor")

@@ -14,7 +14,7 @@ import { acquireLock, newRunId } from "../run/store.js";
 import { writeAtomic } from "../util/fs.js";
 import { UserError, guard, withInterrupt } from "./common.js";
 
-export type BenchOptions = { config: string[]; repeat: number };
+export type BenchOptions = { config: string[]; solo?: string[]; repeat: number };
 /** `agentsFor` is for tests: fresh scripted agents for each run. */
 export type BenchDeps = { agentsFor?: () => LoopOptions["agents"] };
 
@@ -48,12 +48,20 @@ export function dropLock(): void {
 
 export async function benchCommand(root: string, tasksDir: string, opts: BenchOptions, deps: BenchDeps = {}): Promise<number> {
   return guard(async () => {
-    if (opts.config.length === 0) throw new UserError("bench needs at least one --config <file>");
-    const files = opts.config.map((c) => resolve(c));
-    const names = files.map((f) => basename(f, extname(f)));
+    const soloOpt = opts.solo ?? [];
+    if (opts.config.length + soloOpt.length === 0) throw new UserError("bench needs at least one --config <file> or --solo <file>");
+    const configFiles = opts.config.map((c) => resolve(c));
+    const configNames = configFiles.map((f) => basename(f, extname(f)));
+    const dupConfig = configNames.find((n, i) => configNames.indexOf(n) !== i);
+    if (dupConfig) throw new UserError(`two configs are both named "${dupConfig}"; a config is named after its file without the extension, so rename one`);
+    const arms = [
+      ...configFiles.map((file, i) => ({ file, name: configNames[i]!, mode: "loop" as const })),
+      ...soloOpt.map((c) => resolve(c)).map((file) => ({ file, name: `solo-${basename(file, extname(file))}`, mode: "solo" as const })),
+    ];
+    const names = arms.map((a) => a.name);
     const dup = names.find((n, i) => names.indexOf(n) !== i);
-    if (dup) throw new UserError(`two configs are both named "${dup}"; a config is named after its file without the extension, so rename one`);
-    const cleanNeeded = (await Promise.all(files.map(requiresClean))).some(Boolean);
+    if (dup) throw new UserError(`two arms are both named "${dup}"; an arm is named after its file without the extension (a solo arm gets "solo-" in front), so rename one`);
+    const cleanNeeded = (await Promise.all(arms.map((a) => requiresClean(a.file)))).some(Boolean);
     const loaded = await loadTasks(resolve(tasksDir)).catch((e: NodeJS.ErrnoException) => {
       if (e.code === "ENOENT") throw new UserError(`no such tasks folder: ${tasksDir}`);
       throw e;
@@ -96,11 +104,11 @@ export async function benchCommand(root: string, tasksDir: string, opts: BenchOp
       await save(false);
       const aborted = await withInterrupt(async (signal) => {
         for (const task of tasks) {
-          for (const file of files) {
+          for (const arm of arms) {
             for (let repeat = 1; repeat <= opts.repeat; repeat++) {
               if (signal.aborted) return true;
               const agents = deps.agentsFor?.();
-              const r = await runOne(root, benchDir, file, task, repeat, { signal, ...(agents ? { agents } : {}) });
+              const r = await runOne(root, benchDir, arm.file, task, repeat, { signal, mode: arm.mode, ...(agents ? { agents } : {}) });
               if (signal.aborted) return true; // cut short: not a result
               results.push(r);
               console.log(`${r.config} / ${r.task} / ${repeat}: ${r.passed ? "passed" : "failed"}`);
