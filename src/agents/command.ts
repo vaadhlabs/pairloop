@@ -173,8 +173,9 @@ export class CommandAgent implements Agent {
     const sess = this.sessionFor(task);
     if (!sess) return res;
     const fork = !!task.session?.forkFrom && !!this.preset.sessions?.fork;
-    const id = (fork ? this.preset.sessions?.parseSessionId?.(res.stdout) : null) ?? sess.id;
-    return { ...res, session: { id, resumed: sess.resumed } };
+    // A fork's id exists only in its reply; without one there is no session to keep, so the result names none.
+    const id = fork ? this.preset.sessions?.parseSessionId?.(res.stdout) ?? null : sess.id;
+    return id ? { ...res, session: { id, resumed: sess.resumed } } : res;
   }
 
   private async attemptCall(task: AgentTask): Promise<AgentResult> {

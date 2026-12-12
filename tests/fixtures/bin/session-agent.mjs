@@ -12,6 +12,6 @@ if (once && !existsSync(once)) {
   process.exit(1);
 }
 process.stdout.write(JSON.stringify({
-  result: "x", session_id: process.env.SESSION_ID ?? "f9",
+  result: "x", ...(process.env.SESSION_NO_ID ? {} : { session_id: process.env.SESSION_ID ?? "f9" }),
   usage: { input_tokens: 5, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 2 }, total_cost_usd: 0.02,
 }));

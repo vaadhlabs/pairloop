@@ -51,6 +51,15 @@ describe("sessions", () => {
     expect(res.session).toEqual({ id: "f9", resumed: false });
   });
 
+  it("a fork whose reply has no session_id returns no session", async () => {
+    const { task } = await setup({ id: "", resume: false, forkFrom: "p1" });
+    process.env.SESSION_NO_ID = "1";
+    const res = await claude().run(task);
+    delete process.env.SESSION_NO_ID;
+    expect(res.ok).toBe(true);
+    expect(res.session).toBeUndefined();
+  });
+
   it("a resumed call whose session is gone runs once with a new session, and both calls are counted", async () => {
     const { task, log } = await setup({ id: "u1", resume: true });
     process.env.SESSION_FAIL_ONCE = join(task.cwd, "failed-once");
