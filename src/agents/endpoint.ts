@@ -50,6 +50,7 @@ To change a file that already exists, write an EDIT block:
 
 - SEARCH must copy the current lines exactly, indentation included, with just enough lines around the change to
   match one place in the file (usually 2 to 5).
+- Close every pair with >>>>>>> REPLACE (the same number of > as the < that opened it), then end the block with === END EDIT ===.
 - One EDIT block may hold several SEARCH/REPLACE pairs; they apply in order. Each SEARCH must match the file as the
   pairs before it have changed it. Keep each pair small.
 - An empty REPLACE deletes the lines.
@@ -104,6 +105,20 @@ const NO_BLOCKS_NOTE = [
   "Nothing in your previous answer was written: no blocks found; markers must start at the beginning of a line.",
   "",
   "Send the blocks again.",
+  "",
+].join("\n");
+
+/** An answer that tries to call a tool or read a file: the shapes models are trained to emit for one. */
+const TOOL_CALL = /<tool_call>|<function=|"tool_calls"|"function_call"\s*:|\{\s*"name"\s*:\s*"[^"]*"\s*,\s*"(?:arguments|parameters)"\s*:/;
+
+/** The follow-up after an answer with no blocks that tried to call a tool instead. */
+const TOOL_CALL_NOTE = [
+  "",
+  "",
+  "---",
+  "Nothing in your previous answer was written: it tried to call a tool.",
+  "",
+  "You can't call tools or read more files here. Everything you may see is in the prompt above; if something you need isn't there, make the best change you can with what you have, and say what you couldn't check in a line before the blocks. Answer with FILE or EDIT blocks now.",
   "",
 ].join("\n");
 
@@ -525,7 +540,7 @@ export class EndpointAgent implements Agent {
     if (applied.failed.length) return writeFailed(applied, log);
     if (applied.rejected.length || !applied.blocks.length) {
       // one more try, with exactly what failed, in the time the role has left; applied the same way, all or nothing
-      const note = applied.blocks.length ? retryNote(applied.blocks, applied.rejected) : NO_BLOCKS_NOTE;
+      const note = applied.blocks.length ? retryNote(applied.blocks, applied.rejected) : TOOL_CALL.test(text) ? TOOL_CALL_NOTE : NO_BLOCKS_NOTE;
       const left = task.timeoutMs - (Date.now() - start);
       before += last;
       last = 0;

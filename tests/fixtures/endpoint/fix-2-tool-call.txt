@@ -1,0 +1,20 @@
+Looking at this, the health check itself is already in place (route in `server.mjs`, test in `mock.test.mjs`, one-line doc in the README). The only open item is R2.1, which is a documentation gap: the plan's acceptance checks run `npm test` at the repo root without noting that the three vitest-based packages (`packages/cli`, `packages/gateway-templates`, `packages/otel-genai-cost`) need `pnpm install` first, or that the check can be narrowed to the package this change touches.
+
+The plan and package manifests aren't in the files I may write, so the fix I can land is in the two docs: make `admit-mock`'s own test gate self-contained (runnable without the monorepo install) and name the root-level `npm test` pre-condition.
+
+Let me confirm the root-level test wiring before deciding the exact wording.
+
+<tool_call>
+<function=read_file>
+<path>
+package.json
+</path>
+</function>
+</tool_call>
+<tool_call>
+<function=read_file>
+<path>
+admit-mock/package.json
+</path>
+</function>
+</tool_call>

@@ -37,11 +37,45 @@ type Fence = ReturnType<typeof fence>;
  * A pair opens with N ≥ 7 `<` and ` SEARCH`; its divider is exactly N `=` and it closes with exactly N `>` and
  * ` REPLACE`. Inside a pair every other line is text, whatever it looks like: markers of another length, FILE and
  * EDIT headers, `=== END EDIT ===`. So a model editing text full of 7-character markers uses a longer fence.
+ *
+ * One slip is forgiven: a pair that never closes, past its divider, followed by its block's own `=== END EDIT ===`
+ * (the last one before the next block header, or the end of the answer). That line then closes the pair and the
+ * block, as the model meant. A pair that does close keeps the rule above: END EDIT inside it is text.
  */
 export function parseBlocks(text: string): Block[] {
+  const lines = text.split("\n");
+  const closeAt = new Set<number>();
+  for (;;) {
+    const { out, open } = scanBlocks(lines, text.includes("\r\n"), closeAt);
+    const at = open ? forgivenEnd(lines, open.divider) : null;
+    if (at === null || closeAt.has(at)) return out;
+    closeAt.add(at);
+  }
+}
+
+/**
+ * Where a pair that never closed is taken to end: the last `=== END EDIT ===` after its divider and before the next
+ * FILE or EDIT header (or the end of the answer); null when there is none, or the pair has no divider.
+ */
+function forgivenEnd(lines: string[], divider: number | null): number | null {
+  if (divider === null) return null;
+  let at: number | null = null;
+  for (let i = divider + 1; i < lines.length; i++) {
+    const l = lines[i]!.replace(/\r$/, "");
+    if (HEADER.test(l) || EDIT_HEADER.test(l)) break;
+    if (EDIT_END.test(l)) at = i;
+  }
+  return at;
+}
+
+/**
+ * parseBlocks' scanner. A line whose index is in `closeAt` is an END EDIT that closes a pair left open; `open` names
+ * the pair the answer ended inside, with its divider's line (null before the divider).
+ */
+function scanBlocks(lines: string[], crlf: boolean, closeAt: ReadonlySet<number>): { out: Block[]; open: { divider: number | null } | null } {
   // A reply written with CRLF line ends loses one trailing \r per line; an LF reply keeps its bytes.
-  const crlf = text.includes("\r\n");
   const out: Block[] = [];
+  let divider: number | null = null;
   type Edit = { block: EditBlock; state: "between" | "search" | "replace" | "skip"; pair: EditPair; fence: Fence };
   let file: { lines: string[]; block: FileBlock } | null = null;
   let edit: Edit | null = null;
@@ -63,7 +97,7 @@ export function parseBlocks(text: string): Block[] {
     if (!edit!.block.malformed) edit!.block.malformed = why;
     edit!.state = "skip";
   };
-  for (const line of text.split("\n")) {
+  for (const [i, line] of lines.entries()) {
     const l = line.replace(/\r$/, "");
     if (file) {
       const f: { lines: string[]; block: FileBlock } = file;
@@ -95,6 +129,7 @@ export function parseBlocks(text: string): Block[] {
           e.state = "search";
           e.pair = { search: [], replace: [], fence: open[1]!.length };
           e.fence = fence(open[1]!.length);
+          divider = null;
         } else if (ANY_DIVIDER.test(l)) bad("======= before <<<<<<< SEARCH");
         else if (ANY_REPLACE.test(l)) bad(">>>>>>> REPLACE before <<<<<<< SEARCH");
         // anything else between pairs is the model talking; it is ignored
@@ -103,7 +138,10 @@ export function parseBlocks(text: string): Block[] {
       // inside a pair only the pair's own markers count
       const f = e.fence;
       if (e.state === "search") {
-        if (f.divider.test(l)) e.state = "replace";
+        if (f.divider.test(l)) {
+          e.state = "replace";
+          divider = i;
+        }
         else if (f.replace.test(l)) bad("missing ======= between SEARCH and REPLACE");
         else if (f.search.test(l)) bad("<<<<<<< SEARCH inside a SEARCH");
         else e.pair.search.push(l);
@@ -111,6 +149,10 @@ export function parseBlocks(text: string): Block[] {
         if (f.replace.test(l)) {
           e.block.pairs.push(e.pair);
           e.state = "between";
+        } else if (closeAt.has(i)) {
+          // the forgiven slip: this END EDIT closes the pair and the block
+          e.block.pairs.push(e.pair);
+          edit = null;
         } else if (f.divider.test(l)) bad("a second ======= in one SEARCH/REPLACE pair");
         else if (f.search.test(l)) bad("missing >>>>>>> REPLACE before the next <<<<<<< SEARCH");
         else e.pair.replace.push(l);
@@ -123,15 +165,17 @@ export function parseBlocks(text: string): Block[] {
     }
   }
   if (file) (file as { block: FileBlock }).block.malformed = "block never closed";
+  let open: { divider: number | null } | null = null;
   if (edit) {
     const e = edit as Edit;
+    if (e.state === "search" || e.state === "replace") open = { divider: e.state === "replace" ? divider : null };
     if (!e.block.malformed) {
-      e.block.malformed = e.state === "search" || e.state === "replace"
+      e.block.malformed = open
         ? "a SEARCH/REPLACE pair never closed (no >>>>>>> REPLACE before the end of the answer)"
         : "block never closed (no === END EDIT ===)";
     }
   }
-  return out;
+  return { out, open };
 }
 
 const normalise = (p: string) => posix.normalize(p.replace(/\\/g, "/")).replace(/^\.\//, "");

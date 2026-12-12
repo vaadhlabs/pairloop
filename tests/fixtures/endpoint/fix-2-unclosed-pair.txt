@@ -1,0 +1,14 @@
+=== EDIT: admit-mock/README.md ===
+<<<<<<< SEARCH
+## Tests
+
+`npm test` checks the mock's answers against the OpenAPI file, with every
+field it sends required to be one the file names.
+=======
+## Tests
+
+`cd admit-mock && npm test` checks the mock's answers against the OpenAPI file,
+with every field it sends required to be one the file names. The repo-level
+`npm test` also runs the vitest-based packages, so run `pnpm install` at the
+repo root first.
+=== END EDIT ===

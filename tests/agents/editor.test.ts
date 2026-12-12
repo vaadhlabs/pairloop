@@ -200,7 +200,9 @@ describe("editor: EDIT blocks", () => {
   it("names a malformed EDIT block", () => {
     const cases: Array<[string, string]> = [
       ["=== EDIT: a.ts ===\n<<<<<<< SEARCH\nx\n>>>>>>> REPLACE\n=== END EDIT ===", "missing ======="],
-      ["=== EDIT: a.ts ===\n<<<<<<< SEARCH\nx\n=======\ny\n=== END EDIT ===", "a SEARCH/REPLACE pair never closed"],
+      ["=== EDIT: a.ts ===\n<<<<<<< SEARCH\nx\n=======\ny\n", "a SEARCH/REPLACE pair never closed"],
+      // END EDIT before the divider isn't the forgiven slip: the pair has no REPLACE side to close
+      ["=== EDIT: a.ts ===\n<<<<<<< SEARCH\nx\n=== END EDIT ===", "a SEARCH/REPLACE pair never closed"],
       ["=== EDIT: a.ts ===\n=======\n=== END EDIT ===", "======= before <<<<<<< SEARCH"],
       ["=== EDIT: a.ts ===\n<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE\n", "block never closed"],
       ["=== EDIT: a.ts ===\nI changed it\n=== END EDIT ===", "no SEARCH/REPLACE pair"],
@@ -209,6 +211,42 @@ describe("editor: EDIT blocks", () => {
       const [b] = parseBlocks(text);
       expect(b, text).toMatchObject({ path: "a.ts", malformed: expect.stringContaining(why) });
     }
+  });
+
+  it("forgives a pair that never closes when its block's END EDIT follows: Raj's fix-2 answer applies", async () => {
+    const answer = await readFile(new URL("../fixtures/endpoint/fix-2-unclosed-pair.txt", import.meta.url), "utf8");
+    const blocks = parseBlocks(answer);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).not.toHaveProperty("malformed");
+    expect(blocks[0]).toMatchObject({ path: "admit-mock/README.md", pairs: [{ fence: 7 }] });
+    const r = await root();
+    await mkdir(join(r, "admit-mock"));
+    const before = "# admit mock\n\n## Tests\n\n`npm test` checks the mock's answers against the OpenAPI file, with every\nfield it sends required to be one the file names.\n\n## License\n";
+    await writeFile(join(r, "admit-mock", "README.md"), before);
+    const res = await applyBlocks(r, blocks, ["admit-mock/README.md"]);
+    expect(res.rejected).toEqual([]);
+    expect(await readFile(join(r, "admit-mock", "README.md"), "utf8")).toBe(
+      "# admit mock\n\n## Tests\n\n`cd admit-mock && npm test` checks the mock's answers against the OpenAPI file,\nwith every field it sends required to be one the file names. The repo-level\n`npm test` also runs the vitest-based packages, so run `pnpm install` at the\nrepo root first.\n\n## License\n",
+    );
+  });
+
+  it("the forgiving END EDIT is the last one before the next block header; earlier ones are text, and the next block parses", () => {
+    const text = [
+      "=== EDIT: a.md ===", "<<<<<<< SEARCH", "x", "=======", "y", "=== END EDIT ===", "z", "=== END EDIT ===",
+      "=== FILE: b.md ===", "B", "=== END FILE ===",
+    ].join("\n");
+    expect(parseBlocks(text)).toEqual([
+      { path: "a.md", pairs: [{ search: ["x"], replace: ["y", "=== END EDIT ===", "z"], fence: 7 }] },
+      { path: "b.md", content: "B" },
+    ]);
+    // a second pair in the same block that never closes is forgiven the same way
+    const two = "=== EDIT: a.md ===\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n<<<<<<< SEARCH\nc\n=======\nd\n=== END EDIT ===\n";
+    expect(parseBlocks(two)).toEqual([{ path: "a.md", pairs: [{ search: ["a"], replace: ["b"], fence: 7 }, { search: ["c"], replace: ["d"], fence: 7 }] }]);
+  });
+
+  it("a pair that closes keeps END EDIT inside it as text, at the default fence too", () => {
+    const text = "=== EDIT: a.md ===\n<<<<<<< SEARCH\nx\n=======\n=== END EDIT ===\ny\n>>>>>>> REPLACE\n=== END EDIT ===\n";
+    expect(parseBlocks(text)).toEqual([{ path: "a.md", pairs: [{ search: ["x"], replace: ["=== END EDIT ===", "y"], fence: 7 }] }]);
   });
 
   it("one pair changes only those lines of a 30 KB file; the rest is byte-identical and the mode is kept", async () => {

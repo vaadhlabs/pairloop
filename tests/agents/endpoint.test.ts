@@ -223,6 +223,48 @@ describe("endpoint agent", () => {
     expect(r.error).toBe("no FILE or EDIT blocks in the reply");
   });
 
+  it("endpoint: a reply that tries to call a tool gets a retry that says it can't, and to answer with blocks now", async () => {
+    const toolCall = await readFile(new URL("../fixtures/endpoint/fix-2-tool-call.txt", import.meta.url), "utf8");
+    const shapes = [
+      toolCall,
+      "<function=read_file>\n<parameter=path>a.txt</parameter>\n</function>",
+      '{"tool_calls": [{"type": "function", "function": {"name": "read_file"}}]}',
+      '{"function_call": {"name": "read_file", "arguments": "{}"}}',
+      '{"name": "read_file", "arguments": {"path": "a.txt"}}',
+    ];
+    for (const shape of shapes) {
+      const s = await stub(() => openai(s.seen.length === 1 ? shape : "=== FILE: a.txt ===\nA\n=== END FILE ==="));
+      const t = await gitTask({ mode: "edit", allowedPaths: ["a.txt"] });
+      const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+      expect(s.seen, shape).toHaveLength(2);
+      const user = s.seen[0]!.body.messages[1].content as string;
+      expect((s.seen[1]!.body.messages[1].content as string).slice(user.length), shape).toBe(
+        "\n\n---\nNothing in your previous answer was written: it tried to call a tool.\n\nYou can't call tools or read more files here. Everything you may see is in the prompt above; if something you need isn't there, make the best change you can with what you have, and say what you couldn't check in a line before the blocks. Answer with FILE or EDIT blocks now.\n",
+      );
+      expect(r.ok, r.error).toBe(true);
+    }
+  });
+
+  it("endpoint: the editing instructions say how to close a pair and then the block", async () => {
+    const s = await stub(() => openai("=== FILE: a.txt ===\nA\n=== END FILE ==="));
+    await new EndpointAgent({ endpoint: s.base, model: "m" }).run(await gitTask({ mode: "edit", allowedPaths: ["a.txt"] }));
+    expect(s.seen[0]!.body.messages[1].content).toContain(
+      "\n- Close every pair with >>>>>>> REPLACE (the same number of > as the < that opened it), then end the block with === END EDIT ===.\n",
+    );
+  });
+
+  it("endpoint: Raj's fix-2 answer, a pair closed by END EDIT, applies on the first try", async () => {
+    const answer = await readFile(new URL("../fixtures/endpoint/fix-2-unclosed-pair.txt", import.meta.url), "utf8");
+    const s = await stub(() => openai(answer));
+    const t = await gitTask({ mode: "edit", allowedPaths: ["admit-mock/README.md"] });
+    await mkdir(join(t.cwd, "admit-mock"));
+    await writeFile(join(t.cwd, "admit-mock", "README.md"), "## Tests\n\n`npm test` checks the mock's answers against the OpenAPI file, with every\nfield it sends required to be one the file names.\n");
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
+    expect(r.ok, r.error).toBe(true);
+    expect(s.seen).toHaveLength(1);
+    expect(await readFile(join(t.cwd, "admit-mock", "README.md"), "utf8")).toContain("so run `pnpm install` at the\nrepo root first.\n");
+  });
+
   it("endpoint: after a reply with no blocks, a second answer with blocks applies", async () => {
     const s = await stub(() => openai(s.seen.length === 1 ? "  === FILE: a.txt ===\nA\n=== END FILE ===" : "=== FILE: a.txt ===\nA\n=== END FILE ==="));
     const t = await gitTask({ mode: "edit", allowedPaths: ["a.txt"] });
@@ -407,7 +449,8 @@ describe("endpoint agent", () => {
     const s = await stub(() => openai("=== FILE: f3.txt ===\nx\n=== END FILE ==="));
     const names = ["f1.txt", "f2.txt", "f3.txt"];
     const t = await gitTask({ mode: "edit", allowedPaths: names });
-    for (const n of names) await writeFile(join(t.cwd, n), "z".repeat(199_000));
+    // two fit beside the editing instructions, the third doesn't
+    for (const n of names) await writeFile(join(t.cwd, n), "z".repeat(198_000));
     const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(t);
     const user = s.seen[0]!.body.messages[1].content as string;
     expect(user.length).toBeLessThanOrEqual(400_000);
