@@ -31,6 +31,7 @@ A role is either a tool or an endpoint.
 | `endpoint` | none | Base URL of an OpenAI-compatible or Anthropic-compatible API. pairloop asks for a streamed answer and reads it as it comes; a server that answers with plain JSON works too. The role's `timeout_s` is the only time limit, however long the model takes to start answering. |
 | `model` | none | Model id. Required when `endpoint` is set without `agent`; left out for an agent, the tool uses its own default. `pairloop models <role>` lists the ids the tool or endpoint offers, and `doctor` warns about one that isn't in that list. |
 | `api_key_env` | none | Name of the environment variable that holds the key. `null` means no key. The key itself is never in the file. |
+| `auth` | `login` | `login` or `api_key`. Says how the tool is paid for. `login` is a subscription sign-in, so its calls count as list price but no cash. `api_key` is billed to a key, so its calls count as cash; it needs `api_key_env`. `doctor` warns when a `login` claude-code role would use `ANTHROPIC_API_KEY` from your environment instead. Endpoint roles always count as cash. |
 | `api` | `openai` | `openai` or `anthropic`. Only used when there is no `agent`. |
 | `timeout_s` | 1800 | Seconds before the step is stopped. |
 | `extra_args` | none | Extra arguments added to the end of the tool's command line. |
@@ -124,6 +125,21 @@ This list, `tests.command` and `worktree.setup` are the only things pairloop run
 | Key | Default | Meaning |
 |---|---|---|
 | `max_tokens` | 1500 | Warn when the shared rules plus one role's rules exceed this. Tokens are estimated as characters divided by four. |
+
+## Costs and prices
+
+`auth` on a role says whether its calls cost cash (see [roles](#roles)). To turn tokens into dollars pairloop uses a price table that ships with it, dated 2026-12-12, and prices are list prices in US dollars per million tokens. A model on a local endpoint costs 0. A tool or model with no price, and no cost reported by the tool, shows as unpriced rather than free.
+
+`prices:` adds or replaces a price by model id. Ids are matched in lower case, first the whole id, then the part after the last `/` (so `z-ai/GLM-5.3` finds `glm-5.3`). A cache rate you leave out is the `input` rate.
+
+```yaml
+prices:
+  my-model:
+    input: 3
+    cache_write: 3.75
+    cache_read: 0.30
+    output: 15
+```
 
 ## agents
 

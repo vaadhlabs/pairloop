@@ -36,11 +36,16 @@ const roleSchema = z
     model: z.string().optional(),
     api_key_env: z.string().nullable().optional(),
     api: z.enum(["openai", "anthropic"]).optional(),
+    // login: the tool runs on a subscription sign-in, so a call costs no cash; api_key: calls are billed to a key.
+    auth: z.enum(["login", "api_key"]).default("login"),
     timeout_s: z.number().positive().default(DEFAULTS.role.timeout_s),
     extra_args: z.array(z.string()).optional(),
     helper: helperSchema.optional(),
   })
   .superRefine((r, ctx) => {
+    if (r.auth === "api_key" && !r.endpoint && !r.api_key_env) {
+      ctx.addIssue({ code: "custom", path: ["auth"], message: "auth api_key needs api_key_env" });
+    }
     if (!r.agent && !r.endpoint) {
       ctx.addIssue({ code: "custom", path: ["agent"], message: "required when endpoint is missing" });
     }
@@ -50,6 +55,18 @@ const roleSchema = z
   });
 
 export type RoleConfig = z.output<typeof roleSchema>;
+/** A role as written, before defaults fill in. */
+export type RoleInput = z.input<typeof roleSchema>;
+
+// A price in USD per million tokens; a cache rate left out is the input rate.
+const priceSchema = z
+  .object({
+    input: z.number().min(0),
+    cache_write: z.number().min(0).optional(),
+    cache_read: z.number().min(0).optional(),
+    output: z.number().min(0),
+  })
+  .transform((p) => ({ input: p.input, cache_write: p.cache_write ?? p.input, cache_read: p.cache_read ?? p.input, output: p.output }));
 
 const commandAgentSchema = z.object({
   read_only: z.array(z.string()).min(1),
@@ -102,6 +119,7 @@ const configSchema = z
       .default(() => ({ ...DEFAULTS.worktree, link: [] as string[], members: {} })),
     parallel: z.object({ max: z.number().int().min(1).max(8).default(DEFAULTS.parallel.max) }).default(() => ({ ...DEFAULTS.parallel })),
     agents: z.record(z.string(), commandAgentSchema).default(() => ({})),
+    prices: z.record(z.string(), priceSchema).default(() => ({})),
   })
   .superRefine((cfg, ctx) => {
     const known = [...PRESET_NAMES, ...Object.keys(cfg.agents)];

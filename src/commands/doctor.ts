@@ -17,6 +17,9 @@ import { sharingProblem } from "./init.js";
 import type { Workspace } from "../workspace/file.js";
 import { keptTreesWarning } from "../worktree/tree.js";
 import { guard } from "./common.js";
+import { isLocalEndpoint } from "../util/local.js";
+
+export { isLocalEndpoint };
 
 /** `warn` marks an ok check that could not verify something; doctor prints it as "warn". */
 export type RoleCheck = {
@@ -49,6 +52,9 @@ export function roleNotes(config: Config, role: RoleName): string[] {
   if (config.agents[rc.agent]) return notes;
   const preset = PRESETS[rc.agent];
   if (!preset) return notes;
+  if (rc.agent === "claude-code" && rc.auth !== "api_key" && process.env.ANTHROPIC_API_KEY) {
+    notes.push("ANTHROPIC_API_KEY is set, so claude may bill that key instead of your login; set auth: api_key to count it as cash, or unset it");
+  }
   if (rc.model && preset.ignoresModel) notes.push(`${rc.agent} has no model option; the model setting is ignored`);
   if (preset.mayRefuseEdits && (role === "implementer" || role === "escalation")) {
     notes.push(`${rc.agent} may refuse edits it can't get approved; check its approval setting (add the flag under extra_args)`);
@@ -81,16 +87,6 @@ const SMALL_EDIT_TOKENS = 1_500;
 /** Below this an endpoint is called slow for everyday edits. */
 const SLOW_TOKENS_PER_S = 5;
 const SPEED_PROMPT = "Count from 1 to 100 in words, separated by commas. Reply with the list only.";
-
-/** True when an endpoint address names this machine. */
-export function isLocalEndpoint(endpoint: string): boolean {
-  try {
-    const host = new URL(splitUserinfo(endpoint).clean).hostname;
-    return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
-  } catch {
-    return false;
-  }
-}
 
 /**
  * Times one short answer (at most 64 tokens to a fixed tiny prompt) from a role's endpoint: how fast it writes once

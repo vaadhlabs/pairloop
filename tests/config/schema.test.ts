@@ -17,3 +17,21 @@ describe("schema", () => {
     expect(configSchema.safeParse({ version: 1, roles, parallel: { max: 8 } }).success).toBe(true);
   });
 });
+
+describe("schema: auth and prices", () => {
+  it("auth api_key without api_key_env is refused", () => {
+    const r = configSchema.safeParse({ version: 1, roles: { ...roles, planner: { agent: "claude-code", auth: "api_key" } } });
+    expect(r.success).toBe(false);
+    expect(r.error!.issues.map((i) => i.message)).toContain("auth api_key needs api_key_env");
+    expect(configSchema.safeParse({ version: 1, roles: { ...roles, planner: { agent: "claude-code", auth: "api_key", api_key_env: "K" } } }).success).toBe(true);
+  });
+  it("auth defaults to login", () => {
+    expect(configSchema.parse({ version: 1, roles }).roles.planner.auth).toBe("login");
+  });
+  it("prices fill missing cache rates from input", () => {
+    const c = configSchema.parse({ version: 1, roles, prices: { m: { input: 3, output: 9 }, n: { input: 3, cache_write: 4, cache_read: 0.3, output: 9 } } });
+    expect(c.prices.m).toEqual({ input: 3, cache_write: 3, cache_read: 3, output: 9 });
+    expect(c.prices.n).toEqual({ input: 3, cache_write: 4, cache_read: 0.3, output: 9 });
+    expect(configSchema.parse({ version: 1, roles }).prices).toEqual({});
+  });
+});

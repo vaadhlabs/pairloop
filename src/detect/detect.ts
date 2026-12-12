@@ -3,7 +3,7 @@ import { execa } from "execa";
 import { NAME } from "../constants.js";
 import { delimiter, join } from "node:path";
 import { PRESETS, PRESET_NAMES } from "../agents/presets.js";
-import { configSchema, type Config, type RoleConfig } from "../config/schema.js";
+import { configSchema, type Config, type RoleInput } from "../config/schema.js";
 
 export type Endpoint = { url: string; models: string[] };
 
@@ -195,7 +195,7 @@ export function suggest(agents: string[], endpoints: Endpoint[]): Suggestion {
   const epNote = ep ? `local endpoint ${ep.url}, model ${epModel}${needsModel ? " (the server listed no models; set the real name)" : ""}` : "";
 
   const ro = READ_ONLY_ORDER.find((n) => has(n) && PRESETS[n]?.readOnly);
-  let planner: RoleConfig;
+  let planner: RoleInput;
   let pNote: string;
   if (ro) {
     planner = { agent: ro, timeout_s: 1800 };
@@ -207,10 +207,10 @@ export function suggest(agents: string[], endpoints: Endpoint[]): Suggestion {
     planner = { agent: "claude-code", timeout_s: 1800 };
     pNote = `nothing detected — install an agent CLI or point a role at a model endpoint, then run ${NAME} doctor`;
   }
-  const reviewer: RoleConfig = { ...planner };
+  const reviewer: RoleInput = { ...planner };
   const rNote = pNote;
 
-  let implementer: RoleConfig;
+  let implementer: RoleInput;
   let iNote: string;
   if (ep && has("aider")) {
     implementer = { agent: "aider", endpoint: ep.url, model: `openai/${epModel}`, timeout_s: 1800 };
@@ -225,7 +225,7 @@ export function suggest(agents: string[], endpoints: Endpoint[]): Suggestion {
   }
 
   const esc = READ_ONLY_ORDER.find((n) => has(n) && n !== implementer.agent);
-  const escalation: Config["roles"]["escalation"] = esc ? { agent: esc, timeout_s: 1800 } : "none";
+  const escalation: "none" | RoleInput = esc ? { agent: esc, timeout_s: 1800 } : "none";
   const eNote = esc ? `detected ${esc} on PATH, a different tool from the implementer` : "no second agent found; a stuck run stops for you";
 
   const config = configSchema.parse({ version: 1, roles: { planner, implementer, reviewer, escalation } });

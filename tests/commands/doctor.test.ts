@@ -189,6 +189,16 @@ describe("doctor", () => {
     ]);
   });
 
+  it("doctor: warns when a login claude role would pick up ANTHROPIC_API_KEY", () => {
+    const warning = "ANTHROPIC_API_KEY is set, so claude may bill that key instead of your login; set auth: api_key to count it as cash, or unset it";
+    vi.stubEnv("ANTHROPIC_API_KEY", "sk-test");
+    expect(roleNotes(cfg({ agent: "claude-code", auth: "login" }), "planner")).toContain(warning);
+    expect(roleNotes(cfg({ agent: "claude-code", auth: "api_key", api_key_env: "ANTHROPIC_API_KEY" }), "planner")).not.toContain(warning);
+    expect(roleNotes(cfg({ agent: "codex", auth: "login" }), "planner")).not.toContain(warning);
+    vi.stubEnv("ANTHROPIC_API_KEY", "");
+    expect(roleNotes(cfg({ agent: "claude-code", auth: "login" }), "planner")).not.toContain(warning);
+  });
+
   it("doctor: prints a warning for each unknown config key", async () => {
     await fakeBin("claude");
     await fakeBin("codex");
