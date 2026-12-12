@@ -130,10 +130,17 @@ describe("sessions", () => {
   });
 
   it("a resume whose session was gone says so and keeps the new session", async () => {
-    const r = await run({ ...fixRound, reviewer: [review("fix", [must("R1.1", "one test fails")]), { ...review("accept"), session: { id: "fake-7", resumed: false, fellBack: true } }] });
+    const r = await run({
+      ...fixRound,
+      reviewer: [review("fix", [must("R1.1", "one test fails")]), { ...review("accept"), session: { id: "fake-7", resumed: false, fellBack: true } }, review("accept")],
+    });
     expect(r.exitCode).toBe(0);
     expect(logs).toContain("[review] the old session was gone; started a new one");
-    expect((await entries(r.runId)).filter((e) => e.role === "reviewer").map((e) => e.session)).toEqual(["new", "fell_back"]);
+    // the new session saw only the short prompt, so the review is asked again there with the full one
+    expect(logs).toContain("[review] the new session has none of the earlier reviews; asking again with the full prompt");
+    expect(sessionsOf("reviewer")).toEqual([{ id: "fake-1", resume: false }, { id: "fake-1", resume: true }, { id: "fake-7", resume: true }]);
+    expect((await entries(r.runId)).filter((e) => e.role === "reviewer").map((e) => e.session)).toEqual(["new", "fell_back", "resumed"]);
+    expect(await readFile(join(runDir(r.runId), "review-prompt-2.md"), "utf8")).toContain("## Plan");
     expect(r.status.sessions?.reviewer).toBe("fake-7");
   });
 
@@ -231,5 +238,106 @@ describe("sessions", () => {
     expect(r.exitCode).toBe(0);
     expect(sessionsOf("reviewer")).toEqual([undefined, undefined]);
     expect(r.status.sessions).toEqual({ planner: "fake-1", implementer: "fake-1" });
+  });
+
+  it("with fresh_final and from_planner on but sessions: fresh, nothing changes", async () => {
+    await config(["review: { fresh_final: true, from_planner: true }"]);
+    const r = await run(fixRound);
+    expect(r.exitCode).toBe(0);
+    expect(seen.length).toBe(5);
+    expect(seen.every((x) => x.session === undefined)).toBe(true);
+    const fix = await readFile(join(runDir(r.runId), "fix-prompt-1.md"), "utf8");
+    expect(fix.startsWith("You are the implementer. A reviewer found problems in your change.")).toBe(true);
+    expect(fix).toContain("## Plan");
+    expect(await readFile(join(runDir(r.runId), "review-prompt-2.md"), "utf8")).toContain("## Plan");
+    expect(logs.join("\n")).not.toMatch(/fresh final|planner's session/);
+  });
+
+  it("chained calls get the short prompts: the fix without the plan, the review with what changed since its last one", async () => {
+    const r = await run(fixRound);
+    expect(r.exitCode).toBe(0);
+    const dir = runDir(r.runId);
+    const fix = await readFile(join(dir, "fix-prompt-1.md"), "utf8");
+    expect(fix.startsWith("You are the implementer, continuing in the same session.")).toBe(true);
+    expect(fix).not.toContain("## Plan");
+    const prompt = await readFile(join(dir, "review-prompt-2.md"), "utf8");
+    expect(prompt).toContain("## What changed since your last review");
+    // since the build's snapshot, the tree round 1 reviewed: only the fix's change
+    expect(prompt).toMatch(/-2 1\n\+3 0/);
+    expect(prompt).not.toContain("+++ b/check.mjs");
+    expect(prompt).toContain("Check the whole change for new problems, including ones the fixes introduced, not only your earlier findings.");
+    expect(prompt).not.toContain("## Plan");
+    expect(prompt).toContain(`The full diff since the start is in ${join(dir, "review-diff-2.diff")}; read it if you need it.`);
+    expect(await readFile(join(dir, "review-diff-2.diff"), "utf8")).toContain("+3 0");
+    // round 1 had no earlier review: the full prompt
+    expect(await readFile(join(dir, "review-prompt-1.md"), "utf8")).toContain("## Plan");
+  });
+
+  it("fresh_final runs one fresh review after a chained accept and uses its verdict", async () => {
+    await config(["sessions: chain", "review: { fresh_final: true }"]);
+    const r = await run({
+      planner: [{ output: PLAN() }],
+      implementer: [score(1, 2), score(2, 1), score(3, 0)],
+      reviewer: [
+        review("fix", [must("R1.1", "two tests fail")]),
+        review("accept"),
+        // another place than R1.1, or the run reads it as stuck on the same finding
+        review("fix", [{ ...must("R2.1", "one test still fails"), where: "check.mjs:1" }]),
+        review("accept"),
+        review("accept"),
+      ],
+    });
+    expect(r.exitCode).toBe(0);
+    // round 1 starts the session; round 2 resumes it and accepts, so a new one judges afresh and asks for a fix;
+    // round 3 resumes that one, accepts, and is checked afresh once more
+    expect(sessionsOf("reviewer")).toEqual([
+      { id: "fake-1", resume: false },
+      { id: "fake-1", resume: true },
+      { id: "fake-2", resume: false },
+      { id: "fake-2", resume: true },
+      { id: "fake-3", resume: false },
+    ]);
+    expect(sessionsOf("implementer").length).toBe(3);
+    expect(logs.filter((l) => l === "[review] fresh final review").length).toBe(2);
+    expect(r.status.verdicts).toEqual(["fix", "fix", "accept"]);
+    const dir = runDir(r.runId);
+    const read = async (f: string) => JSON.parse(await readFile(join(dir, f), "utf8")) as { verdict: string };
+    expect((await read("findings-2-chained.json")).verdict).toBe("accept");
+    expect((await read("findings-2-final.json")).verdict).toBe("fix");
+    expect((await read("findings-2.json")).verdict).toBe("fix");
+    expect(await readFile(join(dir, "round-2.md"), "utf8")).toContain("one test still fails");
+    expect(await readFile(join(dir, "fix-prompt-2.md"), "utf8")).toContain("one test still fails");
+    expect(await readFile(join(dir, "review-prompt-2-final.md"), "utf8")).toContain("## Plan");
+    expect((await entries(r.runId)).filter((e) => e.note === "fresh final review").length).toBe(2);
+  });
+
+  it("fresh_final leaves a review that started a new session alone", async () => {
+    await config(["sessions: chain", "review: { fresh_final: true }"]);
+    const r = await run({ planner: [{ output: PLAN() }], implementer: [score(3, 0)], reviewer: [review("accept")] });
+    expect(r.exitCode).toBe(0);
+    expect(sessionsOf("reviewer")).toEqual([{ id: "fake-1", resume: false }]);
+    expect(logs).not.toContain("[review] fresh final review");
+  });
+
+  it("from_planner forks the planner's session for the first review", async () => {
+    await config(["sessions: chain", "review: { from_planner: true }"]);
+    const r = await run({
+      ...fixRound,
+      reviewer: [{ ...review("fix", [must("R1.1", "one test fails")]), session: { id: "fork-1", resumed: false } }, review("accept")],
+    });
+    expect(r.exitCode).toBe(0);
+    expect(sessionsOf("reviewer")).toEqual([{ id: "", resume: false, forkFrom: "fake-1" }, { id: "fork-1", resume: true }]);
+    expect(logs).toContain("[review] started from the planner's session");
+    expect(r.status.sessions).toEqual({ planner: "fake-1", implementer: "fake-1", reviewer: "fork-1" });
+  });
+
+  it("from_planner is ignored unless both the planner and the reviewer are claude-code", async () => {
+    await config(["sessions: chain", "review: { from_planner: true }"]);
+    const yaml = await readFile(join(root, ".pairloop", "config.yaml"), "utf8");
+    await writeFile(join(root, ".pairloop", "config.yaml"), yaml.replace("reviewer: { agent: claude-code }", "reviewer: { agent: cursor-agent }"));
+    const r = await run(fixRound);
+    expect(r.exitCode).toBe(0);
+    expect(sessionsOf("reviewer")).toEqual([{ id: "fake-1", resume: false }, { id: "fake-1", resume: true }]);
+    expect(logs).not.toContain("[review] started from the planner's session");
   });
 });

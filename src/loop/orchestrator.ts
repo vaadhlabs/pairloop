@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { rm, writeFile } from "node:fs/promises";
+import { copyFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { helperIgnoredNote } from "../helper/wire.js";
 import { resolveAgent } from "../agents/registry.js";
@@ -14,11 +14,11 @@ import { clearActiveRun, setActiveRun, updateActiveStatus } from "../run/active.
 import { RunRefused } from "../run/refused.js";
 import { diffMembers, labelRefs, restoreMembers, runMembers, snapshotMembers, strayEntries, type RunMember } from "../run/members.js";
 import { RUN_ID, acquireLock, acquireLockIn, createRun, lockFile, lockFileIn, newRunId, newRunMarks, readStatus, runDirIn, writeStatus, type RoundRecord, type Status, type Step } from "../run/store.js";
-import { dropSessions } from "../run/sessions.js";
+import { chains, dropSessions } from "../run/sessions.js";
 import { removeMemberTrees, startWorkspaceRun, treeGoneMessage, unusedRunId } from "../run/workspace-run.js";
 import { runBuild, runEscalation, runFix } from "../steps/build.js";
 import { PlanError, runPlanner, type Plan, type StepContext } from "../steps/plan.js";
-import { noteText, ReviewError, runReviewer, type Review } from "../steps/review.js";
+import { noteText, ReviewError, reviewRound, type Review } from "../steps/review.js";
 import { AgentFailure, agentFailure, failureCause } from "../steps/output.js";
 import { stuckSignals } from "../steps/stuck.js";
 import { combineTests, runTests, type TestResult } from "../steps/tests.js";
@@ -634,10 +634,22 @@ async function reviewStep(run: Run, final: boolean): Promise<Step> {
   const baseline = status.baseline ? await testResult(run.dir, { round: 0, label: "baseline", tests: status.baseline }) : undefined;
   const previous = await previousReview(run);
 
-  run.log(`[${final ? "final review" : "review"}] ${agentName(run, "reviewer")}`);
+  const since = await sinceLastReview(run);
+  const input = { plan, diff, tests, ...(baseline ? { baseline } : {}), ...(previous ? { previous } : {}), ...(since !== undefined ? { since } : {}) };
+  const step = final ? "final review" : "review";
+  run.log(`[${step}] ${agentName(run, "reviewer")}`);
+  const ask = (fresh: boolean) =>
+    readOnly(run.members, run.status.id, "reviewer", () => reviewRound(run.ctx, status.round, input, fresh ? { fresh } : {}), heads(run), treeOpts(run), dropOwnSession(run, "reviewer"));
   let review: Review;
   try {
-    review = await readOnly(run.members, run.status.id, "reviewer", () => runReviewer(run.ctx, status.round, { plan, diff, tests, ...(baseline ? { baseline } : {}), ...(previous ? { previous } : {}) }), heads(run), treeOpts(run), dropOwnSession(run, "reviewer"));
+    const first = await ask(false);
+    review = first.review;
+    // a reviewer that carried earlier history may lean on it; before accepting, one in a new session judges it afresh
+    if (run.config.review.fresh_final && first.carried && accepts(review)) {
+      run.log(`[${step}] fresh final review`);
+      review = (await ask(true)).review;
+      await actOnFinal(run.dir, status.round);
+    }
   } catch (e) {
     if (e instanceof ReviewError && !run.signal?.aborted) throw new Stop(e.message);
     throw e;
@@ -669,6 +681,9 @@ async function reviewStep(run: Run, final: boolean): Promise<Step> {
 // ---- decisions ----------------------------------------------------------------------------------
 
 const hasMustFix = (r: Review) => r.findings.some((f) => f.severity === "must_fix");
+
+/** The reviewer's answer would end the run accepted: accept, or a fix with nothing that must be fixed. */
+const accepts = (r: Review) => r.verdict === "accept" || (r.verdict === "fix" && !hasMustFix(r));
 
 async function decide(run: Run, review: Review): Promise<Step> {
   const { status } = run;
@@ -821,6 +836,30 @@ async function checkAgent(run: Run, role: RoleName, res: AgentResult): Promise<v
   if (run.signal?.aborted) throw new Aborted();
   await assertMembersUnmoved(run.members, heads(run), role, treeOpts(run));
   if (!res.ok) throw agentFailure(role, res);
+}
+
+/**
+ * What changed since the tree the reviewer last reviewed, for a reviewer that keeps its session; undefined when it
+ * doesn't, or when there is no earlier review to compare with.
+ */
+async function sinceLastReview(run: Run): Promise<string | undefined> {
+  const { status } = run;
+  const agent = run.agents.reviewer;
+  const last = status.last_review_round;
+  if (!agent || !chains(run.config, "reviewer", agent) || !last || last >= status.round) return undefined;
+  const label = (status.rounds ?? []).find((r) => r.round === last)?.label;
+  return label ? diffAt(run, label) : undefined;
+}
+
+/**
+ * After a fresh final review, its verdict is the one acted on: it takes the round's place in findings-<n>.json and
+ * round-<n>.md, which every later step reads, and the chained review it overruled is kept as findings-<n>-chained.json.
+ */
+async function actOnFinal(dir: string, round: number): Promise<void> {
+  for (const [name, ext] of [["findings", "json"], ["round", "md"]] as const) {
+    await rename(join(dir, `${name}-${round}.${ext}`), join(dir, `${name}-${round}-chained.${ext}`));
+    await copyFile(join(dir, `${name}-${round}-final.${ext}`), join(dir, `${name}-${round}.${ext}`));
+  }
 }
 
 /** The review before this round, when this round answers it: a fix or the escalation. */

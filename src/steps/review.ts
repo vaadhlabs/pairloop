@@ -5,9 +5,10 @@ import { z } from "zod";
 import type { AgentResult } from "../agents/types.js";
 import { DEFAULTS } from "../config/schema.js";
 import { NAME } from "../constants.js";
+import { readablePromptFile } from "../agents/command.js";
 import { loadRules } from "../rules/load.js";
 import { strayEntries } from "../run/members.js";
-import { noteSession, sessionFor, sessionLog } from "../run/sessions.js";
+import { chains, noteSession, plannerFork, recordSession, sessionFor, sessionLog } from "../run/sessions.js";
 import { appendLog } from "../run/store.js";
 import { checkRulesText } from "./verify.js";
 import { agentFailure, saveOutput } from "./output.js";
@@ -215,20 +216,50 @@ function reachSection(files: string[], baseline: TestResult | undefined, environ
   ].join("\n\n");
 }
 
-function buildPrompt(
-  ctx: StepContext,
-  round: number,
-  input: { plan: Plan; diff: string; tests: TestResult; baseline?: TestResult; previous?: Review },
-  outputFile?: string,
-  strays: string[] = [],
-): string {
+export type ReviewInput = {
+  plan: Plan;
+  /** Everything that changed since the start. */
+  diff: string;
+  tests: TestResult;
+  baseline?: TestResult;
+  /** The review this round answers: a fix's or the escalation's. */
+  previous?: Review;
+  /** What changed since the tree the reviewer last reviewed; a resumed reviewer gets this instead of the whole diff. */
+  since?: string;
+};
+
+/** A round's review, and whether its answer came from a session that held earlier history (resumed, or forked from the planner's). */
+export type ReviewOutcome = { review: Review; carried: boolean };
+
+function opening(ctx: StepContext, round: number): string[] {
   const ws = workspaceText(ctx);
-  const parts = [
+  return [
     "You are the reviewer. Judge the prompt, the plan and the code, and return only JSON in the schema below.",
     `Finding ids must be R${round}.<n>, counting from 1, so this round's ids read R${round}.1, R${round}.2 and so on (R<round>.<n>).`,
     ...(ws
       ? [`${ws} A finding's \`where\` starts with the repo's folder name too, and its \`check\` runs in that repo: write the check without a \`<repo>: \` prefix. Only ${NAME}'s own "Tests fail" finding writes its check with that prefix, one line per failing repo, the way acceptance checks are written.`]
       : []),
+  ];
+}
+
+function previousSection(previous: Review): string {
+  return (
+    `## Previous findings\n\n\`\`\`json\n${JSON.stringify(previous, null, 2)}\n\`\`\`\n\n` +
+    "Fill `previous` with a status (fixed, partly_fixed, not_fixed or worse) for each previous finding id."
+  );
+}
+
+function closing(ctx: StepContext, round: number, outputFile: string | undefined): string[] {
+  const example = JSON.parse(JSON.stringify(SCHEMA_EXAMPLE).replaceAll("R<round>", `R${round}`).replaceAll("R<round-1>", `R${round - 1}`)) as unknown;
+  const answer = outputFile
+    ? `Write one JSON object, nothing else, to ${outputFile}.`
+    : "Reply with only the JSON object, nothing else.";
+  return [`## Output\n\n${answer} Example shape:\n\n\`\`\`json\n${JSON.stringify(example, null, 2)}\n\`\`\``, checkRulesText(ctx.config.verify.allow)];
+}
+
+function buildPrompt(ctx: StepContext, round: number, input: ReviewInput, outputFile?: string, strays: string[] = []): string {
+  const parts = [
+    ...opening(ctx, round),
     `## User prompt\n\n${ctx.status.prompt}`,
     `## Plan\n\n${input.plan.raw}`,
     `## Diff\n\n\`\`\`diff\n${capDiff(input.diff)}\n\`\`\``,
@@ -236,27 +267,50 @@ function buildPrompt(
     ...(input.baseline ? [`## Tests before the change\n\n${testSection(input.baseline, !!ctx.workspace)}`] : []),
     reachSection(input.plan.files, input.baseline, ctx.status.baseline_environment === true),
     ...(strays.length ? [straySection(strays)] : []),
+    ...(input.previous ? [previousSection(input.previous)] : []),
+    ...closing(ctx, round, outputFile),
   ];
-  if (input.previous) {
-    parts.push(
-      `## Previous findings\n\n\`\`\`json\n${JSON.stringify(input.previous, null, 2)}\n\`\`\`\n\n` +
-        "Fill `previous` with a status (fixed, partly_fixed, not_fixed or worse) for each previous finding id.",
-    );
-  }
-  const example = JSON.parse(JSON.stringify(SCHEMA_EXAMPLE).replaceAll("R<round>", `R${round}`).replaceAll("R<round-1>", `R${round - 1}`)) as unknown;
-  const answer = outputFile
-    ? `Write one JSON object, nothing else, to ${outputFile}.`
-    : "Reply with only the JSON object, nothing else.";
-  parts.push(`## Output\n\n${answer} Example shape:\n\n\`\`\`json\n${JSON.stringify(example, null, 2)}\n\`\`\``);
-  parts.push(checkRulesText(ctx.config.verify.allow));
   return parts.join("\n\n") + "\n";
 }
 
-export async function runReviewer(
-  ctx: StepContext,
-  round: number,
-  input: { plan: Plan; diff: string; tests: TestResult; baseline?: TestResult; previous?: Review },
-): Promise<Review> {
+/**
+ * The prompt for a reviewer that resumes its own session: it has read the prompt, the plan and the earlier diff, so it
+ * gets what changed since its last review, and the full diff only as a file to read if it needs it.
+ */
+function resumedPrompt(ctx: StepContext, round: number, input: ReviewInput & { since: string }, diffFile: string, outputFile?: string, strays: string[] = []): string {
+  const parts = [
+    ...opening(ctx, round),
+    `## What changed since your last review\n\n\`\`\`diff\n${capDiff(input.since)}\n\`\`\``,
+    `## Full diff\n\nThe full diff since the start is in ${diffFile}; read it if you need it.`,
+    `## Test result\n\n${testSection(input.tests, !!ctx.workspace)}`,
+    ...(strays.length ? [straySection(strays)] : []),
+    ...(input.previous ? [previousSection(input.previous)] : []),
+    [
+      "Files changed since your last review may differ from what you read before; read them again before judging them.",
+      "Check the whole change for new problems, including ones the fixes introduced, not only your earlier findings.",
+    ].join("\n"),
+    ...closing(ctx, round, outputFile),
+  ];
+  return parts.join("\n\n") + "\n";
+}
+
+/** Saves the whole diff for a resumed reviewer to read, where it can read it (a copy inside its folder in a worktree run). */
+async function savedDiff(ctx: StepContext, round: number, diff: string): Promise<string> {
+  const file = join(ctx.runDir, `review-diff-${round}.diff`);
+  await writeFile(file, diff);
+  return readablePromptFile({ cwd: ctx.root, runDir: ctx.runDir }, file);
+}
+
+export async function runReviewer(ctx: StepContext, round: number, input: ReviewInput, o: { fresh?: boolean } = {}): Promise<Review> {
+  return (await reviewRound(ctx, round, input, o)).review;
+}
+
+/**
+ * One review round. A reviewer that resumes its session gets the short prompt (resumedPrompt); if that session turns
+ * out to be gone, the call ran in a new one with no history, so it runs once more there with the full prompt.
+ * `fresh` is the fresh final review: a new session, the full prompt, and its files named `-final`.
+ */
+export async function reviewRound(ctx: StepContext, round: number, input: ReviewInput, o: { fresh?: boolean } = {}): Promise<ReviewOutcome> {
   const agent = ctx.agents.reviewer;
   if (!agent) throw new ReviewError("no reviewer agent is configured");
   const rc = ctx.config.roles.reviewer;
@@ -264,22 +318,24 @@ export async function runReviewer(
   const rules = await loadRules(ruleSources(ctx), "reviewer", ctx.config.rules.max_tokens);
   if (rules.warning) ctx.log(rules.warning);
 
-  const promptFile = join(ctx.runDir, `review-prompt-${round}.md`);
-  const outputFile = join(ctx.runDir, `findings-${round}.json`);
+  const suffix = o.fresh ? "-final" : "";
+  const promptFile = join(ctx.runDir, `review-prompt-${round}${suffix}.md`);
+  const outputFile = join(ctx.runDir, `findings-${round}${suffix}.json`);
   // in a workspace run, anything an agent left at the top of the working folder is in no repo; the reviewer hears of it
   const strays = ctx.workspace ? await strayEntries(ctx.root, ctx.members) : [];
-  const base = buildPrompt(ctx, round, input, agent.writesOutput?.("read_only") ? outputFile : undefined, strays);
-
-  let review: Review | undefined;
-  let error: string | undefined;
+  const answerTo = agent.writesOutput?.("read_only") ? outputFile : undefined;
   const step = ctx.status.step === "final_review" ? "final review" : "review";
-  for (let attempt = 0; attempt < 2 && !review; attempt++) {
-    const text = error ? `${base}\nYour last answer was rejected: ${error}\nFix that and write the whole JSON object again.\n` : base;
-    if (error) ctx.log(`[${step}] the answer wasn't in the findings format (${shortReason(error)}); asking once more`);
+
+  const fork = o.fresh ? undefined : plannerFork(ctx, !input.previous);
+  let session = fork ?? (await sessionFor(ctx, "reviewer", o.fresh ? { fresh: true } : {}));
+  // decided before the prompt is built: only a reviewer that resumes its session can do with the short one
+  let chained = !!session?.resume && input.since !== undefined;
+  let carried = !!session?.resume || !!fork;
+  let base = chained ? resumedPrompt(ctx, round, { ...input, since: input.since! }, await savedDiff(ctx, round, input.diff), answerTo, strays) : buildPrompt(ctx, round, input, answerTo, strays);
+
+  const call = async (text: string, s: typeof session, notes: string[]): Promise<AgentResult> => {
     await writeFile(promptFile, text);
     await prepareOutput(outputFile);
-
-    const session = await sessionFor(ctx, "reviewer");
     const started = new Date();
     const res: AgentResult = await agent.run({
       role: "reviewer",
@@ -293,10 +349,14 @@ export async function runReviewer(
       timeoutMs: (rc.timeout_s ?? DEFAULTS.role.timeout_s) * 1000,
       ...(ctx.signal ? { signal: ctx.signal } : {}),
       ...(ctx.workspace ? { members: ctx.members } : {}),
-      ...(error ? { progressNote: "re-asked for findings in the right format" } : {}),
-      ...(session ? { session } : {}),
+      ...(notes.length ? { progressNote: notes.join("; ") } : {}),
+      ...(s ? { session: s } : {}),
     });
-    noteSession(ctx, "reviewer", step, res);
+    if (s?.forkFrom) {
+      // a reviewer that doesn't chain keeps nothing of the fork for its next call
+      if (chains(ctx.config, "reviewer", agent)) recordSession(ctx.status, "reviewer", res);
+      ctx.log(`[${step}] started from the planner's session`);
+    } else noteSession(ctx, "reviewer", step, res);
     await appendLog(ctx.runDir, {
       role: "reviewer",
       agent: agent.name,
@@ -306,10 +366,30 @@ export async function runReviewer(
       exit: res.exitCode,
       ...costFields(res, rc, ctx.config.prices),
       ...sessionLog(res),
-      ...(error ? { note: "re-asked for findings in the right format" } : {}),
+      ...(notes.length ? { note: notes.join("; ") } : {}),
     });
-    const saved = await saveOutput(ctx.runDir, "review", round, res);
+    const saved = await saveOutput(ctx.runDir, `review${suffix}`, round, res);
     if (!res.ok) throw agentFailure("reviewer", res, saved);
+    return res;
+  };
+
+  let review: Review | undefined;
+  let error: string | undefined;
+  for (let attempt = 0; attempt < 2 && !review; attempt++) {
+    const text = () => (error ? `${base}\nYour last answer was rejected: ${error}\nFix that and write the whole JSON object again.\n` : base);
+    const notes = [...(o.fresh ? ["fresh final review"] : []), ...(error ? ["re-asked for findings in the right format"] : [])];
+    if (error) ctx.log(`[${step}] the answer wasn't in the findings format (${shortReason(error)}); asking once more`);
+    if (attempt > 0) session = await sessionFor(ctx, "reviewer");
+
+    let res = await call(text(), session, notes);
+    if (attempt === 0 && res.session?.fellBack) carried = false;
+    if (chained && res.session?.fellBack) {
+      // the new session saw only the short prompt, with none of the history it leans on
+      ctx.log(`[${step}] the new session has none of the earlier reviews; asking again with the full prompt`);
+      chained = false;
+      base = buildPrompt(ctx, round, input, answerTo, strays);
+      res = await call(text(), await sessionFor(ctx, "reviewer"), [...notes, "asked again with the full prompt"]);
+    }
 
     let out: string;
     try {
@@ -336,8 +416,8 @@ export async function runReviewer(
   if (final.verdict === "fix" && (final.prompt_issues.length > 0 || final.plan_issues.length > 0)) final.verdict = "replan";
 
   await writeFile(outputFile, JSON.stringify(final, null, 2) + "\n");
-  await writeFile(join(ctx.runDir, `round-${round}.md`), renderRound(final, round));
-  return final;
+  await writeFile(join(ctx.runDir, `round-${round}${suffix}.md`), renderRound(final, round));
+  return { review: final, carried };
 }
 
 const SECTIONS: Array<[Finding["severity"], string]> = [

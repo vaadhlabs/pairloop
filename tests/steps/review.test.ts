@@ -1,10 +1,12 @@
-import { mkdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FakeAgent } from "../../src/agents/fake.js";
 import { configSchema } from "../../src/config/schema.js";
 import type { Plan, StepContext } from "../../src/steps/plan.js";
-import { ReviewError, parseReview, renderRound, runReviewer, type Review } from "../../src/steps/review.js";
+import { ReviewError, parseReview, renderRound, reviewRound, runReviewer, type Review } from "../../src/steps/review.js";
+import type { Agent, AgentTask } from "../../src/agents/types.js";
 import type { TestResult } from "../../src/steps/tests.js";
 import { makeRepo } from "../helpers/repo.js";
 
@@ -27,7 +29,7 @@ const review = (over: Record<string, unknown> = {}) => ({
 const plan: Plan = { goal: "g", files: [], steps: ["s"], checks: [], difficulty: "easy", raw: "## Goal\nPLAN-RAW\n" };
 const tests: TestResult = { ran: true, exitCode: 0, passed: 3, failed: 0, timedOut: false, outputTail: "TAIL-TEXT" };
 
-function ctx(agent: FakeAgent): StepContext {
+function ctx(agent: Agent): StepContext {
   return {
     root: repo.root,
     members: [{ name: "", repo: repo.root, tree: repo.root, links: [] }],
@@ -259,5 +261,120 @@ describe("review", () => {
     const said = await readFile(join(runDir, "review-prompt-1.md"), "utf8");
     expect(said).toContain("Reply with only the JSON object");
     expect(said).not.toContain("output file");
+  });
+
+  describe("chained review", () => {
+    const accept = JSON.stringify(review({ verdict: "accept", findings: [] }));
+    /** A reviewer with sessions that resumes r-1, recording each task and prompt. */
+    function chained(script: ConstructorParameters<typeof FakeAgent>[0], o: { stored?: Record<string, string>; config?: Record<string, unknown> } = {}) {
+      const fake = new FakeAgent(script, { sessions: true });
+      const tasks: AgentTask[] = [];
+      const prompts: string[] = [];
+      const logs: string[] = [];
+      const agent: Agent = {
+        name: "rec",
+        ...(fake.sessions ? { sessions: fake.sessions } : {}),
+        run: async (t) => {
+          tasks.push(t);
+          prompts.push(await readFile(t.promptFile, "utf8"));
+          return fake.run(t);
+        },
+      };
+      const c = ctx(agent);
+      c.config = configSchema.parse({
+        version: 1,
+        sessions: "chain",
+        roles: { planner: { agent: "claude-code" }, implementer: { agent: "claude-code" }, reviewer: { agent: "claude-code" } },
+        ...o.config,
+      });
+      c.status = { prompt: "USER-PROMPT", sessions: o.stored ?? { reviewer: "r-1" } } as StepContext["status"];
+      c.log = (m) => logs.push(m);
+      return { c, tasks, prompts, logs };
+    }
+    const prev = () => parseReview(JSON.stringify(review()));
+
+    it("a resumed review prompt sends only the change since the last review", async () => {
+      const { c, tasks, prompts } = chained([{ output: accept }]);
+      const out = await reviewRound(c, 2, { plan, diff: "+FULL-DIFF-LINE\n", since: "+SINCE-LINE\n", tests, previous: prev() });
+      expect(out.carried).toBe(true);
+      expect(tasks[0]!.session).toEqual({ id: "r-1", resume: true });
+      const prompt = prompts[0]!;
+      const file = join(runDir, "review-diff-2.diff");
+      expect(await readFile(file, "utf8")).toBe("+FULL-DIFF-LINE\n");
+      expect(prompt.startsWith("You are the reviewer. Judge the prompt, the plan and the code, and return only JSON in the schema below.\n\nFinding ids must be R2.<n>")).toBe(true);
+      expect(prompt).toContain("## What changed since your last review\n\n```diff\n+SINCE-LINE\n```");
+      expect(prompt).toContain(`## Full diff\n\nThe full diff since the start is in ${file}; read it if you need it.`);
+      expect(prompt).not.toContain("+FULL-DIFF-LINE");
+      expect(prompt).not.toContain("## Plan");
+      expect(prompt).not.toContain("## User prompt");
+      expect(prompt).not.toContain("## What the implementer can change");
+      const at = (x: string) => prompt.indexOf(x);
+      expect(at("## Full diff")).toBeGreaterThan(at("## What changed since your last review"));
+      expect(at("## Test result")).toBeGreaterThan(at("## Full diff"));
+      expect(prompt).toContain("TAIL-TEXT");
+      expect(at("## Previous findings")).toBeGreaterThan(at("## Test result"));
+      expect(prompt).toContain("Cap lets calls through");
+      expect(prompt).toContain(
+        "Files changed since your last review may differ from what you read before; read them again before judging them.\nCheck the whole change for new problems, including ones the fixes introduced, not only your earlier findings.",
+      );
+      expect(at("Check the whole change for new problems, including ones the fixes introduced, not only your earlier findings.")).toBeGreaterThan(at("## Previous findings"));
+      expect(at("## Output")).toBeGreaterThan(at("Check the whole change"));
+      expect(prompt).toContain("## Rules for `check`");
+    });
+
+    it("the saved full diff is copied where the reviewer can read it when the run folder is outside its folder", async () => {
+      const { c, prompts } = chained([{ output: accept }]);
+      const outside = await mkdtemp(join(tmpdir(), "pairloop-run-"));
+      try {
+        c.runDir = outside;
+        await reviewRound(c, 2, { plan, diff: "+FULL\n", since: "+S\n", tests, previous: prev() });
+        const copy = join(repo.root, ".pairloop", "runs", basename(outside), "review-diff-2.diff");
+        expect(await readFile(copy, "utf8")).toBe("+FULL\n");
+        expect(prompts[0]).toContain(`The full diff since the start is in ${copy}; read it if you need it.`);
+      } finally {
+        await rm(outside, { recursive: true, force: true });
+      }
+    });
+
+    it("a review that starts a new session, or doesn't chain, gets the full prompt", async () => {
+      const fresh = chained([{ output: accept }], { stored: {} });
+      const out = await reviewRound(fresh.c, 2, { plan, diff: "+FULL\n", since: "+S\n", tests, previous: prev() });
+      expect(out.carried).toBe(false);
+      expect(fresh.prompts[0]).toContain("## Plan");
+      expect(fresh.prompts[0]).toContain("+FULL");
+      expect(fresh.prompts[0]).not.toContain("## What changed since your last review");
+
+      const off = chained([{ output: accept }], { config: { sessions: "fresh" } });
+      await reviewRound(off.c, 2, { plan, diff: "+FULL\n", since: "+S\n", tests, previous: prev() });
+      expect(off.tasks[0]!.session).toBeUndefined();
+      expect(off.prompts[0]).toContain("## Plan");
+      expect(off.prompts[0]).not.toContain("## What changed since your last review");
+    });
+
+    it("a resumed review whose session was gone runs once more with the full prompt", async () => {
+      const { c, tasks, prompts, logs } = chained([{ output: accept, session: { id: "r-9", resumed: false, fellBack: true } }, { output: accept }]);
+      const out = await reviewRound(c, 2, { plan, diff: "+FULL\n", since: "+S\n", tests, previous: prev() });
+      expect(out).toMatchObject({ carried: false, review: { verdict: "accept" } });
+      expect(tasks.map((t) => t.session)).toEqual([{ id: "r-1", resume: true }, { id: "r-9", resume: true }]);
+      expect(prompts[0]).toContain("## What changed since your last review");
+      expect(prompts[1]).toContain("## Plan");
+      expect(prompts[1]).toContain("+FULL");
+      expect(logs).toContain("[review] the new session has none of the earlier reviews; asking again with the full prompt");
+      const entries = (await readFile(join(runDir, "log.jsonl"), "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+      expect(entries.map((e) => e.note)).toEqual([undefined, "asked again with the full prompt"]);
+    });
+
+    it("the fresh final review starts a new session with the full prompt and writes its own files", async () => {
+      const { c, tasks, prompts } = chained([{ output: accept }]);
+      const out = await reviewRound(c, 2, { plan, diff: "+FULL\n", since: "+S\n", tests, previous: prev() }, { fresh: true });
+      expect(out.carried).toBe(false);
+      expect(tasks[0]!.session).toEqual({ id: "fake-1", resume: false });
+      expect(prompts[0]).toContain("## Plan");
+      expect(await readFile(join(runDir, "review-prompt-2-final.md"), "utf8")).toBe(prompts[0]);
+      expect(JSON.parse(await readFile(join(runDir, "findings-2-final.json"), "utf8")).verdict).toBe("accept");
+      expect(await readFile(join(runDir, "round-2-final.md"), "utf8")).toContain("# Review round 2");
+      await expect(readFile(join(runDir, "findings-2.json"), "utf8")).rejects.toThrow();
+      expect(c.status.sessions?.reviewer).toBe("fake-1");
+    });
   });
 });

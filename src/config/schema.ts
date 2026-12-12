@@ -17,6 +17,7 @@ export const DEFAULTS = freeze({
   role: freeze({ timeout_s: 1800 }),
   worktree: freeze({ default: false, setup: null as string | null }),
   parallel: freeze({ max: 2 }),
+  review: freeze({ fresh_final: false, from_planner: false }),
 });
 
 // Fresh copy per parse so a loaded config can never mutate DEFAULTS or another config.
@@ -126,6 +127,14 @@ const configSchema = z
     agents: z.record(z.string(), commandAgentSchema).default(() => ({})),
     prices: z.record(z.string(), priceSchema).default(() => ({})),
     sessions: sessionModeSchema.default("fresh"),
+    review: z
+      .object({
+        // a chained review that would accept the change is checked once more by a reviewer in a new session
+        fresh_final: z.boolean().default(DEFAULTS.review.fresh_final),
+        // the first review of a plan forks the planner's session (claude-code planner and reviewer only)
+        from_planner: z.boolean().default(DEFAULTS.review.from_planner),
+      })
+      .default(() => ({ ...DEFAULTS.review })),
   })
   .superRefine((cfg, ctx) => {
     const known = [...PRESET_NAMES, ...Object.keys(cfg.agents)];

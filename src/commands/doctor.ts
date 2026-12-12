@@ -10,7 +10,7 @@ import { ROLES } from "../config/schema.js";
 import { findOnPath, hideUserinfo, splitUserinfo } from "../detect/detect.js";
 import { helperIgnoredNote, roleHelper } from "../helper/wire.js";
 import { resolveAgent } from "../agents/registry.js";
-import { chains, type ChainRole } from "../run/sessions.js";
+import { chains, fromPlannerBlocked, type ChainRole } from "../run/sessions.js";
 import { inspectLevel, loadRules, singleRepoSources, type RuleSources } from "../rules/load.js";
 import { personalRulesDir } from "../rules/personal.js";
 import { DIR, NAME } from "../constants.js";
@@ -79,6 +79,18 @@ export function sessionNote(config: Config, role: ChainRole): string | null {
   }
   if (!agent || chains(config, role, agent)) return null;
   return `roles.${role}: ${agent.name} starts a new session every call; sessions: chain has no effect for it`;
+}
+
+/** What doctor says when review.from_planner is on and can't fork the planner's session; null when it can, or is off. */
+export function fromPlannerNote(config: Config): string | null {
+  let planner;
+  try {
+    planner = resolveAgent(config, "planner");
+  } catch {
+    planner = null; // the planner's own check says what is wrong with it
+  }
+  const why = fromPlannerBlocked(config, planner);
+  return why ? `review.from_planner has no effect: ${why}` : null;
 }
 
 /**
@@ -266,6 +278,8 @@ export async function doctorCommand(root: string, ws?: Workspace, opts: { speed?
         if (rules.warning) console.log(`warn ${role}: ${rules.warning}`);
       }
     }
+    const fork = fromPlannerNote(config);
+    if (fork) console.log(`warn ${fork}`);
     await speedLines(config, answered, opts.speed === true);
     const top = ws ? await repoTopLevel(ws.folder) : root;
     const share = top === null ? null : await sharingProblem(top, ws ? relative(top, ws.stateDir) : DIR);

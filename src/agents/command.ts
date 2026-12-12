@@ -69,7 +69,7 @@ export function argvPrompt(promptFile: string, promptText: string, platform: str
  * the working folder, so the copy sits beside the member trees, never in one (no member may be named `.pairloop`), and
  * the endpoint editor and the helper never list or read it: they see only files inside a member.
  */
-export async function readablePromptFile(task: AgentTask, file: string): Promise<string> {
+export async function readablePromptFile(task: Pick<AgentTask, "cwd" | "runDir">, file: string): Promise<string> {
   const rel = relative(task.cwd, file);
   if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) return file;
   const copy = join(task.cwd, DIR, "runs", basename(task.runDir), basename(file));

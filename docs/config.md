@@ -139,6 +139,17 @@ The run's `status.json` keeps each chaining role's conversation under `sessions`
 
 The escalation agent always starts a new conversation.
 
+A call that continues its conversation is sent only what it hasn't seen. The implementer's fix leaves out the prompt and the plan and keeps the findings. The reviewer's later rounds get the diff since the tree it last reviewed, this round's test result and its previous findings; the full diff since the start is saved in the run folder as `review-diff-<round>.diff`, and the prompt names that file for the reviewer to read if it needs it. If the conversation turns out to be gone, the call has run in a new one with only that short prompt, so pairloop runs it once more there with the full prompt and the run log says so.
+
+## review
+
+| Key | Default | Meaning |
+|---|---|---|
+| `fresh_final` | false | When a review that carried earlier history (a reviewer that continued its conversation, or one started from the planner's) would accept the change, a reviewer in a new conversation reviews it once more with the full prompt before the run accepts it. Its verdict is the one acted on: its findings are saved as `findings-<round>-final.json` and take the round's place in `findings-<round>.json`, and the review it overruled is kept as `findings-<round>-chained.json`. The run log says `fresh final review`. |
+| `from_planner` | false | The first review of each plan starts from a copy of the planner's conversation, so the reviewer begins with what the planner read. It needs `claude-code` as both the planner and the reviewer (only claude can copy a conversation) and a planner that keeps its conversation (`sessions: chain`, or `session: chain` on the planner). Otherwise it is ignored, and `pairloop doctor` says why. A reviewer that chains carries on in that copy in later rounds. |
+
+Both are off by default, and with them off and `sessions: fresh` every prompt and step is the same as before.
+
 ## Costs and prices
 
 `auth` on a role says whether its calls cost cash (see [roles](#roles)). To turn tokens into dollars pairloop uses a price table that ships with it, dated 2026-12-12, and prices are list prices in US dollars per million tokens. A model on a local endpoint costs 0, unless you name it under `prices:` below: a model you name there is priced even on a local endpoint, for a local proxy in front of a paid API. A tool or model with no price, and no cost reported by the tool, shows as unpriced rather than free.

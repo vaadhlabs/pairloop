@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Config } from "../../src/config/load.js";
-import { baselineNote, checkRole, checkSpeed, doctorCommand, roleNotes, sessionNote } from "../../src/commands/doctor.js";
+import { baselineNote, checkRole, checkSpeed, doctorCommand, fromPlannerNote, roleNotes, sessionNote } from "../../src/commands/doctor.js";
 import { configSchema } from "../../src/config/schema.js";
 import { EndpointAgent } from "../../src/agents/endpoint.js";
 import { makeRepo } from "../helpers/repo.js";
@@ -295,6 +295,33 @@ describe("doctor", () => {
     expect(roleNotes(cfg({ agent: "aider", endpoint: "http://127.0.0.1:1/v1" }), "implementer")).toEqual([]);
     const tpl = { ...cfg({ agent: "mine", endpoint: "http://alice:s3cret@127.0.0.1:1/v1" }), agents: { mine: { read_only: ["mine"], edit: ["mine", "{endpoint}"] } } } as unknown as Config;
     expect(roleNotes(tpl, "implementer")).toEqual([note.replace("aider", "mine")]);
+  });
+
+  it("doctor: says why review.from_planner has no effect", async () => {
+    const claude = { planner: { agent: "claude-code" }, implementer: { agent: "codex" }, reviewer: { agent: "claude-code" } };
+    const parse = (extra: Record<string, unknown>) => configSchema.parse({ version: 1, roles: claude, ...extra });
+    expect(fromPlannerNote(parse({ sessions: "chain" }))).toBeNull();
+    expect(fromPlannerNote(parse({ sessions: "chain", review: { from_planner: true } }))).toBeNull();
+    expect(fromPlannerNote(parse({ roles: { ...claude, planner: { agent: "claude-code", session: "chain" } }, review: { from_planner: true } }))).toBeNull();
+    expect(fromPlannerNote(parse({ review: { from_planner: true } }))).toBe(
+      "review.from_planner has no effect: the planner starts a new session every call, so there is no session to fork; set sessions: chain or roles.planner.session: chain",
+    );
+    const cursor = configSchema.parse({ version: 1, sessions: "chain", roles: { ...claude, reviewer: { agent: "cursor-agent" } }, review: { from_planner: true } });
+    expect(fromPlannerNote(cursor)).toBe("review.from_planner has no effect: only claude-code can fork a session, and it needs claude-code as both the planner and the reviewer");
+    // a template of the user's own under the preset's name can't fork either
+    const tpl = parse({ sessions: "chain", review: { from_planner: true }, agents: { "claude-code": { read_only: ["x"], edit: ["x"] } } });
+    expect(fromPlannerNote(tpl)).toMatch(/^review\.from_planner has no effect: only claude-code can fork/);
+
+    await mkdir(join(repo.root, ".pairloop"), { recursive: true });
+    await writeFile(
+      join(repo.root, ".pairloop", "config.yaml"),
+      ["version: 1", "roles:", "  planner: { agent: claude-code }", "  implementer: { agent: claude-code }", "  reviewer: { agent: claude-code }", "review: { from_planner: true }", "tests: { command: null }", ""].join("\n"),
+    );
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await doctorCommand(repo.root);
+    expect(log.mock.calls.flat()).toContain(
+      "warn review.from_planner has no effect: the planner starts a new session every call, so there is no session to fork; set sessions: chain or roles.planner.session: chain",
+    );
   });
 
   it("doctor: under sessions: chain, names each role whose agent starts a new session every call", async () => {

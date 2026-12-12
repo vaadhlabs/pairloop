@@ -230,3 +230,71 @@ describe("build with a helper", () => {
     expect(p.helperJson).toBeUndefined();
   });
 });
+
+describe("chained fix", () => {
+  /** An implementer with sessions whose own session is s-1, recording each task and prompt. */
+  function chained(script: ConstructorParameters<typeof FakeAgent>[0]) {
+    const fake = new FakeAgent(script, { sessions: true });
+    const tasks: AgentTask[] = [];
+    const prompts: string[] = [];
+    const logs: string[] = [];
+    const agent: Agent = {
+      name: "rec",
+      ...(fake.sessions ? { sessions: fake.sessions } : {}),
+      run: async (t) => {
+        tasks.push(t);
+        prompts.push(await readFile(t.promptFile, "utf8"));
+        return fake.run(t);
+      },
+    };
+    const c = ctx(agent);
+    c.config = configSchema.parse({
+      version: 1,
+      sessions: "chain",
+      roles: { planner: { agent: "claude-code" }, implementer: { agent: "claude-code" }, reviewer: { agent: "claude-code" } },
+    });
+    c.status = { prompt: "USER-PROMPT", sessions: { implementer: "s-1" } } as StepContext["status"];
+    c.log = (m) => logs.push(m);
+    return { c, tasks, prompts, logs };
+  }
+
+  it("a resumed fix prompt leaves out the user prompt and plan", async () => {
+    const { c, tasks, prompts } = chained([{}]);
+    await runFix(c, plan, review, 1);
+    const prompt = prompts[0]!;
+    expect(tasks[0]!.session).toEqual({ id: "s-1", resume: true });
+    expect(prompt.startsWith("You are the implementer, continuing in the same session. The reviewer found problems in your change. Fix the findings below.\n\n# Review round 1")).toBe(true);
+    expect(prompt).not.toContain("## Plan");
+    expect(prompt).not.toContain("## User prompt");
+    expect(prompt).not.toContain("USER-PROMPT");
+    expect(prompt).toContain("## Must fix");
+    expect(prompt).toContain("T-R1.1");
+    expect(prompt).toContain("## Should fix");
+    expect(prompt).toMatch(/Fix each finding and change nothing else\.\n\nDo not commit, push, or run git commands that change history\.\n$/);
+    expect(tasks[0]!.allowedPaths).toEqual(["src/a.ts", "src/b.ts", "lib/c.ts"]);
+  });
+
+  it("a fix that starts a new session still gets the user prompt and plan", async () => {
+    const { c, tasks, prompts } = chained([{}]);
+    delete c.status.sessions;
+    await runFix(c, plan, review, 1);
+    expect(tasks[0]!.session).toEqual({ id: "fake-1", resume: false });
+    expect(prompts[0]).toContain("## User prompt\n\nUSER-PROMPT");
+    expect(prompts[0]).toContain("## Plan\n\n## Goal\nPLAN-RAW");
+  });
+
+  it("a resumed fix whose session was gone runs once more with the full prompt in the new session", async () => {
+    const { c, tasks, prompts, logs } = chained([{ session: { id: "s-9", resumed: false, fellBack: true } }, {}]);
+    const res = await runFix(c, plan, review, 1);
+    expect(res.ok).toBe(true);
+    expect(tasks.map((t) => t.session)).toEqual([{ id: "s-1", resume: true }, { id: "s-9", resume: true }]);
+    expect(prompts[0]).not.toContain("## Plan");
+    expect(prompts[1]).toContain("## User prompt\n\nUSER-PROMPT");
+    expect(prompts[1]).toContain("## Plan");
+    expect(await readFile(join(runDir, "fix-prompt-1.md"), "utf8")).toBe(prompts[1]);
+    expect(logs).toContain("[fix] the new session has none of the earlier work; running the fix again with the full prompt");
+    const entries = (await readFile(join(runDir, "log.jsonl"), "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+    expect(entries.map((e) => [e.session, e.note])).toEqual([["fell_back", undefined], ["resumed", "ran again with the full prompt"]]);
+    expect(c.status.sessions?.implementer).toBe("s-9");
+  });
+});
