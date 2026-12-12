@@ -89,6 +89,24 @@ describe("command agent", () => {
     expect(e.stdin).toBe("plan it");
   });
 
+  it("command: claude-code with noTools passes --tools \"\" and none of the read-only tool flags", async () => {
+    const task = await setup("review it", { mode: "read_only", role: "reviewer", noTools: true });
+    const agent = new CommandAgent("claude-code", PRESETS["claude-code"]!, rc(), echo);
+    expect(agent.canDisableTools).toBe(true);
+    const argv = echoed((await agent.run(task)).stdout).argv;
+    expect(argv.slice(argv.indexOf("--tools"), argv.indexOf("--tools") + 2)).toEqual(["--tools", ""]);
+    expect(argv).not.toContain("--allowedTools");
+    expect(argv).not.toContain("--disallowedTools");
+  });
+
+  it("command: a preset that can't turn tools off ignores noTools", async () => {
+    const task = await setup("p", { mode: "read_only", role: "reviewer" });
+    const plain = echoed((await new CommandAgent("codex", PRESETS.codex!, rc(), echo).run(task)).stdout).argv;
+    const off = echoed((await new CommandAgent("codex", PRESETS.codex!, rc(), echo).run({ ...task, noTools: true })).stdout).argv;
+    expect(off).toEqual(plain);
+    expect(new CommandAgent("codex", PRESETS.codex!, rc(), echo).canDisableTools).toBeUndefined();
+  });
+
   it("command: claude-code edit argv uses acceptEdits", async () => {
     const r = await new CommandAgent("claude-code", PRESETS["claude-code"]!, rc(), echo).run(await setup());
     const argv = echoed(r.stdout).argv;

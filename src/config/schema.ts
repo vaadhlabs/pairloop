@@ -17,7 +17,7 @@ export const DEFAULTS = freeze({
   role: freeze({ timeout_s: 1800 }),
   worktree: freeze({ default: false, setup: null as string | null }),
   parallel: freeze({ max: 2 }),
-  review: freeze({ fresh_final: false, from_planner: false }),
+  review: freeze({ mode: "agent" as "agent" | "single_call", fresh_final: false, from_planner: false }),
 });
 
 // Fresh copy per parse so a loaded config can never mutate DEFAULTS or another config.
@@ -129,6 +129,8 @@ const configSchema = z
     sessions: sessionModeSchema.default("fresh"),
     review: z
       .object({
+        // agent: the reviewer reads files itself; single_call: no tools, one call, with one chance to ask for files
+        mode: z.enum(["agent", "single_call"]).default(DEFAULTS.review.mode),
         // a chained review that would accept the change is checked once more by a reviewer in a new session
         fresh_final: z.boolean().default(DEFAULTS.review.fresh_final),
         // the first review of a plan forks the planner's session (claude-code planner and reviewer only)

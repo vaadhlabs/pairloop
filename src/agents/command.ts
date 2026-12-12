@@ -123,6 +123,10 @@ export class CommandAgent implements Agent {
     private readonly platform: string = process.platform,
   ) {}
 
+  get canDisableTools(): true | undefined {
+    return this.preset.canDisableTools;
+  }
+
   get sessions(): Agent["sessions"] {
     const s = this.preset.sessions;
     if (!s) return undefined;
@@ -197,7 +201,7 @@ export class CommandAgent implements Agent {
       } else if (rulesInPrompt) {
         t = { ...(await withRules(task)), systemText: "" };
       }
-      if (task.members?.length && this.preset.bin === "claude") t = { ...t, readRoots: await scopeFor(task) };
+      if (task.members?.length && this.preset.bin === "claude" && !task.noTools) t = { ...t, readRoots: await scopeFor(task) };
       const promptText = await readFile(t.promptFile, "utf8");
       const pointTo = win && this.preset.promptVia === "argv" ? await readablePromptFile(t, t.promptFile) : t.promptFile;
       const argv = [

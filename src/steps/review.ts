@@ -6,6 +6,7 @@ import type { AgentResult } from "../agents/types.js";
 import { DEFAULTS } from "../config/schema.js";
 import { NAME } from "../constants.js";
 import { readablePromptFile } from "../agents/command.js";
+import { readMemberFiles, readVisibleFiles, type VisibleFiles } from "../agents/visible.js";
 import { loadRules } from "../rules/load.js";
 import { strayEntries } from "../run/members.js";
 import { chains, noteSession, plannerFork, recordSession, sessionFor, sessionLog } from "../run/sessions.js";
@@ -116,6 +117,49 @@ export function parseReview(text: string): Review {
     throw new ReviewError(`the reviewer JSON does not match the schema: ${why}`);
   }
   return r.data as Review;
+}
+
+/**
+ * A reviewer's answer that asks for files instead of giving a verdict: `{ "need_files": ["path", ...] }`. Undefined for
+ * anything else, including a verdict that also carries the key.
+ */
+export function parseNeedFiles(text: string): string[] | undefined {
+  let json: unknown;
+  try {
+    json = extractJson(text);
+  } catch {
+    return undefined;
+  }
+  if (!json || typeof json !== "object" || "verdict" in json) return undefined;
+  const files = (json as { need_files?: unknown }).need_files;
+  if (!Array.isArray(files) || !files.every((f) => typeof f === "string" && f.trim())) return undefined;
+  return files.map((f: string) => f.trim());
+}
+
+/** The files a one-call reviewer asked for, as a prompt section: each file shown, then what wasn't and why. */
+export function filesSection(r: VisibleFiles): string {
+  const shown = r.items.filter((i) => i.text !== undefined).map((i) => i.slot);
+  const refused = r.items
+    .filter((i) => i.text === undefined)
+    .map((i) => `- \`${i.path}\`: ${i.reason ?? (i.isNew ? "no such file" : "not shown")}`);
+  return [
+    "## Files you asked for",
+    ...(shown.length ? [shown.join("\n\n")] : []),
+    ...(refused.length ? [`Not shown:\n${refused.join("\n")}`] : []),
+    "You have asked for files once and can't ask again. Reply with the verdict JSON now, judging from what you have.",
+  ].join("\n\n");
+}
+
+/** What a one-call reviewer is told about having no tools, and how to ask for a file. */
+function singleCallSection(ctx: StepContext): string {
+  return (
+    "## Files\n\n" +
+    "You have no tools and can't read files, so judge from what is above. If the diff isn't enough and you need the " +
+    "current text of files, answer once with only `{ \"need_files\": [\"path\", ...] }` instead of the verdict. " +
+    `${NAME} sends those files back and you then give the verdict; you get this one turn, so name every file you need. ` +
+    (ctx.workspace ? "Start each path with its repo's folder name. " : "Paths are relative to the project root. ") +
+    "Files that are ignored by git, under `.pairloop/` or outside the project aren't sent."
+  );
 }
 
 const DIFF_CAP = 4000;
@@ -249,15 +293,15 @@ function previousSection(previous: Review): string {
   );
 }
 
-function closing(ctx: StepContext, round: number, outputFile: string | undefined): string[] {
+function closing(ctx: StepContext, round: number, outputFile: string | undefined, single = false): string[] {
   const example = JSON.parse(JSON.stringify(SCHEMA_EXAMPLE).replaceAll("R<round>", `R${round}`).replaceAll("R<round-1>", `R${round - 1}`)) as unknown;
   const answer = outputFile
     ? `Write one JSON object, nothing else, to ${outputFile}.`
     : "Reply with only the JSON object, nothing else.";
-  return [`## Output\n\n${answer} Example shape:\n\n\`\`\`json\n${JSON.stringify(example, null, 2)}\n\`\`\``, checkRulesText(ctx.config.verify.allow)];
+  return [...(single ? [singleCallSection(ctx)] : []), `## Output\n\n${answer} Example shape:\n\n\`\`\`json\n${JSON.stringify(example, null, 2)}\n\`\`\``, checkRulesText(ctx.config.verify.allow)];
 }
 
-function buildPrompt(ctx: StepContext, round: number, input: ReviewInput, outputFile?: string, strays: string[] = []): string {
+function buildPrompt(ctx: StepContext, round: number, input: ReviewInput, outputFile?: string, strays: string[] = [], single = false): string {
   const parts = [
     ...opening(ctx, round),
     `## User prompt\n\n${ctx.status.prompt}`,
@@ -268,7 +312,7 @@ function buildPrompt(ctx: StepContext, round: number, input: ReviewInput, output
     reachSection(input.plan.files, input.baseline, ctx.status.baseline_environment === true),
     ...(strays.length ? [straySection(strays)] : []),
     ...(input.previous ? [previousSection(input.previous)] : []),
-    ...closing(ctx, round, outputFile),
+    ...closing(ctx, round, outputFile, single),
   ];
   return parts.join("\n\n") + "\n";
 }
@@ -277,19 +321,22 @@ function buildPrompt(ctx: StepContext, round: number, input: ReviewInput, output
  * The prompt for a reviewer that resumes its own session: it has read the prompt, the plan and the earlier diff, so it
  * gets what changed since its last review, and the full diff only as a file to read if it needs it.
  */
-function resumedPrompt(ctx: StepContext, round: number, input: ReviewInput & { since: string }, diffFile: string, outputFile?: string, strays: string[] = []): string {
+function resumedPrompt(ctx: StepContext, round: number, input: ReviewInput & { since: string }, diffFile: string, outputFile?: string, strays: string[] = [], single = false): string {
   const parts = [
     ...opening(ctx, round),
     `## What changed since your last review\n\n\`\`\`diff\n${capDiff(input.since)}\n\`\`\``,
-    `## Full diff\n\nThe full diff since the start is in ${diffFile}; read it if you need it.`,
+    // a reviewer with no tools can't open the file
+    ...(single ? [] : [`## Full diff\n\nThe full diff since the start is in ${diffFile}; read it if you need it.`]),
     `## Test result\n\n${testSection(input.tests, !!ctx.workspace)}`,
     ...(strays.length ? [straySection(strays)] : []),
     ...(input.previous ? [previousSection(input.previous)] : []),
     [
-      "Files changed since your last review may differ from what you read before; read them again before judging them.",
+      single
+        ? "Files changed since your last review may differ from what you saw before; ask for the ones you need to see again."
+        : "Files changed since your last review may differ from what you read before; read them again before judging them.",
       "Check the whole change for new problems, including ones the fixes introduced, not only your earlier findings.",
     ].join("\n"),
-    ...closing(ctx, round, outputFile),
+    ...closing(ctx, round, outputFile, single),
   ];
   return parts.join("\n\n") + "\n";
 }
@@ -323,7 +370,9 @@ export async function reviewRound(ctx: StepContext, round: number, input: Review
   const outputFile = join(ctx.runDir, `findings-${round}${suffix}.json`);
   // in a workspace run, anything an agent left at the top of the working folder is in no repo; the reviewer hears of it
   const strays = ctx.workspace ? await strayEntries(ctx.root, ctx.members) : [];
-  const answerTo = agent.writesOutput?.("read_only") ? outputFile : undefined;
+  // one-call review: no tools. A hard plan, and an agent that can't turn tools off, review as before.
+  const single = ctx.config.review.mode === "single_call" && agent.canDisableTools === true && input.plan.difficulty !== "hard";
+  const answerTo = !single && agent.writesOutput?.("read_only") ? outputFile : undefined;
   const step = ctx.status.step === "final_review" ? "final review" : "review";
 
   const fork = o.fresh ? undefined : plannerFork(ctx, !input.previous);
@@ -331,7 +380,7 @@ export async function reviewRound(ctx: StepContext, round: number, input: Review
   // decided before the prompt is built: only a reviewer that resumes its session can do with the short one
   let chained = !!session?.resume && input.since !== undefined;
   let carried = !!session?.resume || !!fork;
-  let base = chained ? resumedPrompt(ctx, round, { ...input, since: input.since! }, await savedDiff(ctx, round, input.diff), answerTo, strays) : buildPrompt(ctx, round, input, answerTo, strays);
+  let base = chained ? resumedPrompt(ctx, round, { ...input, since: input.since! }, single ? "" : await savedDiff(ctx, round, input.diff), answerTo, strays, single) : buildPrompt(ctx, round, input, answerTo, strays, single);
 
   const call = async (text: string, s: typeof session, notes: string[]): Promise<AgentResult> => {
     await writeFile(promptFile, text);
@@ -349,6 +398,7 @@ export async function reviewRound(ctx: StepContext, round: number, input: Review
       timeoutMs: (rc.timeout_s ?? DEFAULTS.role.timeout_s) * 1000,
       ...(ctx.signal ? { signal: ctx.signal } : {}),
       ...(ctx.workspace ? { members: ctx.members } : {}),
+      ...(single ? { noTools: true as const } : {}),
       ...(notes.length ? { progressNote: notes.join("; ") } : {}),
       ...(s ? { session: s } : {}),
     });
@@ -375,19 +425,24 @@ export async function reviewRound(ctx: StepContext, round: number, input: Review
 
   let review: Review | undefined;
   let error: string | undefined;
-  for (let attempt = 0; attempt < 2 && !review; attempt++) {
-    const text = () => (error ? `${base}\nYour last answer was rejected: ${error}\nFix that and write the whole JSON object again.\n` : base);
-    const notes = [...(o.fresh ? ["fresh final review"] : []), ...(error ? ["re-asked for findings in the right format"] : [])];
+  // a one-call reviewer's one chance to ask for files: what it was sent, once it has asked
+  let files = "";
+  let asked = false;
+  let followUp = false;
+  for (let attempt = 0; attempt < 2 && !review; ) {
+    const text = () => `${base}${files ? `\n${files}\n` : ""}${error ? `\nYour last answer was rejected: ${error}\nFix that and write the whole JSON object again.\n` : ""}`;
+    const notes = [...(o.fresh ? ["fresh final review"] : []), ...(followUp ? ["sent the files it asked for"] : []), ...(error ? ["re-asked for findings in the right format"] : [])];
     if (error) ctx.log(`[${step}] the answer wasn't in the findings format (${shortReason(error)}); asking once more`);
-    if (attempt > 0) session = await sessionFor(ctx, "reviewer");
+    if (attempt > 0 || followUp) session = await sessionFor(ctx, "reviewer");
+    followUp = false;
 
     let res = await call(text(), session, notes);
-    if (attempt === 0 && res.session?.fellBack) carried = false;
+    if (attempt === 0 && !asked && res.session?.fellBack) carried = false;
     if (chained && res.session?.fellBack) {
       // the new session saw only the short prompt, with none of the history it leans on
       ctx.log(`[${step}] the new session has none of the earlier reviews; asking again with the full prompt`);
       chained = false;
-      base = buildPrompt(ctx, round, input, answerTo, strays);
+      base = buildPrompt(ctx, round, input, answerTo, strays, single);
       res = await call(text(), await sessionFor(ctx, "reviewer"), [...notes, "asked again with the full prompt"]);
     }
 
@@ -397,11 +452,24 @@ export async function reviewRound(ctx: StepContext, round: number, input: Review
     } catch {
       out = res.output ?? "";
     }
+    const need = single ? parseNeedFiles(out) : undefined;
+    if (need && !asked) {
+      asked = true;
+      followUp = true;
+      error = undefined;
+      ctx.log(`[${step}] the reviewer asked for ${need.length} file${need.length === 1 ? "" : "s"}`);
+      const used = text().length;
+      const read = ctx.workspace ? await readMemberFiles(ctx.members, need, used) : await readVisibleFiles(ctx.root, need, used);
+      files = filesSection(read);
+      continue;
+    }
     try {
+      if (need) throw new ReviewError("the reviewer asked for files a second time; it may ask once per round. Give the verdict JSON");
       review = parseReview(out);
     } catch (e) {
       if (!(e instanceof ReviewError)) throw e;
       error = e.message;
+      attempt++;
     }
   }
 

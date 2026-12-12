@@ -31,6 +31,8 @@ export type AgentTask = {
    * Ignored by agents that have no sessions.
    */
   session?: { id: string; resume: boolean; forkFrom?: string };
+  /** Run with every tool turned off, for a one-call review. Ignored by agents that can't turn tools off. */
+  noTools?: true;
   /** Called as an endpoint's answer streams in: the tokens it has written so far, and whether that is an estimate. */
   onTokens?: (tokens: number, approx: boolean) => void;
 };
@@ -68,6 +70,8 @@ export interface Agent {
   countsTokens?: true;
   /** Present when the agent can start, resume and fork sessions. `newId` makes an id to start one with. */
   sessions?: { newId(cwd: string): Promise<string> };
+  /** True when the agent honours a task's `noTools`. */
+  canDisableTools?: true;
   run(task: AgentTask): Promise<AgentResult>;
   /** True when the agent is handed the output file's path and writes its answer there itself. */
   writesOutput?(mode: AgentTask["mode"]): boolean;

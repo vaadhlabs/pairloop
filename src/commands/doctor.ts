@@ -10,7 +10,7 @@ import { ROLES } from "../config/schema.js";
 import { findOnPath, hideUserinfo, splitUserinfo } from "../detect/detect.js";
 import { helperIgnoredNote, roleHelper } from "../helper/wire.js";
 import { resolveAgent } from "../agents/registry.js";
-import { chains, fromPlannerBlocked, type ChainRole } from "../run/sessions.js";
+import { chains, fromPlannerBlocked, singleCallBlocked, type ChainRole } from "../run/sessions.js";
 import { inspectLevel, loadRules, singleRepoSources, type RuleSources } from "../rules/load.js";
 import { personalRulesDir } from "../rules/personal.js";
 import { DIR, NAME } from "../constants.js";
@@ -79,6 +79,18 @@ export function sessionNote(config: Config, role: ChainRole): string | null {
   }
   if (!agent || chains(config, role, agent)) return null;
   return `roles.${role}: ${agent.name} starts a new session every call; sessions: chain has no effect for it`;
+}
+
+/** What doctor says when review.mode is single_call and the reviewer's agent can't run without tools; null when it can, or the mode is agent. */
+export function singleCallNote(config: Config): string | null {
+  let reviewer;
+  try {
+    reviewer = resolveAgent(config, "reviewer");
+  } catch {
+    reviewer = null; // the reviewer's own check says what is wrong with it
+  }
+  const why = singleCallBlocked(config, reviewer);
+  return why ? `roles.reviewer: ${why}` : null;
 }
 
 /** What doctor says when review.from_planner is on and can't fork the planner's session; null when it can, or is off. */
@@ -280,6 +292,8 @@ export async function doctorCommand(root: string, ws?: Workspace, opts: { speed?
     }
     const fork = fromPlannerNote(config);
     if (fork) console.log(`warn ${fork}`);
+    const single = singleCallNote(config);
+    if (single) console.log(`warn ${single}`);
     await speedLines(config, answered, opts.speed === true);
     const top = ws ? await repoTopLevel(ws.folder) : root;
     const share = top === null ? null : await sharingProblem(top, ws ? relative(top, ws.stateDir) : DIR);

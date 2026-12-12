@@ -39,6 +39,8 @@ export type Preset = {
    * names the presets in use that weren't.
    */
   checkedOutsideRepo?: true;
+  /** The tool can run with every tool turned off, so a task's `noTools` works. */
+  canDisableTools?: true;
   /** A flag that takes a file of rules; used where the rules can't ride in a flag value (Windows). */
   rulesFileFlag?: string;
   /**
@@ -102,6 +104,8 @@ const claudeCode: Preset = {
   checkedOutsideRepo: true,
   verified: true,
   readOnly: true,
+  // `claude --help` lists --tools <tools...>, and "" disables all tools.
+  canDisableTools: true,
   promptVia: "stdin",
   rulesVia: "flag",
   argv: (task, rc) => [
@@ -109,7 +113,9 @@ const claudeCode: Preset = {
     "--output-format", "json",
     ...(task.systemText ? ["--append-system-prompt", task.systemText] : []),
     ...model(task, rc),
-    ...(task.mode === "read_only"
+    ...(task.mode === "read_only" && task.noTools
+      ? ["--tools", ""]
+      : task.mode === "read_only"
       ? [
           // --allowedTools only pre-approves; user settings can widen it, and git's --output flag
           // can write files. So: no Bash at all, and an explicit deny list. The diff arrives in the prompt.

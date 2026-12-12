@@ -149,6 +149,7 @@ export class Progress {
     if (agent.writesOutput) wrapped.writesOutput = (mode) => agent.writesOutput!(mode);
     // a step asks the agent itself whether it can chain sessions
     if (agent.sessions) wrapped.sessions = agent.sessions;
+    if (agent.canDisableTools) wrapped.canDisableTools = true;
     return wrapped;
   }
 

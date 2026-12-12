@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -375,6 +375,137 @@ describe("review", () => {
       expect(await readFile(join(runDir, "round-2-final.md"), "utf8")).toContain("# Review round 2");
       await expect(readFile(join(runDir, "findings-2.json"), "utf8")).rejects.toThrow();
       expect(c.status.sessions?.reviewer).toBe("fake-1");
+    });
+  });
+
+  describe("single_call", () => {
+    const accept = JSON.stringify(review({ verdict: "accept", findings: [] }));
+    const need = (...paths: string[]) => JSON.stringify({ need_files: paths });
+    /** A reviewer that can run without tools, recording each task and prompt. */
+    function oneCall(script: ConstructorParameters<typeof FakeAgent>[0], mode: "agent" | "single_call" = "single_call", canDisableTools = true) {
+      const fake = new FakeAgent(script);
+      const tasks: AgentTask[] = [];
+      const prompts: string[] = [];
+      const agent: Agent = {
+        name: "rec",
+        ...(canDisableTools ? { canDisableTools: true as const } : {}),
+        run: async (t) => {
+          tasks.push(t);
+          prompts.push(await readFile(t.promptFile, "utf8"));
+          return fake.run(t);
+        },
+      };
+      const c = ctx(agent);
+      c.config = configSchema.parse({ version: 1, review: { mode }, roles: { planner: { agent: "claude-code" }, implementer: { agent: "codex" }, reviewer: { agent: "claude-code" } } });
+      return { c, tasks, prompts };
+    }
+
+    it("the default mode is agent", () => {
+      expect(ctx(new FakeAgent([])).config.review.mode).toBe("agent");
+    });
+
+    it("runs the reviewer with no tools and tells it how to ask for files", async () => {
+      const { c, tasks, prompts } = oneCall([{ output: accept }]);
+      await runReviewer(c, 1, { plan, diff: "d", tests });
+      expect(tasks[0]!.noTools).toBe(true);
+      expect(prompts[0]).toContain("need_files");
+      expect(prompts[0]).toContain("Reply with only the JSON object");
+    });
+
+    it("in agent mode the task and prompt are as before", async () => {
+      const { c, tasks, prompts } = oneCall([{ output: accept }], "agent");
+      await runReviewer(c, 1, { plan, diff: "d", tests });
+      expect(tasks[0]!.noTools).toBeUndefined();
+      expect(prompts[0]).not.toContain("need_files");
+    });
+
+    it("an agent that can't turn tools off reviews as before", async () => {
+      const { c, tasks, prompts } = oneCall([{ output: accept }], "single_call", false);
+      await runReviewer(c, 1, { plan, diff: "d", tests });
+      expect(tasks[0]!.noTools).toBeUndefined();
+      expect(prompts[0]).not.toContain("need_files");
+    });
+
+    it("a hard plan reviews in agent mode even with single_call", async () => {
+      const { c, tasks, prompts } = oneCall([{ output: accept }]);
+      await runReviewer(c, 1, { plan: { ...plan, difficulty: "hard" }, diff: "d", tests });
+      expect(tasks[0]!.noTools).toBeUndefined();
+      expect(prompts[0]).not.toContain("need_files");
+    });
+
+    it("a need_files answer gets the files and one more ask", async () => {
+      await mkdir(join(repo.root, "src"), { recursive: true });
+      await writeFile(join(repo.root, "src/a.ts"), "export const a = 1;\n");
+      await mkdir(join(repo.root, ".pairloop"), { recursive: true });
+      await writeFile(join(repo.root, ".pairloop/config.yaml"), "secret: 1\n");
+      const { c, tasks, prompts } = oneCall([{ output: need("src/a.ts", ".pairloop/config.yaml", "../x") }, { output: accept }]);
+      const r = await runReviewer(c, 1, { plan, diff: "d", tests });
+      expect(r.verdict).toBe("accept");
+      expect(prompts).toHaveLength(2);
+      expect(prompts[0]).not.toContain("## Files you asked for");
+      const second = prompts[1]!;
+      expect(second).toContain("## Files you asked for");
+      expect(second).toContain("export const a = 1;");
+      expect(second).toMatch(/Not shown:[\s\S]*\.pairloop\/config\.yaml/);
+      expect(second).toMatch(/Not shown:[\s\S]*\.\.\/x/);
+      expect(second).not.toContain("secret: 1");
+      expect(tasks[1]!.noTools).toBe(true);
+      // every call is logged like any other
+      expect((await readFile(join(runDir, "log.jsonl"), "utf8")).trim().split("\n")).toHaveLength(2);
+    });
+
+    it("a second need_files answer is a format error, and the retry still runs", async () => {
+      await writeFile(join(repo.root, "a.ts"), "x\n");
+      const { c, prompts } = oneCall([{ output: need("a.ts") }, { output: need("a.ts") }, { output: accept }]);
+      const r = await runReviewer(c, 1, { plan, diff: "d", tests });
+      expect(r.verdict).toBe("accept");
+      expect(prompts).toHaveLength(3);
+      expect(prompts[2]).toContain("rejected");
+      expect(prompts[2]).toContain("asked for files a second time");
+    });
+
+    it("two more need_files answers leave the round unreadable", async () => {
+      await writeFile(join(repo.root, "a.ts"), "x\n");
+      const { c } = oneCall([{ output: need("a.ts") }, { output: need("a.ts") }, { output: need("a.ts") }]);
+      const r = await runReviewer(c, 1, { plan, diff: "d", tests });
+      expect(r.verdict).toBe("ask_human");
+    });
+
+    it("in agent mode a need_files answer is just a bad answer", async () => {
+      const { c, prompts } = oneCall([{ output: need("a.ts") }, { output: accept }], "agent");
+      const r = await runReviewer(c, 1, { plan, diff: "d", tests });
+      expect(r.verdict).toBe("accept");
+      expect(prompts[1]).toContain("rejected");
+      expect(prompts[1]).not.toContain("## Files you asked for");
+    });
+
+    it("works on a resumed session: no diff file to read, files added to the short prompt", async () => {
+      const fake = new FakeAgent([{ output: need("a.ts") }, { output: accept }], { sessions: true });
+      const prompts: string[] = [];
+      const tasks: AgentTask[] = [];
+      const agent: Agent = {
+        name: "rec",
+        canDisableTools: true,
+        ...(fake.sessions ? { sessions: fake.sessions } : {}),
+        run: async (t) => {
+          tasks.push(t);
+          prompts.push(await readFile(t.promptFile, "utf8"));
+          return fake.run(t);
+        },
+      };
+      await writeFile(join(repo.root, "a.ts"), "TEXT-OF-A\n");
+      const c = ctx(agent);
+      c.config = configSchema.parse({
+        version: 1, sessions: "chain", review: { mode: "single_call" },
+        roles: { planner: { agent: "claude-code" }, implementer: { agent: "claude-code" }, reviewer: { agent: "claude-code" } },
+      });
+      c.status = { prompt: "USER-PROMPT", sessions: { reviewer: "r-1" } } as StepContext["status"];
+      const r = await runReviewer(c, 2, { plan, diff: "full", since: "SINCE-DIFF", tests });
+      expect(r.verdict).toBe("accept");
+      expect(prompts[0]).toContain("SINCE-DIFF");
+      expect(prompts[0]).not.toContain("review-diff-2.diff");
+      expect(prompts[1]).toContain("TEXT-OF-A");
+      expect(tasks.map((t) => t.session)).toEqual([{ id: "r-1", resume: true }, { id: "r-1", resume: true }]);
     });
   });
 });

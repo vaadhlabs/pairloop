@@ -47,6 +47,16 @@ export function fromPlannerBlocked(config: Config, planner: Agent | null): strin
 }
 
 /**
+ * Why review.mode single_call behaves as agent for this reviewer, or null when it doesn't (or the mode is agent). The
+ * reviewer's agent must be able to run with tools off. A hard plan always reviews in agent mode, but that is decided
+ * per plan, in the review step.
+ */
+export function singleCallBlocked(config: Config, reviewer: Agent | null): string | null {
+  if (config.review.mode !== "single_call" || !reviewer || reviewer.canDisableTools) return null;
+  return `${reviewer.name} can't run without tools, so review.mode single_call behaves as agent`;
+}
+
+/**
  * The fork of the planner's session for a review under review.from_planner: the first review of a plan (no review
  * to answer yet) by a reviewer with no session of its own. Undefined when that doesn't apply.
  */

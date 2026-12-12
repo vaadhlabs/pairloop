@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Config } from "../../src/config/load.js";
-import { baselineNote, checkRole, checkSpeed, doctorCommand, fromPlannerNote, roleNotes, sessionNote } from "../../src/commands/doctor.js";
+import { baselineNote, checkRole, checkSpeed, doctorCommand, fromPlannerNote, roleNotes, sessionNote, singleCallNote } from "../../src/commands/doctor.js";
 import { configSchema } from "../../src/config/schema.js";
 import { EndpointAgent } from "../../src/agents/endpoint.js";
 import { makeRepo } from "../helpers/repo.js";
@@ -295,6 +295,14 @@ describe("doctor", () => {
     expect(roleNotes(cfg({ agent: "aider", endpoint: "http://127.0.0.1:1/v1" }), "implementer")).toEqual([]);
     const tpl = { ...cfg({ agent: "mine", endpoint: "http://alice:s3cret@127.0.0.1:1/v1" }), agents: { mine: { read_only: ["mine"], edit: ["mine", "{endpoint}"] } } } as unknown as Config;
     expect(roleNotes(tpl, "implementer")).toEqual([note.replace("aider", "mine")]);
+  });
+
+  it("doctor: says when review.mode single_call can't take effect", () => {
+    const parse = (reviewer: string, mode: string) =>
+      configSchema.parse({ version: 1, review: { mode }, roles: { planner: { agent: "claude-code" }, implementer: { agent: "codex" }, reviewer: { agent: reviewer } } });
+    expect(singleCallNote(parse("claude-code", "single_call"))).toBeNull();
+    expect(singleCallNote(parse("codex", "agent"))).toBeNull();
+    expect(singleCallNote(parse("codex", "single_call"))).toBe("roles.reviewer: codex can't run without tools, so review.mode single_call behaves as agent");
   });
 
   it("doctor: says why review.from_planner has no effect", async () => {
