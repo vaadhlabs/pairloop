@@ -35,7 +35,7 @@ A role is either a tool or an endpoint.
 | `api` | `openai` | `openai` or `anthropic`. Only used when there is no `agent`. |
 | `timeout_s` | 1800 | Seconds before the step is stopped. |
 | `extra_args` | none | Extra arguments added to the end of the tool's command line. |
-| `helper` | none | `implementer` and `escalation` only: a model endpoint (`endpoint`, `model`, optional `api`, `api_key_env`) that reads files for the agent. See [helper.md](helper.md). |
+| `helper` | none | Any role that names a tool: a model endpoint (`endpoint`, `model`, optional `api`, `api_key_env`) that reads files for the agent. See [helper.md](helper.md). |
 | `session` | none | `fresh` or `chain`. Replaces the top-level `sessions` for this role. Not allowed as `chain` on `escalation`. See [sessions](#sessions). |
 
 A role needs `agent`, or `endpoint` and `model`. Among the presets only `aider` accepts an `endpoint` next to its `agent`; a custom agent can use `{endpoint}`. The planner and reviewer must use something that can run read-only; see [agents.md](agents.md).

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FakeAgent } from "../../src/agents/fake.js";
 import { templateAgent } from "../../src/agents/command.js";
-import type { Agent } from "../../src/agents/types.js";
+import type { Agent, AgentTask } from "../../src/agents/types.js";
 import { resolveAgent } from "../../src/agents/registry.js";
 import { ConfigError } from "../../src/config/load.js";
 import { configSchema, type Config } from "../../src/config/schema.js";
@@ -56,6 +56,46 @@ function ctx(agent: Agent, logs: string[] = []): StepContext {
     log: (m) => logs.push(m),
   };
 }
+
+describe("plan with a helper", () => {
+  const helper = { endpoint: "http://localhost:11434/v1", model: "qwen" };
+  const withHelper = (agent: string): StepContext => ({
+    ...ctx(new FakeAgent([])),
+    config: cfg({ planner: { agent, helper } }),
+  });
+
+  it("the planner gets the helper's MCP config and rule, and the file is gone afterwards", async () => {
+    let task: AgentTask | undefined;
+    let mcp: string | undefined;
+    let helperJson: string | undefined;
+    const fake = new FakeAgent([{ output: GOOD }]);
+    const agent: Agent = {
+      name: "peek",
+      run: async (t) => {
+        task = t;
+        if (t.mcpConfigPath) mcp = await readFile(t.mcpConfigPath, "utf8");
+        helperJson = await readFile(join(runDir, "helper.json"), "utf8").catch(() => undefined);
+        return fake.run(t);
+      },
+    };
+    await runPlanner({ ...withHelper("claude-code"), agents: { planner: agent, implementer: null, reviewer: null, escalation: null } });
+    expect(task!.mode).toBe("read_only");
+    expect(task!.mcpConfigPath).toBe(join(runDir, "mcp-plan.json"));
+    expect(task!.systemText.endsWith("Use the pairloop-helper tools for searching and reading files; write the code yourself.")).toBe(true);
+    expect(JSON.parse(mcp!).mcpServers["pairloop-helper"].args.slice(1)).toEqual(["helper", "--run-dir", runDir]);
+    expect(JSON.parse(helperJson!)).toMatchObject({ step: "plan", ...helper });
+    await expect(readFile(join(runDir, "mcp-plan.json"), "utf8")).rejects.toThrow();
+  });
+
+  it("a planner on a tool that can't take a helper runs without one", async () => {
+    const fake = new FakeAgent([{ output: GOOD }]);
+    const tasks: AgentTask[] = [];
+    const agent: Agent = { name: "rec", run: async (t) => (tasks.push(t), fake.run(t)) };
+    await runPlanner({ ...withHelper("cursor-agent"), agents: { planner: agent, implementer: null, reviewer: null, escalation: null } });
+    expect(tasks[0]!.mcpConfigPath).toBeUndefined();
+    expect(tasks[0]!.systemText).not.toContain("pairloop-helper");
+  });
+});
 
 describe("plan", () => {
   it("plan: the log entry carries tokens, list price, cash and where the price came from", async () => {

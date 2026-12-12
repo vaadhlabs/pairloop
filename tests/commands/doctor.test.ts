@@ -378,6 +378,24 @@ describe("doctor", () => {
     expect(roleNotes(ok, "implementer").join("\n")).not.toMatch(/helper/);
   });
 
+  it("doctor: a reviewer helper under single_call is unused, said so, and not probed", async () => {
+    const mk = (mode: string) =>
+      ({
+        roles: {
+          planner: { agent: "claude-code" },
+          implementer: { agent: "claude-code" },
+          reviewer: { agent: "claude-code", helper: { endpoint: "http://127.0.0.1:1/v1", model: "q" } },
+          escalation: "none",
+        },
+        agents: {},
+        review: { mode },
+      }) as unknown as Config;
+    expect(roleNotes(mk("single_call"), "reviewer").join("\n")).toMatch(/single_call.*helper is unused/);
+    expect(roleNotes(mk("agent"), "reviewer").join("\n")).not.toMatch(/helper/);
+    const r = await checkRole(mk("single_call"), "reviewer");
+    expect(r.message).not.toMatch(/helper/);
+  });
+
   it("doctor: helper endpoint that doesn't answer fails", async () => {
     await fakeBin("claude");
     const c = cfg({ agent: "claude-code" });

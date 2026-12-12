@@ -144,13 +144,6 @@ const configSchema = z
       if (role !== "none" && name === "escalation" && role.session === "chain") {
         ctx.addIssue({ code: "custom", path: ["roles", name, "session"], message: "escalation always starts a new session; remove session: chain" });
       }
-      if (role !== "none" && role.helper && name !== "implementer" && name !== "escalation") {
-        ctx.addIssue({
-          code: "custom",
-          path: ["roles", name, "helper"],
-          message: "a helper is only allowed on the implementer and escalation roles",
-        });
-      }
       if (role !== "none" && (name === "planner" || name === "reviewer") && role.agent && !(role.agent in cfg.agents) && PRESETS[role.agent]?.readOnly === false) {
         ctx.addIssue({
           code: "custom",

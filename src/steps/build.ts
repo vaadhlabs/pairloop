@@ -3,7 +3,7 @@ import { costFields } from "../cost/log.js";
 import { join } from "node:path";
 import type { Agent, AgentResult } from "../agents/types.js";
 import { DEFAULTS, type RoleName } from "../config/schema.js";
-import { helperSupported, type HelperStep, HELPER_RULE, removeMcpFile, roleHelper, writeHelperFiles } from "../helper/wire.js";
+import { type HelperStep, withHelper } from "../helper/wire.js";
 import { loadRules } from "../rules/load.js";
 import { noteSession, sessionFor, sessionLog } from "../run/sessions.js";
 import { appendLog, type Step } from "../run/store.js";
@@ -33,35 +33,28 @@ export async function runAgent(
   const session = chainRole ? await sessionFor(ctx, chainRole) : undefined;
   const short = typeof o.prompt === "function" && !!session?.resume;
   const textFor = (resumed: boolean) => (typeof o.prompt === "function" ? o.prompt(resumed) : o.prompt);
-  const helper = roleHelper(ctx.config, o.role);
-  // in a workspace run the helper reads the members' files, by paths that start with the member's name
   const members = ctx.workspace ? ctx.members : undefined;
 
   const call = async (prompt: string, s: typeof session, note: string | undefined): Promise<AgentResult> => {
     await writeFile(o.promptFile, prompt);
-    const mcpFile =
-      helper && helperSupported(ctx.config, o.role) ? await writeHelperFiles(ctx.runDir, ctx.root, o.step as HelperStep, helper, members, { auth: role?.auth ?? "login", prices: ctx.config.prices }) : undefined;
     const started = new Date();
-    let res: AgentResult;
-    try {
-      res = await o.agent.run({
+    const res = await withHelper(ctx, o.role, o.step as HelperStep, ({ mcpConfigPath, ruleSuffix }) =>
+      o.agent.run({
         role: o.role,
         mode: "edit",
         cwd: ctx.root,
         runDir: ctx.runDir,
         promptFile: o.promptFile,
-        systemText: mcpFile ? `${rules.text}\n\n${HELPER_RULE}`.trim() : rules.text,
+        systemText: ruleSuffix ? `${rules.text}${ruleSuffix}`.trim() : rules.text,
         ...(role?.model ? { model: role.model } : {}),
         timeoutMs: (role?.timeout_s ?? DEFAULTS.role.timeout_s) * 1000,
         ...(ctx.signal ? { signal: ctx.signal } : {}),
         ...(o.allowedPaths ? { allowedPaths: o.allowedPaths } : {}),
-        ...(mcpFile ? { mcpConfigPath: mcpFile } : {}),
+        ...(mcpConfigPath ? { mcpConfigPath } : {}),
         ...(members ? { members } : {}),
         ...(s ? { session: s } : {}),
-      });
-    } finally {
-      if (mcpFile) await removeMcpFile(mcpFile);
-    }
+      }),
+    );
     if (chainRole) noteSession(ctx, chainRole, o.step, res);
     const savedTo = await saveOutput(ctx.runDir, o.step, o.n, res);
     await appendLog(ctx.runDir, {

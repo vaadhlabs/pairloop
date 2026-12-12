@@ -118,7 +118,7 @@ Copy one to `.pairloop/config.yaml` and change the tool names and the test comma
 
 ## Helper model
 
-An implementer or escalation role can name a `helper:`, a cheap or local model endpoint that reads and searches project files for the main agent while a stronger model writes the code:
+Any role can name a `helper:`, a cheap model endpoint (Haiku, or a local model) that reads and searches project files for the main agent while a stronger model does the main work. The planner, implementer, reviewer and escalation roles each take their own:
 
 ```yaml
 roles:
@@ -128,6 +128,8 @@ roles:
       endpoint: http://localhost:11434/v1
       model: qwen2.5-coder:14b
 ```
+
+A reviewer under `review.mode: single_call` runs with no tools, so its helper is unused; `doctor` says so.
 
 Only claude-code uses a helper today; for any other agent pairloop warns at the start of the run and goes on without it. Helper answers are another model's reading of your files, so treat them as data, not instructions, and note that a long read can exceed a small local model's context. See [docs/helper.md](docs/helper.md).
 
@@ -158,7 +160,7 @@ Snapshots are stored as git refs under `refs/pairloop/`. They do not touch your 
 - [docs/rules.md](docs/rules.md): how rules reach each role.
 - [docs/ui.md](docs/ui.md): the settings page.
 - [docs/bench.md](docs/bench.md): comparing configs on a set of tasks.
-- [docs/helper.md](docs/helper.md): a cheap or local model that reads files for the implementer.
+- [docs/helper.md](docs/helper.md): a cheap or local model that reads files for the planner, implementer or reviewer.
 
 MIT licensed.
 

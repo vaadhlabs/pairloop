@@ -31,7 +31,7 @@ const HelperConfig = z.object({
   /** the price table overrides of the run's config (`prices`), as written there */
   prices: z.record(z.string(), z.object({ input: z.number(), cache_write: z.number(), cache_read: z.number(), output: z.number() })).default(() => ({})),
   /** the loop step the calls are logged under */
-  step: z.enum(["build", "fix", "escalate"]).default("build"),
+  step: z.enum(["plan", "build", "fix", "escalate", "review"]).default("build"),
 });
 export type HelperConfig = z.infer<typeof HelperConfig>;
 

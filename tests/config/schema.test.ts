@@ -35,3 +35,12 @@ describe("schema: auth and prices", () => {
     expect(configSchema.parse({ version: 1, roles }).prices).toEqual({});
   });
 });
+
+describe("schema: helper", () => {
+  it("a helper on the reviewer is accepted, and so is one on the planner", () => {
+    const helper = { endpoint: "http://localhost:11434/v1", model: "qwen" };
+    const r = configSchema.parse({ version: 1, roles: { ...roles, reviewer: { agent: "claude-code", helper }, planner: { agent: "claude-code", helper } } });
+    expect(r.roles.reviewer).toMatchObject({ helper });
+    expect(r.roles.planner).toMatchObject({ helper });
+  });
+});

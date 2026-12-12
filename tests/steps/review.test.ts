@@ -44,6 +44,48 @@ function ctx(agent: Agent): StepContext {
   };
 }
 
+describe("review with a helper", () => {
+  const helper = { endpoint: "http://localhost:11434/v1", model: "qwen" };
+  const accept = JSON.stringify(review({ verdict: "accept", findings: [] }));
+  function withHelper(mode: "agent" | "single_call", difficulty: Plan["difficulty"] = "easy") {
+    const fake = new FakeAgent([{ output: accept }]);
+    const tasks: AgentTask[] = [];
+    const agent: Agent = { name: "rec", canDisableTools: true, run: async (t) => (tasks.push(t), fake.run(t)) };
+    const c = ctx(agent);
+    c.config = configSchema.parse({
+      version: 1,
+      review: { mode },
+      roles: { planner: { agent: "claude-code" }, implementer: { agent: "codex" }, reviewer: { agent: "claude-code", helper } },
+    });
+    return { c, tasks, plan: { ...plan, difficulty } };
+  }
+
+  it("the reviewer gets the helper's MCP config and rule", async () => {
+    const { c, tasks, plan: p } = withHelper("agent");
+    await runReviewer(c, 1, { plan: p, diff: "d", tests });
+    expect(tasks[0]!.mode).toBe("read_only");
+    expect(tasks[0]!.mcpConfigPath).toBe(join(runDir, "mcp-review.json"));
+    expect(tasks[0]!.systemText.endsWith("Use the pairloop-helper tools for searching and reading files; write the code yourself.")).toBe(true);
+    await expect(readFile(join(runDir, "mcp-review.json"), "utf8")).rejects.toThrow();
+  });
+
+  it("a single_call reviewer has no tools, so no helper is started for it", async () => {
+    const { c, tasks, plan: p } = withHelper("single_call");
+    await runReviewer(c, 1, { plan: p, diff: "d", tests });
+    expect(tasks[0]!.noTools).toBe(true);
+    expect(tasks[0]!.mcpConfigPath).toBeUndefined();
+    expect(tasks[0]!.systemText).not.toContain("pairloop-helper");
+    await expect(readFile(join(runDir, "helper.json"), "utf8")).rejects.toThrow();
+  });
+
+  it("a hard plan under single_call gets tools back, and the helper with them", async () => {
+    const { c, tasks, plan: p } = withHelper("single_call", "hard");
+    await runReviewer(c, 1, { plan: p, diff: "d", tests });
+    expect(tasks[0]!.noTools).toBeUndefined();
+    expect(tasks[0]!.mcpConfigPath).toBe(join(runDir, "mcp-review.json"));
+  });
+});
+
 describe("review", () => {
   it("review: json in fenced block parsed", () => {
     const r = parseReview("Here you go\n```json\n" + JSON.stringify(review({ findings: [], verdict: "accept" })) + "\n```\nbye");

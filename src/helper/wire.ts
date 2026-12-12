@@ -3,18 +3,19 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PRESETS } from "../agents/presets.js";
 import type { Config, RoleName } from "../config/schema.js";
+import type { StepContext } from "../steps/plan.js";
 import { NAME } from "../constants.js";
 import { writeAtomic } from "../util/fs.js";
 
 export const HELPER_SERVER = `${NAME}-helper`;
 export const HELPER_RULE = `Use the ${HELPER_SERVER} tools for searching and reading files; write the code yourself.`;
 
-export type HelperStep = "build" | "fix" | "escalate";
+export type HelperStep = "plan" | "build" | "fix" | "escalate" | "review";
 
-/** The role's helper block, for the two roles that may have one. */
+/** The role's helper block, if it has one. */
 export function roleHelper(config: Config, role: RoleName) {
   const rc = config.roles[role];
-  return rc !== "none" && (role === "implementer" || role === "escalation") ? rc.helper : undefined;
+  return rc !== "none" ? rc.helper : undefined;
 }
 
 /** Can the role's agent be handed an MCP config? Only a built-in preset with `helperArgs` can. */
@@ -30,6 +31,18 @@ export function helperIgnoredNote(config: Config, role: RoleName): string | null
   const rc = config.roles[role];
   const who = rc !== "none" && rc.agent ? rc.agent : "an endpoint role";
   return `${role}: ${who} can't use a helper yet; it will be ignored`;
+}
+
+/**
+ * The one-line note when the reviewer names a helper but review.mode is single_call: that reviewer runs with no tools,
+ * so it can't call the helper (only a hard plan gets tools back). Null when there is nothing to say.
+ */
+export function helperUnusedNote(config: Config, role: RoleName): string | null {
+  if (role !== "reviewer" || !roleHelper(config, role) || helperIgnoredNote(config, role)) return null;
+  if (config.review.mode !== "single_call") return null;
+  const rc = config.roles[role];
+  if (!rc.agent || !PRESETS[rc.agent]?.canDisableTools) return null;
+  return "review.mode is single_call, so the reviewer runs without tools and the helper is unused (a hard plan still gets tools)";
 }
 
 /** The CLI file of the pairloop that is running (dist/cli.js), so the helper is the same version. */
@@ -64,3 +77,30 @@ export async function writeHelperFiles(
 }
 
 export const removeMcpFile = (file: string): Promise<void> => rm(file, { force: true });
+
+/**
+ * Runs `fn` with the role's helper wired in: writes the helper files, hands over the MCP config path and the rule line
+ * to add to the system text, and removes the mcp file afterwards, even when `fn` throws. A role with no helper, or an
+ * agent that can't take one, gets no path and an empty suffix; `fn` still runs.
+ */
+export async function withHelper<T>(
+  ctx: StepContext,
+  role: RoleName,
+  step: HelperStep,
+  fn: (h: { mcpConfigPath?: string; ruleSuffix: string }) => Promise<T>,
+): Promise<T> {
+  const helper = roleHelper(ctx.config, role);
+  if (!helper || !helperSupported(ctx.config, role)) return fn({ ruleSuffix: "" });
+  const rc = ctx.config.roles[role];
+  // in a workspace run the helper reads the members' files, by paths that start with the member's name
+  const members = ctx.workspace ? ctx.members : undefined;
+  const file = await writeHelperFiles(ctx.runDir, ctx.root, step, helper, members, {
+    auth: rc !== "none" ? (rc.auth ?? "login") : "login",
+    prices: ctx.config.prices,
+  });
+  try {
+    return await fn({ mcpConfigPath: file, ruleSuffix: `\n\n${HELPER_RULE}` });
+  } finally {
+    await removeMcpFile(file);
+  }
+}

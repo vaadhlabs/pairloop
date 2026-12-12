@@ -8,7 +8,7 @@ import { parse } from "yaml";
 import { loadConfigWithWarnings, loadWorkspaceConfigWithWarnings, memberTests, type Config, type RoleName } from "../config/load.js";
 import { ROLES } from "../config/schema.js";
 import { findOnPath, hideUserinfo, splitUserinfo } from "../detect/detect.js";
-import { helperIgnoredNote, roleHelper } from "../helper/wire.js";
+import { helperIgnoredNote, helperUnusedNote, roleHelper } from "../helper/wire.js";
 import { resolveAgent } from "../agents/registry.js";
 import { chains, fromPlannerBlocked, singleCallBlocked, type ChainRole } from "../run/sessions.js";
 import { inspectLevel, loadRules, singleRepoSources, type RuleSources } from "../rules/load.js";
@@ -40,6 +40,8 @@ export function roleNotes(config: Config, role: RoleName): string[] {
   const notes: string[] = [];
   const ignored = helperIgnoredNote(config, role);
   if (ignored) notes.push(ignored.slice(role.length + 2));
+  const unused = helperUnusedNote(config, role);
+  if (unused) notes.push(unused);
   if (!rc.agent && rc.endpoint && rc.api_key_env && rc.api !== "anthropic" && splitUserinfo(rc.endpoint).basic) {
     notes.push(
       `the key in ${rc.api_key_env} replaces the Basic auth from the endpoint address (api: openai sends one authorization header); use api_key_env or the address, not both`,
@@ -230,7 +232,7 @@ export async function checkRole(config: Config, role: RoleName): Promise<RoleChe
     else bad.push(`${rc.api_key_env} is not set`);
   }
 
-  const helper = helperIgnoredNote(config, role) ? undefined : roleHelper(config, role);
+  const helper = helperIgnoredNote(config, role) || helperUnusedNote(config, role) ? undefined : roleHelper(config, role);
   if (helper) {
     const shown = hideUserinfo(helper.endpoint);
     const probe = await probeEndpoint(helper);

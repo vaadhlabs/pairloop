@@ -5,6 +5,7 @@ import type { Agent, AgentResult } from "../agents/types.js";
 import type { Config, RoleName } from "../config/schema.js";
 import { DEFAULTS } from "../config/schema.js";
 import { DIR } from "../constants.js";
+import { withHelper } from "../helper/wire.js";
 import { loadRules, singleRepoSources, type RuleSources } from "../rules/load.js";
 import { personalRulesDir } from "../rules/personal.js";
 import { splitMemberPath, type RunMember } from "../run/members.js";
@@ -213,21 +214,24 @@ export async function runPlanner(ctx: StepContext, opts: { feedback?: string } =
 
     const session = await sessionFor(ctx, "planner");
     const started = new Date();
-    const res: AgentResult = await agent.run({
+    const res: AgentResult = await withHelper(ctx, "planner", "plan", ({ mcpConfigPath, ruleSuffix }) =>
+      agent.run({
       role: "planner",
       mode: "read_only",
       cwd: ctx.root,
       runDir: ctx.runDir,
       promptFile,
-      systemText: rules.text,
+      systemText: ruleSuffix ? `${rules.text}${ruleSuffix}`.trim() : rules.text,
       outputFile,
       ...(rc.model ? { model: rc.model } : {}),
       timeoutMs: (rc.timeout_s ?? DEFAULTS.role.timeout_s) * 1000,
       ...(ctx.signal ? { signal: ctx.signal } : {}),
       ...(ctx.workspace ? { members: ctx.members } : {}),
+      ...(mcpConfigPath ? { mcpConfigPath } : {}),
       ...(error ? { progressNote: "re-asked for a plan in the right format" } : {}),
       ...(session ? { session } : {}),
-    });
+      }),
+    );
     noteSession(ctx, "planner", "plan", res);
     await appendLog(ctx.runDir, {
       role: "planner",

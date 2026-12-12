@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { AgentResult } from "../agents/types.js";
 import { DEFAULTS } from "../config/schema.js";
+import { withHelper } from "../helper/wire.js";
 import { NAME } from "../constants.js";
 import { readablePromptFile } from "../agents/command.js";
 import { readMemberFiles, readVisibleFiles, type VisibleFiles } from "../agents/visible.js";
@@ -386,22 +387,26 @@ export async function reviewRound(ctx: StepContext, round: number, input: Review
     await writeFile(promptFile, text);
     await prepareOutput(outputFile);
     const started = new Date();
-    const res: AgentResult = await agent.run({
+    const run = ({ mcpConfigPath, ruleSuffix }: { mcpConfigPath?: string; ruleSuffix: string }): Promise<AgentResult> =>
+      agent.run({
       role: "reviewer",
       mode: "read_only",
       cwd: ctx.root,
       runDir: ctx.runDir,
       promptFile,
-      systemText: rules.text,
+      systemText: ruleSuffix ? `${rules.text}${ruleSuffix}`.trim() : rules.text,
       outputFile,
       ...(rc.model ? { model: rc.model } : {}),
       timeoutMs: (rc.timeout_s ?? DEFAULTS.role.timeout_s) * 1000,
       ...(ctx.signal ? { signal: ctx.signal } : {}),
       ...(ctx.workspace ? { members: ctx.members } : {}),
+      ...(mcpConfigPath ? { mcpConfigPath } : {}),
       ...(single ? { noTools: true as const } : {}),
       ...(notes.length ? { progressNote: notes.join("; ") } : {}),
       ...(s ? { session: s } : {}),
-    });
+      });
+    // a one-call reviewer has no tools to call a helper with, so none is started for it
+    const res: AgentResult = single ? await run({ ruleSuffix: "" }) : await withHelper(ctx, "reviewer", "review", run);
     if (s?.forkFrom) {
       // a reviewer that doesn't chain keeps nothing of the fork for its next call
       if (chains(ctx.config, "reviewer", agent)) recordSession(ctx.status, "reviewer", res);

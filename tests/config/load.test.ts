@@ -123,13 +123,8 @@ describe("config: helper", () => {
   });
   const helper = { endpoint: "http://localhost:11434/v1", model: "qwen" };
 
-  it("config: helper on reviewer is rejected", () => {
-    const r = configSchema.safeParse(base({ reviewer: { agent: "claude-code", helper } }));
-    expect(r.success).toBe(false);
-    expect(JSON.stringify(r.error!.issues)).toMatch(/only allowed on the implementer and escalation/);
-  });
 
-  it("config: helper on implementer and escalation is accepted; endpoint is required", () => {
+  it("config: helper on any role is accepted; endpoint is required", () => {
     const ok = configSchema.safeParse(base({ implementer: { agent: "claude-code", helper }, escalation: { agent: "claude-code", helper } }));
     expect(ok.success).toBe(true);
     const bad = configSchema.safeParse(base({ implementer: { agent: "claude-code", helper: { agent: "aider", model: "x" } } }));
