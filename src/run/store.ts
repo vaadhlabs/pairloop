@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { DIR } from "../constants.js";
 import { DEFAULTS } from "../config/schema.js";
 import { writeAtomic } from "../util/fs.js";
+import type { RunCost } from "../cost/summary.js";
 
 export type Step =
   | "plan" | "gate" | "build" | "test" | "review" | "fix" | "escalate" | "final_review" | "done";
@@ -64,6 +65,8 @@ export type Status = {
    * Tests that ran and failed before the change carry on without it and still gate.
    */
   allow_failing_tests?: true;
+  /** What the run cost, written when it ends. A run from before the cost line has none; its log still has the figures. */
+  cost?: RunCost;
   /** A workspace run applied member by member: the members whose patch is already in their repo's working tree. */
   applied?: string[];
 };

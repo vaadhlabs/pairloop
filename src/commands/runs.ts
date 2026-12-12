@@ -1,6 +1,7 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { DIR, NAME } from "../constants.js";
+import { runCost } from "../cost/summary.js";
 import { readStatus, runDirIn, type Status } from "../run/store.js";
 import { workspaceArg } from "../util/shell.js";
 import type { Workspace } from "../workspace/file.js";
@@ -37,7 +38,7 @@ type Listed = { name: string; status: Status | null; at: number };
 
 /**
  * The lines `pairloop runs` prints for the runs in a state folder (`.pairloop`, or a workspace's): newest first, one
- * per run with its id, state, age, whether it worked in a worktree and its prompt's first line. The last RECENT
+ * per run with its id, state, age, whether it worked in a worktree, its list-price cost (`-` when none was reported) and its prompt's first line. The last RECENT
  * unless `all`. A run folder without a status yet (one being made) is left out; one whose status.json is corrupt,
  * or has no string id or state, is listed as unreadable, in its place by the time in its folder's name.
  */
@@ -64,11 +65,14 @@ export async function runsText(state: string, opts: { all?: boolean; now?: numbe
   runs.sort((a, b) => b.at - a.at || (a.name < b.name ? 1 : -1));
   const now = opts.now ?? Date.now();
   const shown = opts.all ? runs : runs.slice(0, RECENT);
-  const lines = shown.map(({ name, status: s, at }) => {
+  const lines = await Promise.all(shown.map(async ({ name, status: s, at }) => {
     if (!s) return `${name}  unreadable status.json`;
-    const head = `${s.id}  ${s.state.padEnd(11)}  ${age(now - at).padStart(7)}  ${s.worktree !== undefined ? "worktree" : "in place"}  `;
+    // a running run's saved cost is from an earlier stop; its log is current
+    const list = (await runCost(runDirIn(state, name), s.state === "running" ? undefined : s.cost).catch(() => null))?.listUsd;
+    const cost = typeof list === "number" ? `$${list.toFixed(2)}` : "-";
+    const head = `${s.id}  ${s.state.padEnd(11)}  ${age(now - at).padStart(7)}  ${s.worktree !== undefined ? "worktree" : "in place"}  ${cost.padStart(7)}  `;
     return head + firstLine(typeof s.prompt === "string" ? s.prompt : "", Math.max(10, WIDTH - head.length));
-  });
+  }));
   const rest = runs.length - shown.length;
   if (rest > 0) lines.push(`${rest} older run${rest === 1 ? "" : "s"}: ${NAME} runs --all${workspaceArg(opts.workspace)}`);
   return lines;

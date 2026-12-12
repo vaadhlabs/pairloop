@@ -23,6 +23,7 @@ import { stuckSignals } from "../steps/stuck.js";
 import { combineTests, runTests, type TestResult } from "../steps/tests.js";
 import { baselineFailure, baselineTimedOut, environmentFailure, runBaseline, stillUntestable, testCounts, testOutcome, testsFailedBeforeNotes } from "../steps/baseline.js";
 import { loadPlan, readReview, readReviewIfAny, testResult } from "./files.js";
+import { readRunLog, summarizeCost } from "../cost/summary.js";
 import { bestRoundMessage, filesChangedText, nextLines, patchFiles, stoppedAtBaseline, summaryLines, workspaceLines, worktreeLines, writeResultPatches } from "./finish.js";
 import { Aborted, assertMembersUnmoved, headState, readOnly, requireGreenTests, Stop, unverifiedOf, verifyOrRestore, type TreeOpts } from "./guard.js";
 import { createRunTree, keepRunTree, keptTreesWarning, removeRunTree } from "../worktree/tree.js";
@@ -468,6 +469,7 @@ async function end(run: Run, state: Status["state"], exitCode: LoopResult["exitC
   status.state = state;
   if (reason) status.reason = reason;
   else delete status.reason;
+  status.cost = summarizeCost(await readRunLog(run.dir));
   await save(run);
   // a worktree run lists its files, then says what to do next, after where its work is, when it hands the work back
   const files = run.worktree ? [] : await filesLines(run);

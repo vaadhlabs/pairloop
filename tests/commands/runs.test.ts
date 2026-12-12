@@ -9,15 +9,16 @@ afterEach(() => rm(state, { recursive: true, force: true }));
 
 const NOW = Date.parse("2026-12-11T12:00:00Z");
 
-async function run(id: string, o: { state?: string; minutesAgo: number; prompt: string; worktree?: boolean }) {
+async function run(id: string, o: { state?: string; minutesAgo: number; prompt: string; worktree?: boolean; cost?: object; log?: string[] }) {
   const dir = join(state, "runs", id);
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, "prompt.md"), o.prompt);
   const started = new Date(NOW - o.minutesAgo * 60_000).toISOString();
   await writeFile(
     join(dir, "status.json"),
-    JSON.stringify({ id, prompt: o.prompt, state: o.state ?? "accepted", step: "done", started_at: started, updated_at: started, ...(o.worktree ? { worktree: `/p/wt/${id}` } : {}) }),
+    JSON.stringify({ id, prompt: o.prompt, state: o.state ?? "accepted", step: "done", started_at: started, updated_at: started, ...(o.worktree ? { worktree: `/p/wt/${id}` } : {}), ...(o.cost ? { cost: o.cost } : {}) }),
   );
+  if (o.log) await writeFile(join(dir, "log.jsonl"), o.log.join("\n") + "\n");
 }
 
 describe("runs", () => {
@@ -30,9 +31,9 @@ describe("runs", () => {
     await mkdir(join(state, "runs", "20261211-115959-dddd"), { recursive: true });
     const lines = await runsText(state, { now: NOW });
     expect(lines).toEqual([
-      `20261211-115930-bbbb  running      30s ago  worktree  ${"x".repeat(45)}…`,
-      "20261211-090000-aaaa  stopped       3h ago  in place  add a health check endpoint",
-      "20261209-120000-cccc  applied       2d ago  worktree  fix the login form",
+      `20261211-115930-bbbb  running      30s ago  worktree        -  ${"x".repeat(36)}…`,
+      "20261211-090000-aaaa  stopped       3h ago  in place        -  add a health check endpoint",
+      "20261209-120000-cccc  applied       2d ago  worktree        -  fix the login form",
     ]);
     for (const l of lines) expect(l.length).toBeLessThanOrEqual(100);
   });
@@ -68,9 +69,21 @@ describe("runs", () => {
     const wrongTypes = await bad(idAt(120, "dddd"), JSON.stringify({ id: 7, state: ["x"], prompt: 3 }));
     expect(await runsText(state, { now: NOW })).toEqual([
       `${corrupt}  unreadable status.json`,
-      `${good}  accepted      1h ago  in place  good one`,
+      `${good}  accepted      1h ago  in place        -  good one`,
       `${noId}  unreadable status.json`,
       `${wrongTypes}  unreadable status.json`,
+    ]);
+  });
+
+  it("runs: a cost column from status.cost, falling back to the log for a run that has none", async () => {
+    state = await mkdtemp(join(tmpdir(), "pairloop-runs-"));
+    const cost = { listUsd: 1.5, cashUsd: 0.5, byRole: { planner: 1.5 }, unpriced: [], calls: 1 };
+    await run("20261211-110000-aaaa", { minutesAgo: 60, prompt: "recorded", cost });
+    const old = JSON.stringify({ role: "reviewer", agent: "claude-code", step: "review", started: "t", ended: "t", exit: 0, cost_usd: 0.7 });
+    await run("20261211-111000-bbbb", { minutesAgo: 50, prompt: "old log", log: [old, "{torn"] });
+    expect(await runsText(state, { now: NOW })).toEqual([
+      "20261211-111000-bbbb  accepted     50m ago  in place    $0.70  old log",
+      "20261211-110000-aaaa  accepted      1h ago  in place    $1.50  recorded",
     ]);
   });
 

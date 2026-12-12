@@ -15,7 +15,8 @@ import { openTerminal, type TerminalOpener } from "./terminal.js";
 import { RULE_NAMES, STARTER_RULES } from "../rules/templates.js";
 import { LevelRefused, readLevel, workspaceLevels, writeLevelRule, type Level } from "../rules/levels.js";
 import { addQueued, headline, listQueued, queueLabel, removeQueued } from "../queue/store.js";
-import { LockError, lockHeld, readStatus, RUN_ID, type Status } from "../run/store.js";
+import { summarizeCost, type RunCost } from "../cost/summary.js";
+import { LockError, lockHeld, readStatus, RUN_ID, type LogEntry, type Status } from "../run/store.js";
 import { currentBranch, diffStatSince, hasRef, isClean } from "../git/git.js";
 import { writeAtomic } from "../util/fs.js";
 import type { Workspace } from "../workspace/file.js";
@@ -179,7 +180,9 @@ type RunSummary = {
   verdict: string | null;
   started_at: string;
   duration_s: number | null;
+  /** List price of the run's calls; cash_usd is what they cost in cash. */
   cost_usd: number | null;
+  cash_usd: number | null;
   /** The run's worktree path, or null for a run in the project's own tree. */
   worktree: string | null;
   /** A workspace run's member names, in folder order; a single-repo run has none. */
@@ -208,24 +211,24 @@ async function readLogTail(file: string): Promise<string> {
   }
 }
 
-/** Seconds from the run's start to its last finished step (or its last update when nothing was logged); cost is the sum of known step costs. */
-async function runTiming(dir: string, startedAt: string, updatedAt: string): Promise<{ duration_s: number | null; cost_usd: number | null }> {
+/** Seconds from the run's start to its last finished step (or its last update when nothing was logged); cost is the one the run recorded when it ended, else what its log adds up to. */
+async function runTiming(dir: string, startedAt: string, updatedAt: string, recorded?: RunCost): Promise<{ duration_s: number | null; cost_usd: number | null; cash_usd: number | null }> {
   let lastEnd: number | null = null;
-  let cost: number | null = null;
+  const entries: LogEntry[] = [];
   let text = "";
   try {
     text = await readLogTail(join(dir, "log.jsonl"));
   } catch (e) {
     // a log that can't be read leaves the run listed with no timing; a missing one just has nothing logged yet
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") return { duration_s: null, cost_usd: null };
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") return { duration_s: null, cost_usd: null, cash_usd: null };
   }
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     try {
-      const e = JSON.parse(line) as { ended?: unknown; cost_usd?: unknown };
+      const e = JSON.parse(line) as LogEntry;
+      entries.push(e);
       const t = typeof e.ended === "string" ? Date.parse(e.ended) : NaN;
       if (!Number.isNaN(t) && (lastEnd === null || t > lastEnd)) lastEnd = t;
-      if (typeof e.cost_usd === "number" && Number.isFinite(e.cost_usd)) cost = (cost ?? 0) + e.cost_usd;
     } catch {
       /* a torn log line counts for nothing */
     }
@@ -233,7 +236,8 @@ async function runTiming(dir: string, startedAt: string, updatedAt: string): Pro
   const start = Date.parse(startedAt);
   const end = lastEnd ?? Date.parse(updatedAt);
   const duration_s = Number.isNaN(start) || Number.isNaN(end) ? null : Math.max(0, Math.round((end - start) / 1000));
-  return { duration_s, cost_usd: cost };
+  const c = recorded ?? summarizeCost(entries);
+  return { duration_s, cost_usd: c.listUsd, cash_usd: c.cashUsd };
 }
 
 async function runList(state: string): Promise<RunSummary[]> {
@@ -251,7 +255,7 @@ async function runList(state: string): Promise<RunSummary[]> {
       const s = await readStatus(dir);
       out.push({
         id, state: s.state, round: s.round, verdict: s.verdicts.at(-1) ?? null, started_at: s.started_at, worktree: s.worktree ?? null,
-        ...(s.members ? { members: s.members.map((m) => m.name) } : {}), ...(await runTiming(dir, s.started_at, s.updated_at)),
+        ...(s.members ? { members: s.members.map((m) => m.name) } : {}), ...(await runTiming(dir, s.started_at, s.updated_at, s.state === "running" ? undefined : s.cost)),
       });
     } catch {
       /* a run directory without a readable status is not listed */

@@ -757,7 +757,7 @@ export function runRow(r) {
     started: Number.isNaN(at.getTime()) ? "—" : at.toLocaleString(),
     duration: formatDuration(r.duration_s),
     rounds: String(r.round),
-    cost: formatCost(r.cost_usd),
+    cost: formatCost(r.cost_usd) + (typeof r.cash_usd === "number" ? ` (${formatCost(r.cash_usd)} cash)` : ""),
   };
 }
 

@@ -1,6 +1,7 @@
-import { readFile, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
-import { DEFAULTS, ROLES } from "../config/schema.js";
+import { costLine, readRunLog, summarizeCost } from "../cost/summary.js";
+import { DEFAULTS } from "../config/schema.js";
 import { NAME } from "../constants.js";
 import { diffStatSince, hasRef } from "../git/git.js";
 import { labelRefs, patchMembers, type RunMember } from "../run/members.js";
@@ -55,23 +56,7 @@ export function bestRoundMessage(s: Status): string | null {
   return `Round ${best.r.label} passed more tests; ${NAME} restore ${s.id} ${best.r.label}${workspaceArg(s.workspace)} brings it back.`;
 }
 
-async function readLog(runDir: string): Promise<LogEntry[]> {
-  let text: string;
-  try {
-    text = await readFile(join(runDir, "log.jsonl"), "utf8");
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw e;
-  }
-  return text
-    .split("\n")
-    .filter((l) => l.trim())
-    .map((l) => JSON.parse(l) as LogEntry);
-}
-
-const AGENT_ROLES = new Set<string>(ROLES);
-
-/** End-of-run lines: outcome, verdicts, open findings, time per step and the costs agents reported. */
+/** End-of-run lines: outcome, verdicts, open findings, time per step and the cost line. */
 export async function summaryLines(runDir: string, s: Status, last: Review | null): Promise<string[]> {
   const lines = [`Run ${s.id} ${s.state}${s.reason ? `: ${s.reason}` : ""}`];
   if (s.verdicts.length) lines.push(`Verdicts: ${s.verdicts.join(", ")}`);
@@ -83,7 +68,7 @@ export async function summaryLines(runDir: string, s: Status, last: Review | nul
     lines.push(`${n} finding${n === 1 ? "" : "s"} could not be verified: ${unverified.map((f) => `${f.id} ${f.title}`).join("; ")}`);
   }
 
-  const entries = await readLog(runDir);
+  const entries = await readRunLog(runDir);
   const ms = new Map<string, number>();
   // helper calls run inside an agent's own entry, so counting them per step would double the wall time
   for (const e of entries.filter((x) => x.role !== "helper")) ms.set(e.step, (ms.get(e.step) ?? 0) + (Date.parse(e.ended) - Date.parse(e.started)));
@@ -95,14 +80,7 @@ export async function summaryLines(runDir: string, s: Status, last: Review | nul
     lines.push(`Helper calls: ${helper.length}, ${took(t)}`);
   }
 
-  const calls = entries.filter((e) => AGENT_ROLES.has(e.role));
-  const priced = calls.filter((e) => typeof e.cost_usd === "number");
-  const total = priced.reduce((sum, e) => sum + (e.cost_usd as number), 0);
-  lines.push(
-    priced.length
-      ? `Known cost: $${total.toFixed(2)} (${priced.length} of ${calls.length} agent calls reported a cost)`
-      : "Known cost: none reported",
-  );
+  lines.push(costLine(summarizeCost(entries)));
   return lines;
 }
 

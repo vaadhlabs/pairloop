@@ -772,6 +772,7 @@ describe("single repo", () => {
       const status = JSON.parse(norm(await readFile(join(dir, "status.json"), "utf8"))) as Record<string, unknown>;
       delete status.started_at;
       delete status.updated_at;
+      delete status.cost; // the golden predates the cost line; summary.test covers it
       const out: Record<string, unknown> = {
         status,
         review1: norm(await readFile(join(dir, "review-prompt-1.md"), "utf8")),

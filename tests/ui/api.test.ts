@@ -254,13 +254,13 @@ describe("ui api", () => {
     expect((await api("GET", "/api/runs/..%2F..%2Fconfig")).status).toBe(404);
     expect((await api("GET", "/api/runs/nope")).status).toBe(404);
     const list = await api("GET", "/api/state");
-    expect(list.json.runs).toEqual([{ id, state: "stopped", round: 1, verdict: "fix", started_at: "t", duration_s: null, cost_usd: null, worktree: null }]);
+    expect(list.json.runs).toEqual([{ id, state: "stopped", round: 1, verdict: "fix", started_at: "t", duration_s: null, cost_usd: null, cash_usd: null, worktree: null }]);
   });
 
   it("ui: runs list includes started_at, duration seconds, rounds and known cost", async () => {
     const a = await createRun(repo.root, "p", "20260101-000000-aaaa");
     await writeStatus(a.dir, status(a.id, { round: 3, started_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:09:00.000Z" }));
-    const entry = (ended: string, cost?: number | null) => JSON.stringify({ role: "builder", agent: "x", step: "build", started: "2026-01-01T00:00:00.000Z", ended, exit: 0, cost_usd: cost });
+    const entry = (ended: string, cost?: number | null) => JSON.stringify({ role: "implementer", agent: "x", step: "build", started: "2026-01-01T00:00:00.000Z", ended, exit: 0, cost_usd: cost });
     await writeFile(join(a.dir, "log.jsonl"), [entry("2026-01-01T00:01:00.000Z", 0.25), entry("2026-01-01T00:01:12.000Z", null), "{torn", entry("2026-01-01T00:01:05.000Z", 0.17)].join("\n") + "\n");
     const b = await createRun(repo.root, "p", "20260102-000000-bbbb");
     await writeStatus(b.dir, status(b.id, { started_at: "2026-01-02T00:00:00.000Z", updated_at: "2026-01-02T00:00:30.000Z" }));
@@ -273,7 +273,7 @@ describe("ui api", () => {
   it("ui: runs list reads at most the last 1 MB of a log", async () => {
     const a = await createRun(repo.root, "p", "20260101-000000-aaaa");
     await writeStatus(a.dir, status(a.id, { started_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:09:00.000Z" }));
-    const entry = (ended: string, cost: number) => JSON.stringify({ role: "builder", agent: "x", step: "build", started: "2026-01-01T00:00:00.000Z", ended, exit: 0, cost_usd: cost });
+    const entry = (ended: string, cost: number) => JSON.stringify({ role: "implementer", agent: "x", step: "build", started: "2026-01-01T00:00:00.000Z", ended, exit: 0, cost_usd: cost });
     const filler = entry("2026-01-01T00:00:10.000Z", 1);
     const lines: string[] = [entry("2026-01-01T00:05:00.000Z", 1e6)];
     for (let n = 0; n * (filler.length + 1) < 1024 * 1024 + 100; n++) lines.push(filler);

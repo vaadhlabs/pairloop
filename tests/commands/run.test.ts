@@ -43,7 +43,7 @@ describe("run", () => {
     expect(text).toMatch(/\[plan\]/);
     expect(text).toMatch(/\[build\]/);
     expect(text).toMatch(/accepted/);
-    expect(text).toMatch(/Known cost/);
+    expect(text).toMatch(/^Cost: /m);
     expect(text).toMatch(/Files changed:\n[^\n]*out\.txt/);
     // the file list comes before the next step, which is the last thing printed
     expect(text).toMatch(/Files changed:\n[^\n]*out\.txt[^\n]*\n[^\n]*1 file changed[^\n]*\nReview the changes with git status and git diff, then commit when you're happy\.$/);

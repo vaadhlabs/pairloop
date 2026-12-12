@@ -27,6 +27,22 @@ describe("finish", () => {
     expect(lines).toContain("Helper calls: 2, 30.0s");
   });
 
+  it("finish: the summary ends with the cost line", async () => {
+    dir = await mkdtemp(join(tmpdir(), "pairloop-finish-"));
+    const call = (role: string, agent: string, extra: object) => JSON.stringify({ role, agent, step: "build", exit: 0, started: "2026-01-01T00:00:00.000Z", ended: "2026-01-01T00:00:10.000Z", ...extra });
+    await writeFile(
+      join(dir, "log.jsonl"),
+      [
+        call("planner", "claude-code", { cost_usd: 0.6, cash_usd: 0, priced: "tool" }),
+        call("reviewer", "claude-code", { cost_usd: 0.63, cash_usd: 0.4, priced: "table" }),
+        call("implementer", "cursor-agent", { cost_usd: null, cash_usd: null, priced: "unpriced" }),
+      ].join("\n") + "\n",
+    );
+    const lines = await summaryLines(dir, { id: "r1", state: "accepted", verdicts: [] } as unknown as Status, null);
+    expect(lines.at(-1)).toBe("Cost: $1.23 list price, $0.40 cash (planner $0.60, reviewer $0.63); not priced: implementer (cursor-agent)");
+    expect(lines.join("\n")).not.toContain("Known cost");
+  });
+
   it("finish: the next step for each way a run ends", () => {
     const st = (o: Partial<Status>) => ({ id: "r1", state: "accepted", verdicts: [], ...o }) as unknown as Status;
     expect(nextLines(st({}))).toEqual(["Review the changes with git status and git diff, then commit when you're happy."]);

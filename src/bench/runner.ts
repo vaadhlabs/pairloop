@@ -2,9 +2,9 @@ import { cp, copyFile, mkdir, readdir } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 import { DIR } from "../constants.js";
 import { runLoop, type LoopOptions } from "../loop/orchestrator.js";
+import { readRunLog, summarizeCost } from "../cost/summary.js";
 import { RUN_ID } from "../run/store.js";
 import { runShell } from "../steps/tests.js";
-import { readOptional } from "../util/fs.js";
 import type { BenchTask } from "./tasks.js";
 import { withWorktree } from "./worktree.js";
 
@@ -28,22 +28,10 @@ let counter = 0;
 /** True for a config or task name that could escape the bench folder. */
 export const badName = (v: string): boolean => /[\\/]/.test(v) || v.includes("..");
 
-/** From a run's log.jsonl: total of cost_usd (null when no entry reports one) and how many entries came from the helper. */
+/** From a run's log.jsonl: its list price (null when no entry reports one) and how many entries came from the helper. */
 async function runLogStats(runDir: string): Promise<{ cost: number | null; helperCalls: number }> {
-  const text = await readOptional(join(runDir, "log.jsonl"));
-  let cost: number | null = null;
-  let helperCalls = 0;
-  for (const line of (text ?? "").split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const e = JSON.parse(line) as { cost_usd?: unknown; role?: unknown };
-      if (e.role === "helper") helperCalls++;
-      if (typeof e.cost_usd === "number" && Number.isFinite(e.cost_usd)) cost = (cost ?? 0) + e.cost_usd;
-    } catch {
-      // a torn line costs nothing
-    }
-  }
-  return { cost, helperCalls };
+  const entries = await readRunLog(runDir);
+  return { cost: summarizeCost(entries).listUsd, helperCalls: entries.filter((e) => e.role === "helper").length };
 }
 
 /**
