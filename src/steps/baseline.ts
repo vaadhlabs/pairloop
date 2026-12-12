@@ -1,10 +1,11 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { NAME } from "../constants.js";
-import type { TestCounts } from "../run/store.js";
+import type { Status, TestCounts } from "../run/store.js";
 import { shownPath } from "../util/shell.js";
 import { took } from "../util/time.js";
 import { writeFile } from "node:fs/promises";
+import { testsCouldNotRun } from "./environment.js";
 import { failureCause } from "./output.js";
 import type { StepContext } from "./plan.js";
 import { renderRound, type Finding, type Review } from "./review.js";
@@ -17,7 +18,10 @@ export const testsFailed = (t: Pick<TestCounts, "ran" | "exitCode" | "timedOut">
 export function testCounts(t: TestResult): TestCounts {
   return {
     ran: t.ran, exitCode: t.exitCode, passed: t.passed, failed: t.failed, timedOut: t.timedOut,
-    ...(t.members ? { members: t.members.map(({ outputTail: _tail, ...counts }) => counts) } : {}),
+    ...(!t.members && t.environment ? { environment: true as const } : {}),
+    ...(t.members
+      ? { members: t.members.map(({ outputTail: _tail, environment, ...counts }) => ({ ...counts, ...(environment ? { environment: true as const } : {}) })) }
+      : {}),
   };
 }
 
@@ -47,37 +51,11 @@ export function testOutcome(t: TestResult, ms: number, runDir: string, round: nu
 /** Output that says a program or a package isn't there: a shell's "not found", or a JS project without its installs. */
 const MISSING = /command not found|: not found\s*$|node_modules missing|Cannot find module|ERR_MODULE_NOT_FOUND|is not recognized as an internal or external command/im;
 
-/**
- * Output that says the tests couldn't run at all, whatever the code does: a missing program (`sh: vitest: command not
- * found`, `spawn vitest ENOENT`), a missing package (`node_modules missing`, Python's `No module named`), or no test
- * script. A bare `ENOENT` from a test reading a file is left out on purpose: that is the code's business, and may be
- * what the prompt is about.
- */
-const ENVIRONMENT: readonly RegExp[] = [
-  /^[^\n]*\b(?:sh|bash|zsh|dash|ksh)(?:\.exe)?:[^\n]*\bnot found\b/im,
-  /is not recognized as an internal or external command/i,
-  /^env: [^\n]*No such file or directory/m,
-  /\bspawn(?:Sync)?\b[^\n]*\bENOENT\b/,
-  /^npm (?:ERR!|error) (?:code ENOENT|enoent)\b/m,
-  /node_modules missing/,
-  /\bNo module named\b/,
-  /\bModuleNotFoundError\b/,
-  /\bMissing script:/i,
-  /\bERR_PNPM_NO_SCRIPT\b/,
-  /^error Command "[^"]+" not found\.?$/m,
-  /Couldn't find a script named/,
-];
+export { testsCouldNotRun } from "./environment.js";
 
-/**
- * `Cannot find module 'x'` (or `Cannot find package`, as ERR_MODULE_NOT_FOUND words it) naming a package or a path into
- * node_modules. A relative or absolute path of the project's own is a test failure: the prompt may be to write it.
- */
-const packageMissing = (output: string): boolean =>
-  [...output.matchAll(/Cannot find (?:module|package) ['"`]([^'"`]+)['"`]/g)].some(
-    ([, spec]) => !/^(?:\.|\/|\\|file:|[A-Za-z]:[\\/])/.test(spec!) || /[\\/]node_modules[\\/]/.test(spec!),
-  );
-
-const environmentOutput = (output: string): boolean => ENVIRONMENT.some((re) => re.test(output)) || packageMissing(output);
+/** A result's own say on whether it couldn't run (judged on its whole output when it ran); else its tail is judged. */
+const couldNotRun = (x: { environment?: boolean; outputTail: string; exitCode: number | null }): boolean =>
+  typeof x.environment === "boolean" ? x.environment : testsCouldNotRun(x.outputTail, { exitCode: x.exitCode });
 
 /**
  * Tests that failed because they couldn't run (a missing program, package or test script) rather than because a test
@@ -86,8 +64,43 @@ const environmentOutput = (output: string): boolean => ENVIRONMENT.some((re) => 
  */
 export function environmentFailure(t: TestResult): boolean {
   if (!testsFailed(t)) return false;
-  if (t.members) return t.members.some((m) => testsFailed({ ran: true, ...m }) && environmentOutput(m.outputTail));
-  return environmentOutput(t.outputTail);
+  if (t.members) return t.members.some((m) => testsFailed({ ran: true, ...m }) && couldNotRun(m));
+  return couldNotRun(t);
+}
+
+/** The tests timed out before any change (any member, in a workspace run): a watch mode or a hang, never a result. */
+export const baselineTimedOut = (t: Pick<TestCounts, "ran" | "timedOut">): boolean => t.ran && t.timedOut;
+
+/**
+ * The line that ends a run whose tests didn't finish before any change: how long they had, the likely cause, and the
+ * two settings that fix it. A workspace run names the members that timed out.
+ */
+export function timeoutLine(t: TestCounts, timeoutS: number): string {
+  const late = (t.members ?? []).filter((m) => m.timedOut).map((m) => m.name);
+  const names = late.length > 1 ? `${late.slice(0, -1).join(", ")} and ${late.at(-1)}` : late.join("");
+  const fix = late.length ? `${late.length > 1 ? "their" : `${names}'s`} test command` : "tests.command";
+  return `Your tests${late.length ? ` in ${names}` : ""} didn't finish within ${timeoutS}s before any change (a watch mode or a hang?). Fix ${fix} (for example add --run, or CI=1), or raise tests.timeout_s.`;
+}
+
+/**
+ * With --allow-failing-tests, the parts of this round's tests that don't gate it: a workspace member (by name), or the
+ * single repo (`""`), whose tests couldn't run before the change and still can't. Once they run (say after an
+ * install), they gate like any other tests; a member that ran before the change always gates.
+ */
+export function stillUntestable(status: Status, tests: TestCounts | undefined): Set<string> {
+  const out = new Set<string>();
+  const base = status.baseline;
+  if (!status.allow_failing_tests || !status.baseline_environment || !base || !tests?.ran) return out;
+  const stuck = (x: { exitCode: number | null; timedOut: boolean; environment?: true }) => testsFailed({ ran: true, ...x }) && x.environment === true;
+  if (!base.members) {
+    if (!tests.members && stuck(base) && stuck(tests)) out.add("");
+    return out;
+  }
+  for (const m of tests.members ?? []) {
+    const before = base.members.find((b) => b.name === m.name);
+    if (before && stuck(before) && stuck(m)) out.add(m.name);
+  }
+  return out;
 }
 
 /** The install command each JS lockfile goes with, in the order they are looked for. */
@@ -102,6 +115,19 @@ export function installHint(output: string, dir: string): string | null {
   if (!MISSING.test(output)) return null;
   const hit = LOCKFILES.find(([file]) => existsSync(join(dir, file)));
   return hit ? `Install dependencies: ${hit[1]}` : null;
+}
+
+/** A lockfile's install that never changes the lockfile, for worktree.setup. */
+const FROZEN: Record<string, string> = { "pnpm-lock.yaml": "pnpm install --frozen-lockfile", "yarn.lock": "yarn install --frozen-lockfile", "package-lock.json": "npm ci" };
+
+/**
+ * In a run's own worktree, installing by hand is no help: the worktree is new each run. When the output says something
+ * isn't installed, the hint is the setting that installs it (or links it) in every worktree.
+ */
+export function worktreeHint(output: string, dir: string): string | null {
+  if (!MISSING.test(output)) return null;
+  const hit = LOCKFILES.find(([file]) => existsSync(join(dir, file)));
+  return `the worktree has no dependencies installed: set worktree.setup (e.g. ${FROZEN[hit?.[0] ?? "pnpm-lock.yaml"]}) or worktree.link`;
 }
 
 /** `failed (exit 1) in 0.7s`, or a workspace run's `failed in 3.1s: api (exit 1)`. */
@@ -128,46 +154,51 @@ export async function runBaseline(ctx: StepContext): Promise<TestResult | null> 
   return t;
 }
 
-/** What to tell the person when the tests fail before any change: why, what that means, and what to do. */
+/**
+ * What to tell the person when the tests can't run before any change: why, and what that means, with an install hint
+ * when the output says something isn't installed (in a worktree run, the worktree setting that installs it). The run's
+ * last line says what to do next.
+ */
 export function baselineFailure(ctx: StepContext, t: TestResult): string[] {
   const cause = (command: string, r: { exitCode: number | null; timedOut: boolean; outputTail: string }) =>
     failureCause({
       ok: false, exitCode: r.exitCode, timedOut: r.timedOut, stdout: "", stderr: r.outputTail, durationMs: 0,
       error: r.timedOut ? `\`${command}\` timed out` : `\`${command}\` exited with code ${r.exitCode ?? "none"}`,
     });
+  const inTree = ctx.status.worktree !== undefined;
+  const hintFor = (output: string, dir: string) => (inTree ? worktreeHint(output, dir) : installHint(output, dir));
   const lines: string[] = [];
   const hints = new Set<string>();
   if (t.members) {
     for (const m of t.members.filter((x) => testsFailed({ ran: true, ...x }))) {
       lines.push(`${m.name}: ${cause(m.command, m)}`);
       const tree = ctx.members.find((x) => x.name === m.name)?.tree;
-      const hint = tree ? installHint(m.outputTail, tree) : null;
+      const hint = tree ? hintFor(m.outputTail, tree) : null;
       if (hint) hints.add(`${hint} (in ${m.name})`);
     }
   } else {
     lines.push(cause(ctx.config.tests.command ?? "", t));
-    const hint = installHint(t.outputTail, ctx.root);
+    const hint = hintFor(t.outputTail, ctx.root);
     if (hint) hints.add(hint);
   }
-  return [
-    ...lines,
-    `Your tests fail before any change, so ${NAME} can't tell whether its change works.`,
-    "Fix that first (for example install dependencies), or narrow tests.command to the part you're changing, or run with --allow-failing-tests.",
-    ...hints,
-  ];
+  return [...lines, `Your tests fail before any change, so ${NAME} can't tell whether its change works.`, ...hints];
 }
 
 /**
- * With tests that couldn't run before the change (--allow-failing-tests), a must-fix whose check is the test command
- * can't show the change broke anything, and an implementer can't fix the environment: each one becomes a note for the person instead of
- * starting a fix round. Rewrites the round's files when it moves any. Returns the review and the findings it moved.
+ * With tests that couldn't run before the change and still can't (--allow-failing-tests; `untestable` from
+ * stillUntestable), a must-fix whose check is such a test command can't show the change broke anything, and an
+ * implementer can't fix the environment: each one becomes a note for the person instead of starting a fix round.
+ * A test command that runs now settles its must-fixes as usual. Rewrites the round's files when it moves any. Returns
+ * the review and the findings it moved.
  */
-export async function testsFailedBeforeNotes(ctx: StepContext, review: Review, round: number): Promise<{ review: Review; moved: Finding[] }> {
-  const base = ctx.status.baseline;
-  // tests that ran and failed before the change are the implementer's to fix: they still gate, so they stay findings
-  if (!base || !testsFailed(base) || !ctx.status.baseline_environment) return { review, moved: [] };
+export async function testsFailedBeforeNotes(ctx: StepContext, review: Review, round: number, untestable: ReadonlySet<string>): Promise<{ review: Review; moved: Finding[] }> {
+  if (!untestable.size) return { review, moved: [] };
   const ws = ctx.workspace;
-  const commands = new Set(ws ? ctx.members.flatMap((m) => (ws.tests[m.name] ? [ws.tests[m.name]!, `${m.name}: ${ws.tests[m.name]}`] : [])) : [ctx.config.tests.command ?? ""]);
+  const commands = new Set(
+    ws
+      ? ctx.members.flatMap((m) => (untestable.has(m.name) && ws.tests[m.name] ? [ws.tests[m.name]!, `${m.name}: ${ws.tests[m.name]}`] : []))
+      : [ctx.config.tests.command ?? ""],
+  );
   commands.delete("");
   const moved = review.findings.filter((f) => f.severity === "must_fix" && commands.has((f.check ?? "").trim()));
   if (!moved.length) return { review, moved };

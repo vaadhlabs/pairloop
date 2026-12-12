@@ -7,23 +7,23 @@ import type { Agent, AgentResult } from "../agents/types.js";
 import { loadConfigWithWarnings, loadWorkspaceConfigWithWarnings, memberTests } from "../config/load.js";
 import { ROLES, type Config, type RoleName } from "../config/schema.js";
 import { DIR, NAME } from "../constants.js";
-import { assertTopLevel, headCommit, isRepo, listChanges, snapshot, snapshotRef, sweepTempIndexes, uncommittedChanges } from "../git/git.js";
+import { assertTopLevel, deleteRunRefs, headCommit, isRepo, listChanges, snapshot, snapshotRef, sweepTempIndexes, uncommittedChanges } from "../git/git.js";
 import { inspectLevel } from "../rules/load.js";
 import { personalRulesDir } from "../rules/personal.js";
 import { clearActiveRun, setActiveRun, updateActiveStatus } from "../run/active.js";
 import { RunRefused } from "../run/refused.js";
 import { diffMembers, labelRefs, restoreMembers, runMembers, snapshotMembers, strayEntries, type RunMember } from "../run/members.js";
 import { RUN_ID, acquireLock, acquireLockIn, createRun, lockFile, lockFileIn, newRunId, newRunMarks, readStatus, runDirIn, writeStatus, type RoundRecord, type Status, type Step } from "../run/store.js";
-import { startWorkspaceRun, treeGoneMessage, unusedRunId } from "../run/workspace-run.js";
+import { removeMemberTrees, startWorkspaceRun, treeGoneMessage, unusedRunId } from "../run/workspace-run.js";
 import { runBuild, runEscalation, runFix } from "../steps/build.js";
 import { PlanError, runPlanner, type Plan, type StepContext } from "../steps/plan.js";
 import { noteText, ReviewError, runReviewer, type Review } from "../steps/review.js";
 import { AgentFailure, agentFailure, failureCause } from "../steps/output.js";
 import { stuckSignals } from "../steps/stuck.js";
-import { runTests } from "../steps/tests.js";
-import { baselineFailure, environmentFailure, runBaseline, testCounts, testOutcome, testsFailedBeforeNotes } from "../steps/baseline.js";
+import { combineTests, runTests, type TestResult } from "../steps/tests.js";
+import { baselineFailure, baselineTimedOut, environmentFailure, runBaseline, stillUntestable, testCounts, testOutcome, testsFailedBeforeNotes } from "../steps/baseline.js";
 import { loadPlan, readReview, readReviewIfAny, testResult } from "./files.js";
-import { bestRoundMessage, filesChangedText, nextLines, patchFiles, summaryLines, workspaceLines, worktreeLines, writeResultPatches } from "./finish.js";
+import { bestRoundMessage, filesChangedText, nextLines, patchFiles, stoppedAtBaseline, summaryLines, workspaceLines, worktreeLines, writeResultPatches } from "./finish.js";
 import { Aborted, assertMembersUnmoved, headState, readOnly, requireGreenTests, Stop, unverifiedOf, verifyOrRestore, type TreeOpts } from "./guard.js";
 import { createRunTree, keepRunTree, keptTreesWarning, removeRunTree } from "../worktree/tree.js";
 import type { Workspace } from "../workspace/file.js";
@@ -263,7 +263,7 @@ async function runInWorkspace(
     return await drive(run);
   } finally {
     clearActiveRun(id);
-    if (run) await handBack(run);
+    if (run) await handBack(run, ws);
     await release();
   }
 }
@@ -325,7 +325,7 @@ export async function resumeLoop(root: string, runId: string, opts: LoopOptions 
     return await drive(run);
   } finally {
     clearActiveRun(runId);
-    if (run?.worktree) await handBack(run);
+    if (run?.worktree) await handBack(run, ws);
     await release();
   }
 }
@@ -343,7 +343,7 @@ async function warnKeptTrees(root: string, config: Config, log: LoopOptions["log
  * changed instead. Never throws, so the run's own result or error is what the caller sees; a patch that couldn't
  * be written is removed rather than left stale.
  */
-async function handBack(run: Run): Promise<void> {
+async function handBack(run: Run, ws?: Workspace): Promise<void> {
   const say = (line: string) => {
     try {
       run.log(line);
@@ -351,9 +351,25 @@ async function handBack(run: Run): Promise<void> {
       /* nowhere to report it */
     }
   };
+  if (stoppedAtBaseline(run.status)) {
+    // stopped before any change: the worktrees hold nothing, so they go, with their snapshot refs
+    const id = run.status.id;
+    let removed = true;
+    if (ws) await removeMemberTrees(ws, id, run.members, say);
+    else {
+      removed = await removeRunTree(run.project, id).then(
+        () => true,
+        (e: Error) => (say(`[worktree] could not remove ${run.root}: ${e.message}`), false),
+      );
+      await deleteRunRefs(run.project, id).catch(() => {});
+    }
+    if (removed) say(`[worktree] removed ${run.root}: the run stopped before any change`);
+    for (const line of nextLines(run.status, run.config.tests.timeout_s)) say(line);
+    return;
+  }
   const written = await writeResultPatches(run.dir, run.status, run.members, say);
   const lines = run.status.members ? workspaceLines(run.status, written) : worktreeLines(run.status, written[0]?.file ?? null);
-  for (const line of [...(await filesLines(run)), ...lines, ...nextLines(run.status)]) say(line);
+  for (const line of [...(await filesLines(run)), ...lines, ...nextLines(run.status, run.config.tests.timeout_s)]) say(line);
 }
 
 /** The run's `Files changed:` lines when the caller asked for them; none when they can't be worked out. */
@@ -467,7 +483,7 @@ async function end(run: Run, state: Status["state"], exitCode: LoopResult["exitC
   if (status.notes?.length) for (const line of ["Notes for you:", ...status.notes.map((n) => `- ${noteText(n)}`)]) run.log(line);
   for (const line of files) run.log(line);
   // a worktree run's next step comes last, after handBack says where its work is
-  if (!run.worktree) for (const line of nextLines(status)) run.log(line);
+  if (!run.worktree) for (const line of nextLines(status, run.config.tests.timeout_s)) run.log(line);
   return { runId: status.id, exitCode, status };
 }
 
@@ -476,9 +492,10 @@ async function end(run: Run, state: Status["state"], exitCode: LoopResult["exitC
 /**
  * A new run's first step: the tests on the unchanged tree (tests-0.txt), so a suite that already fails can't pass
  * for something the change broke. When they couldn't run (a missing program, package or test script) the run stops
- * before any agent works, unless it was started with --allow-failing-tests. Tests that ran and failed carry on: the
- * prompt may be about them, and they still gate the run at the end. A run resumed after that stop checks again; one
- * from before 0.1.2 never does.
+ * before any agent works, unless it was started with --allow-failing-tests. Tests that didn't finish always stop it:
+ * a watch mode or a hang would time out every round. Tests that ran and failed carry on: the prompt may be about
+ * them, and they still gate the run at the end. A run resumed after that stop checks again; one from before 0.1.2
+ * never does.
  */
 async function baselineStep(run: Run): Promise<Step> {
   const { status } = run;
@@ -488,13 +505,14 @@ async function baselineStep(run: Run): Promise<Step> {
     delete status.baseline_environment;
     if (t) {
       status.baseline = testCounts(t);
+      if (baselineTimedOut(t)) throw new Stop("the tests didn't finish before any change");
       if (environmentFailure(t)) {
         status.baseline_environment = true;
         if (!status.allow_failing_tests) {
           for (const line of baselineFailure(run.ctx, t)) run.log(line);
-          throw new Stop("the tests fail before any change; fix them, or start the run again with --allow-failing-tests");
+          throw new Stop("the tests can't run before any change");
         }
-        run.log("[test] carrying on (--allow-failing-tests): the tests won't hold this run back, and the reviewer sees what failed before the change");
+        run.log("[test] carrying on (--allow-failing-tests): while these tests still can't run they won't hold this run back; once they run, they gate it as usual");
       }
     }
   }
@@ -583,6 +601,13 @@ async function testStep(run: Run): Promise<Step> {
   return run.status.label === "escalate" ? "final_review" : "review";
 }
 
+/** This round's tests without the parts `untestable` names: none left (or the single repo named) means nothing gates. */
+function gatingTests(tests: TestResult, untestable: ReadonlySet<string>): TestResult {
+  if (!untestable.size) return tests;
+  if (!tests.members) return untestable.has("") ? { ...tests, ran: false } : tests;
+  return combineTests(tests.members.filter((m) => !untestable.has(m.name)));
+}
+
 async function reviewStep(run: Run, final: boolean): Promise<Step> {
   const { status } = run;
   const rec = current(run);
@@ -601,13 +626,15 @@ async function reviewStep(run: Run, final: boolean): Promise<Step> {
     throw e;
   }
   if (run.signal?.aborted) throw new Aborted();
-  // before the checks run: a test-command check can't settle anything when the tests failed before the change
-  const before = await testsFailedBeforeNotes(run.ctx, review, status.round);
+  // with --allow-failing-tests: the tests (or members) that couldn't run before the change and still can't
+  const untestable = stillUntestable(status, rec.tests);
+  // before the checks run: a test-command check can't settle anything for those
+  const before = await testsFailedBeforeNotes(run.ctx, review, status.round, untestable);
   review = before.review;
   for (const f of before.moved) run.log(`[${final ? "final review" : "review"}] ${f.id} ${f.title}: the tests already failed before the change, so it goes in the notes for you`);
   review = await verifyOrRestore(run.ctx, review, status.round);
-  // tests that couldn't run before the change don't gate a run started with --allow-failing-tests; the reviewer saw both
-  if (!(status.allow_failing_tests && status.baseline_environment)) review = await requireGreenTests(run.ctx, review, tests, status.round);
+  // they don't gate the run either; every other test does, and the reviewer saw both outputs
+  review = await requireGreenTests(run.ctx, review, gatingTests(tests, untestable), status.round);
   const unverified = unverifiedOf(review);
   if (unverified.length) status.unverified = unverified;
   else delete status.unverified;

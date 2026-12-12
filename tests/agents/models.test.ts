@@ -172,16 +172,52 @@ describe("model catalog", () => {
     }
   });
 
+  it("models: four roles asking one tool at once start one listing", async () => {
+    const calls = await fakeCursor(CURSOR_LIST);
+    const all = await Promise.all([1, 2, 3, 4].map(() => listModels({ agent: "cursor-agent" }, { cacheFile, refresh: true })));
+    expect(await callCount(calls)).toBe(1);
+    for (const r of all) expect(r.models.map((m) => m.id)).toEqual(["auto", "gpt-5.3-codex", "composer-2.5"]);
+  });
+
+  it("models: listings that finish together each keep their entry in the cache", async () => {
+    const s = await stubServer(() => ({ status: 200, body: { data: [{ id: "m1" }] } }));
+    try {
+      const envs = ["A", "B", "C", "D", "E", "F"];
+      for (const e of envs) vi.stubEnv(`PAIRLOOP_K_${e}`, "k");
+      await Promise.all(envs.map((e) => listModels({ endpoint: s.url, api_key_env: `PAIRLOOP_K_${e}` }, { cacheFile })));
+      expect(s.seen).toHaveLength(envs.length);
+      const cache = JSON.parse(await readFile(cacheFile, "utf8")) as Record<string, unknown>;
+      expect(Object.keys(cache).sort()).toEqual(envs.map((e) => `endpoint:openai:${s.url}:PAIRLOOP_K_${e}`));
+    } finally {
+      await close(s.server);
+    }
+  });
+
+  it("models: an answer over 2 MB is cut off and said so, and nothing is cached", async () => {
+    const big = JSON.stringify({ data: [{ id: "m1", pad: "x".repeat(3 * 1024 * 1024) }] });
+    const s = await stubServer(() => ({ status: 200, body: big }));
+    try {
+      const r = await listModels({ endpoint: s.url }, { cacheFile });
+      expect(r).toEqual({ models: [], source: "none", note: `couldn't list the models at ${s.url}: the answer is over 2 MB` });
+      await expect(readFile(cacheFile, "utf8")).rejects.toThrow();
+    } finally {
+      await close(s.server);
+    }
+  });
+
   it("models: the cache lives in XDG_CACHE_HOME when set", () => {
     vi.stubEnv("XDG_CACHE_HOME", "/tmp/xdg-here");
     expect(modelCacheFile()).toBe(join("/tmp/xdg-here", "pairloop", "models.json"));
   });
 
   it("models: doctor's mismatch line names the role, the model and where the list came from", () => {
-    const list = { models: [{ id: "opus", label: "Opus (latest)" }], source: "builtin" as const };
-    expect(modelMismatch("planner", { agent: "claude-code", model: "opux" }, list)).toBe(`roles.planner.model "opux" isn't one of claude-code's models; see pairloop models planner`);
-    expect(modelMismatch("planner", { agent: "claude-code", model: "opus" }, list)).toBeNull();
-    expect(modelMismatch("planner", { agent: "claude-code" }, list)).toBeNull();
+    const list = { models: [{ id: "auto", label: "Auto" }], source: "tool" as const };
+    expect(modelMismatch("planner", { agent: "cursor-agent", model: "autx" }, list)).toBe(`roles.planner.model "autx" isn't one of cursor-agent's models; see pairloop models planner`);
+    expect(modelMismatch("planner", { agent: "cursor-agent", model: "auto" }, list)).toBeNull();
+    expect(modelMismatch("planner", { agent: "cursor-agent" }, list)).toBeNull();
+    // a built-in list is a few aliases: claude-code takes claude-sonnet-4-5 as well as sonnet
+    const builtin = { models: [{ id: "opus", label: "Opus (latest)" }], source: "builtin" as const };
+    expect(modelMismatch("planner", { agent: "claude-code", model: "claude-sonnet-4-5" }, builtin)).toBeNull();
     expect(modelMismatch("planner", { agent: "cursor-agent", model: "x" }, { models: [], source: "none", note: "n" })).toBeNull();
   });
 });

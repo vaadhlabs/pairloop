@@ -90,8 +90,10 @@ export type TestCounts = {
   passed: number | null;
   failed: number | null;
   timedOut: boolean;
+  /** They failed because they couldn't run (a missing program, package or test script); left out otherwise. */
+  environment?: true;
   /** A workspace run's counts per member that has a test command; the totals above add them up. */
-  members?: Array<{ name: string; command: string; exitCode: number | null; passed: number | null; failed: number | null; timedOut: boolean }>;
+  members?: Array<{ name: string; command: string; exitCode: number | null; passed: number | null; failed: number | null; timedOut: boolean; environment?: true }>;
 };
 
 /** What a round produced: its snapshot label, its test result and a hash of the diff its review saw. */

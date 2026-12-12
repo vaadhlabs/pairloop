@@ -1,4 +1,5 @@
 import type { Agent, AgentTask } from "../agents/types.js";
+import { took } from "../util/time.js";
 
 /** How long an endpoint may send nothing before the line says it is still reading the prompt. */
 export const WAITING_MS = 30_000;
@@ -12,15 +13,6 @@ const REDRAW_MS = 1_000;
  * ends. Otherwise a plain line every minute through `line` (CI, pipes, the queue worker's log, MCP).
  */
 export type ProgressSink = { tty: { write(s: string): unknown; columns?: number } } | { line: (m: string) => void };
-
-/** `372000` → `6m12s`; an hour or more → `1h02m03s`. */
-export function clock(ms: number): string {
-  const s = Math.floor(ms / 1000);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const ss = String(s % 60).padStart(2, "0");
-  return h ? `${h}h${String(m).padStart(2, "0")}m${ss}s` : `${m}m${ss}s`;
-}
 
 /** Each live progress line's hook: runs a write with the line cleared first and drawn again after. */
 const live = new Set<(write: () => void) => void>();
@@ -82,7 +74,7 @@ export class Progress {
     const c = this.cur;
     if (!c) return null;
     const elapsed = this.now() - c.started;
-    const parts = [`[${c.step}] ${c.note ? `${c.note} · ` : ""}${c.who}`, clock(elapsed)];
+    const parts = [`[${c.step}] ${c.note ? `${c.note} · ` : ""}${c.who}`, took(elapsed)];
     if (c.counts) {
       if (c.tokens === 0) {
         if (elapsed >= WAITING_MS) parts.push("waiting for the model to start answering (reading the prompt)");
@@ -120,10 +112,10 @@ export class Progress {
   end(ok: boolean): void {
     const c = this.cur;
     if (!c) return;
-    const took = clock(this.now() - c.started);
+    const time = took(this.now() - c.started);
     this.stop();
     const totals = c.counts && c.tokens > 0 ? ` · ${count(c.tokens, c.approx)}` : "";
-    this.log(`[${c.step}] ${c.note ? `${c.note}, ` : ""}${ok ? "done in" : "ended after"} ${took}${totals}`);
+    this.log(`[${c.step}] ${c.note ? `${c.note}, ` : ""}${ok ? "done in" : "ended after"} ${time}${totals}`);
   }
 
   /** Logs a line without tearing the live line: it is cleared first and drawn again under the new line. */

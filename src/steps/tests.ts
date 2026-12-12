@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { runProcess } from "../agents/process.js";
 import { DEFAULTS } from "../config/schema.js";
 import { appendLog } from "../run/store.js";
+import { testsCouldNotRun } from "./environment.js";
 import type { StepContext } from "./plan.js";
 
 export type TestResult = {
@@ -12,6 +13,8 @@ export type TestResult = {
   failed: number | null;
   timedOut: boolean;
   outputTail: string;
+  /** They failed because they couldn't run (a missing program, package or test script), judged on the whole output. */
+  environment?: boolean;
   /** A workspace run's result per member that has a test command, in member order. Single-repo runs have none. */
   members?: MemberTestResult[];
 };
@@ -25,6 +28,7 @@ export type MemberTestResult = {
   failed: number | null;
   timedOut: boolean;
   outputTail: string;
+  environment?: boolean;
 };
 
 /** Lines of test output kept for the reviewer and for a resumed review. */
@@ -136,7 +140,9 @@ async function runOne(ctx: StepContext, command: string, cwd: string, file: stri
 
   const clean = stripAnsi(output).replace(/\r?\n$/, "");
   const { passed, failed } = parseCounts(clean);
-  return { exitCode, passed, failed, timedOut, outputTail: boundedTail(clean) };
+  // judged here on the whole output: the tail may have lost the line that says so
+  const environment = !timedOut && exitCode !== 0 && testsCouldNotRun(clean, { exitCode, dir: cwd });
+  return { exitCode, passed, failed, timedOut, outputTail: boundedTail(clean), environment };
 }
 
 /** A workspace run's members' output for the reviewer: each member's tail under `### <name>`, in member order. */

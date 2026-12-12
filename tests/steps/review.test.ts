@@ -195,10 +195,14 @@ describe("review", () => {
     const files = { ...plan, files: ["src/a.ts", "README.md"] };
     await runReviewer(ctx(new FakeAgent([{ output: JSON.stringify(review({ verdict: "accept", findings: [] })) }])), 1, { plan: files, diff: "", tests });
     const said = await readFile(join(runDir, "review-prompt-1.md"), "utf8");
-    expect(said).toContain("## What the implementer can change\n\nThe implementer may write only these paths, and can't run commands or install packages:\n\n- `src/a.ts`\n- `README.md`");
     expect(said).toContain(
-      "Problems that were there before the change, or that need something outside those paths (installing packages, editing files the implementer may not write, the environment), go under `notes` for the person, never in `findings` as must-fix.",
+      "## What the implementer can change\n\nThe implementer may write the plan's paths below, plus any path inside the project that a finding names in its `where`; it can't run commands or install packages:\n\n- `src/a.ts`\n- `README.md`",
     );
+    // the fix round's own rule: a finding's `where` widens what it may write, so a file outside the plan is no note
+    expect(said).toContain(
+      "So a must-fix may name any file of the project in `where`, and the implementer may change it. Only what the implementer can't do goes under `notes` for the person, never in `findings` as must-fix: installing packages, the environment, running commands, and paths it is refused (outside the project: absolute, `~` or `..` paths).",
+    );
+    expect(said).not.toContain("may write only these paths");
     expect(said).toContain('"notes": [\n    {\n      "title": "short title",');
     // without a check before the change there is nothing to say about one
     expect(said).not.toContain("## Tests before the change");

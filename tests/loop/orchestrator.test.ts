@@ -22,9 +22,9 @@ console.log(\`Tests: \${p} passed, \${f} failed\`);
 process.exit(f > 0 ? 1 : 0);
 `;
 
-/** check.mjs as a project without its installs: until score.txt exists the test runner isn't there at all. */
-const ENV_CHECK = `import { existsSync } from "node:fs";
-if (!existsSync("score.txt")) { console.log("sh: vitest: command not found"); process.exit(127); }
+/** check.mjs as a project without its installs: until `fixedBy` exists the test runner isn't there at all. */
+const ENV_CHECK = (fixedBy = "score.txt") => `import { existsSync } from "node:fs";
+if (!existsSync("${fixedBy}")) { console.log("sh: vitest: command not found"); process.exit(127); }
 ${CHECK}`;
 
 const PLAN = (difficulty = "easy") =>
@@ -107,8 +107,9 @@ async function commitSetup(): Promise<void> {
 }
 
 /** The tests can't run until a step writes score.txt, the way a project without node_modules fails. */
-async function brokenEnvironment(): Promise<void> {
-  await writeFile(join(root, "check.mjs"), ENV_CHECK);
+/** The tests can't run until a step writes `fixedBy` (score.txt by default, so the build's own write installs them). */
+async function brokenEnvironment(fixedBy?: string): Promise<void> {
+  await writeFile(join(root, "check.mjs"), ENV_CHECK(fixedBy));
   await commitSetup();
 }
 
@@ -154,12 +155,12 @@ describe("loop", () => {
       progress: { tty: { write: (s) => writes.push(s) } },
     });
     expect(r.exitCode).toBe(0);
-    expect(logs.filter((l) => / done in /.test(l)).map((l) => l.replace(/\d+m\d\ds/, "T"))).toEqual([
+    expect(logs.filter((l) => / done in /.test(l)).map((l) => l.replace(/\d+m\d\ds|\d+\.\ds/, "T"))).toEqual([
       "[plan] done in T",
       "[build] done in T · 1,234 tokens",
       "[review] done in T",
     ]);
-    expect(writes).toContain("\r\x1b[2K[build] qwen3.8-27b · 0m00s");
+    expect(writes).toContain("\r\x1b[2K[build] qwen3.8-27b · 0.0s");
     // the reporter's wrapper keeps the agent's own name in the run's log
     expect((await entries(r.runId)).map((e) => e.agent)).toContain("endpoint");
   });
@@ -203,7 +204,7 @@ describe("loop", () => {
   it("loop: a plan that isn't in the right format is re-asked once, and the lines say so", async () => {
     const r = await run({ planner: [{ output: "no headings at all" }, { output: PLAN() }], implementer: [score(3, 0)], reviewer: [review("accept")] });
     expect(r.exitCode).toBe(0);
-    const plan = logs.filter((l) => l.startsWith("[plan] ")).map((l) => l.replace(/\d+m\d\ds/, "T"));
+    const plan = logs.filter((l) => l.startsWith("[plan] ")).map((l) => l.replace(/\d+m\d\ds|\d+\.\ds/, "T"));
     expect(plan[0]).toBe("[plan] fake");
     expect(plan[1]).toBe("[plan] done in T");
     expect(plan[2]).toMatch(/^\[plan\] the plan wasn't in the right format \(.*## Goal.*\); asking once more$/);
@@ -848,7 +849,7 @@ describe("loop", () => {
       const r = await run({ planner: [], implementer: [], reviewer: [] });
       expect(r.exitCode).toBe(3);
       expect(r.status).toMatchObject({ state: "stopped", step: "plan", round: 0, baseline_due: true, baseline_environment: true, baseline: { ran: true, exitCode: 127 } });
-      expect(r.status.reason).toBe("the tests fail before any change; fix them, or start the run again with --allow-failing-tests");
+      expect(r.status.reason).toBe("the tests can't run before any change");
       expect(existsSync(join(runDirOf(r.runId), "tests-0.txt"))).toBe(true);
       const es = await entries(r.runId);
       expect(es.map((e) => [e.role, e.step, e.note])).toEqual([["tests", "test", "baseline"]]);
@@ -858,11 +859,42 @@ describe("loop", () => {
       expect(at).toBeGreaterThan(0);
       // the cause comes just before: the command, its exit code and the last lines of its output
       expect(logs[at - 1]).toBe("`node check.mjs` exited with code 127\nsh: vitest: command not found");
-      expect(logs[at + 1]).toBe(
-        "Fix that first (for example install dependencies), or narrow tests.command to the part you're changing, or run with --allow-failing-tests.",
-      );
+      expect(logs[at + 1]).toBe(`Run ${r.runId} stopped: the tests can't run before any change`);
       expect(logs.some((l) => l.startsWith("Install dependencies"))).toBe(false);
       expect(logs.some((l) => l.startsWith("[plan]"))).toBe(false);
+      // nothing was changed, so the last line says to start again, not to resume or restore
+      expect(logs.at(-1)).toBe("Fix that, then run the same prompt again (or add --allow-failing-tests to go ahead anyway).");
+      expect(logs.filter((l) => /\b(?:resume|restore)\b/.test(l))).toEqual([]);
+    });
+
+    it("baseline: the whole output is judged, so a missing tool said before 200 more lines still stops the run", async () => {
+      await config({ baseline: true });
+      const file = join(root, ".pairloop", "config.yaml");
+      const noisy = `node -e "console.log('sh: vitest: command not found'); for (let i = 0; i < 300; i++) console.log('line ' + i); process.exit(1)"`;
+      await writeFile(file, (await readFile(file, "utf8")).replace('command: "node check.mjs"', `command: ${JSON.stringify(noisy)}`));
+      await commitSetup();
+      const r = await run({ planner: [], implementer: [], reviewer: [] });
+      expect(r.exitCode).toBe(3);
+      expect(r.status).toMatchObject({ state: "stopped", baseline_environment: true, baseline: { exitCode: 1, environment: true } });
+    });
+
+    it("baseline: tests that don't finish stop the run with exit 3, even with --allow-failing-tests, and say which settings to change", async () => {
+      await config({ baseline: true });
+      const file = join(root, ".pairloop", "config.yaml");
+      const text = (await readFile(file, "utf8")).replace('command: "node check.mjs", timeout_s: 30', 'command: "node -e \\"setTimeout(() => {}, 20000)\\"", timeout_s: 1');
+      await writeFile(file, text);
+      await commitSetup();
+      for (const allowFailingTests of [false, true]) {
+        logs = [];
+        const r = await runLoop(root, "make the tests pass", { agents: agents({ planner: [], implementer: [], reviewer: [] }), log: (m) => logs.push(m), allowFailingTests });
+        expect(r.exitCode).toBe(3);
+        expect(r.status).toMatchObject({ state: "stopped", step: "plan", baseline_due: true, baseline: { timedOut: true }, reason: "the tests didn't finish before any change" });
+        expect(logs.find((l) => l.startsWith("[test] before any change: timed out after "))).toBeDefined();
+        expect(logs.at(-1)).toBe(
+          "Your tests didn't finish within 1s before any change (a watch mode or a hang?). Fix tests.command (for example add --run, or CI=1), or raise tests.timeout_s.",
+        );
+        expect(logs.some((l) => l.startsWith("[plan]"))).toBe(false);
+      }
     });
 
     it("baseline: a missing tool in a pnpm project adds the install hint", async () => {
@@ -873,7 +905,7 @@ describe("loop", () => {
       await commitSetup();
       const r = await run({ planner: [], implementer: [], reviewer: [] });
       expect(r.exitCode).toBe(3);
-      expect(logs.at(logs.indexOf("Your tests fail before any change, so pairloop can't tell whether its change works.") + 2)).toBe("Install dependencies: pnpm install");
+      expect(logs.at(logs.indexOf("Your tests fail before any change, so pairloop can't tell whether its change works.") + 1)).toBe("Install dependencies: pnpm install");
     });
 
     it("baseline: Raj's pnpm output (vitest: command not found, node_modules missing) stops the run", async () => {
@@ -884,7 +916,7 @@ describe("loop", () => {
       await commitSetup();
       const r = await run({ planner: [], implementer: [], reviewer: [] });
       expect(r.exitCode).toBe(3);
-      expect(r.status.reason).toBe("the tests fail before any change; fix them, or start the run again with --allow-failing-tests");
+      expect(r.status.reason).toBe("the tests can't run before any change");
     });
 
     it("baseline: Python's ModuleNotFoundError stops the run", async () => {
@@ -934,9 +966,10 @@ describe("loop", () => {
       expect(logs.find((l) => l.startsWith("[test] before any change: passed in "))).toMatch(/^\[test\] before any change: passed in \d+\.\ds$/);
     });
 
-    it("baseline: --allow-failing-tests carries on past tests that can't run, and the tests then don't hold the run back", async () => {
+    it("baseline: --allow-failing-tests carries on past tests that can't run, and while they still can't they don't hold the run back", async () => {
       await config({ baseline: true });
-      await brokenEnvironment();
+      // nothing the run writes installs the test runner
+      await brokenEnvironment("installed.txt");
       const r = await runLoop(root, "make the tests pass", {
         agents: agents({ planner: [{ output: PLAN() }], implementer: [score(2, 1)], reviewer: [review("accept")] }),
         log: (m) => logs.push(m),
@@ -944,7 +977,24 @@ describe("loop", () => {
       });
       expect(r.exitCode).toBe(0);
       expect(r.status).toMatchObject({ state: "accepted", allow_failing_tests: true, baseline_environment: true, baseline: { exitCode: 127 }, verdicts: ["accept"] });
-      expect(logs).toContain("[test] carrying on (--allow-failing-tests): the tests won't hold this run back, and the reviewer sees what failed before the change");
+      expect(r.status.rounds.at(-1)!.tests).toMatchObject({ exitCode: 127, environment: true });
+      expect(logs).toContain("[test] carrying on (--allow-failing-tests): while these tests still can't run they won't hold this run back; once they run, they gate it as usual");
+    });
+
+    it("baseline: --allow-failing-tests: once the tests run (say after an install) they gate the run like any others", async () => {
+      await config({ baseline: true });
+      // the build's write of score.txt is what lets the tests run; they then fail, 2 passed and 1 failed
+      await brokenEnvironment();
+      const r = await runLoop(root, "make the tests pass", {
+        agents: agents({ planner: [{ output: PLAN() }], implementer: [score(2, 1), score(3, 0)], reviewer: [review("accept"), review("accept")] }),
+        log: (m) => logs.push(m),
+        allowFailingTests: true,
+      });
+      expect(r.exitCode).toBe(0);
+      expect(r.status).toMatchObject({ state: "accepted", baseline_environment: true, baseline: { exitCode: 127 } });
+      // the reviewer accepted with a test failing; the tests held the run back for a fix round all the same
+      expect(r.status.verdicts).toEqual(["fix", "accept"]);
+      expect(r.status.rounds.map((x) => x.tests?.exitCode)).toEqual([1, 0]);
     });
 
     it("baseline: tests.baseline false skips the check", async () => {
@@ -1017,9 +1067,9 @@ describe("loop", () => {
       expect(at).toBe(logs.length - 4);
     });
 
-    it("notes: with tests that couldn't run before the change, a must-fix checked by the test command starts no fix round", async () => {
+    it("notes: with tests that couldn't run before the change and still can't, a must-fix checked by the test command starts no fix round", async () => {
       await config({ baseline: true });
-      await brokenEnvironment();
+      await brokenEnvironment("installed.txt");
       const r = await runLoop(root, "make the tests pass", {
         agents: agents({
           planner: [{ output: PLAN() }],
@@ -1038,6 +1088,24 @@ describe("loop", () => {
       const saved = JSON.parse(await readFile(join(root, ".pairloop", "runs", r.runId, "findings-1.json"), "utf8"));
       expect(saved.findings).toEqual([]);
       expect(saved.notes).toHaveLength(1);
+    });
+
+    it("notes: once the tests run, a must-fix checked by the test command is settled by it and starts a fix round", async () => {
+      await config({ baseline: true });
+      await brokenEnvironment();
+      const r = await runLoop(root, "make the tests pass", {
+        agents: agents({
+          planner: [{ output: PLAN() }],
+          implementer: [score(2, 1), score(3, 0)],
+          reviewer: [review("fix", [must("R1.1", "`node check.mjs` still fails")]), review("accept")],
+        }),
+        log: (m) => logs.push(m),
+        allowFailingTests: true,
+      });
+      expect(r.exitCode).toBe(0);
+      expect(r.status.verdicts).toEqual(["fix", "accept"]);
+      expect(r.status.notes).toBeUndefined();
+      expect(logs.some((l) => l.includes("so it goes in the notes for you"))).toBe(false);
     });
 
     it("notes: a must-fix with its own narrower check still starts a fix round when the tests couldn't run before", async () => {

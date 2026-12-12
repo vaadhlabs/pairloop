@@ -52,17 +52,33 @@ async function readCache(file: string): Promise<Cache> {
   }
 }
 
+/** The writes to each cache file, one after another, so two listings finishing together both land. */
+const writing = new Map<string, Promise<void>>();
+
+/**
+ * Adds one entry: under this process's lock for the file, the cache is read again, expired entries go, the entry
+ * goes in, and the whole is written to a temp file and renamed into place.
+ */
 async function writeCache(file: string, key: string, entry: Cache[string]): Promise<void> {
-  try {
-    const cache = await readCache(file);
-    for (const [k, v] of Object.entries(cache)) if (!v || Date.now() - v.at > TTL_MS) delete cache[k];
-    cache[key] = entry;
-    await mkdir(dirname(file), { recursive: true });
-    await writeAtomic(file, JSON.stringify(cache, null, 2) + "\n");
-  } catch {
-    // a cache that can't be written only means asking again next time
-  }
+  const write = async () => {
+    try {
+      const cache = await readCache(file);
+      for (const [k, v] of Object.entries(cache)) if (!v || Date.now() - v.at > TTL_MS) delete cache[k];
+      cache[key] = entry;
+      await mkdir(dirname(file), { recursive: true });
+      await writeAtomic(file, JSON.stringify(cache, null, 2) + "\n");
+    } catch {
+      // a cache that can't be written only means asking again next time
+    }
+  };
+  const done = (writing.get(file) ?? Promise.resolve()).then(write);
+  writing.set(file, done);
+  await done;
+  if (writing.get(file) === done) writing.delete(file);
 }
+
+/** Listings under way, by cache file and key: four roles on one tool start one `cursor-agent --list-models`. */
+const asking = new Map<string, Promise<ModelEntry[]>>();
 
 /** What a role's model list is named by in notes and in doctor: the tool, or the endpoint's address without its password. */
 export function modelSourceName(rc: ModelRole): string {
@@ -111,10 +127,18 @@ async function cached(key: string, source: "tool" | "endpoint", opts: ListOption
     const hit = (await readCache(file))[key];
     if (hit && Array.isArray(hit.models) && Date.now() - hit.at <= TTL_MS) return { models: hit.models, source: hit.source };
   }
+  const flight = `${file}\0${key}`;
+  let ask = asking.get(flight);
+  if (!ask) {
+    ask = (async () => {
+      const models = await fetch();
+      await writeCache(file, key, { at: Date.now(), source, models });
+      return models;
+    })().finally(() => asking.delete(flight));
+    asking.set(flight, ask);
+  }
   try {
-    const models = await fetch();
-    await writeCache(file, key, { at: Date.now(), source, models });
-    return { models, source };
+    return { models: await ask, source };
   } catch (e) {
     const cause = e instanceof Error ? e.message : String(e);
     const what = rc.agent ? `${rc.agent}'s models` : `the models at ${modelSourceName(rc)}`;
@@ -139,6 +163,7 @@ async function endpointModels(rc: ModelRole & { endpoint: string }): Promise<Mod
     res = await get(url, authHeaders(rc.api, key, basic), ENDPOINT_TIMEOUT_MS);
   } catch (e) {
     if ((e as Error).name === "TimeoutError" || (e as Error).name === "AbortError") throw new Error(`no answer within ${seconds(ENDPOINT_TIMEOUT_MS)} s`);
+    if (/^the answer is over /.test((e as Error).message)) throw e;
     throw new Error(`no answer (${noAnswer(e)})`);
   }
   if (res.status < 200 || res.status >= 300) {
@@ -163,14 +188,25 @@ async function endpointModels(rc: ModelRole & { endpoint: string }): Promise<Mod
   return out;
 }
 
-/** A GET with node:http(s), off the shared keep-alive agent, read whole. */
+/** The most of a /models answer that is read; a list of every model an endpoint serves is far smaller. */
+export const MODELS_BODY_MAX = 2 * 1024 * 1024;
+
+/** A GET with node:http(s), off the shared keep-alive agent, read whole up to MODELS_BODY_MAX. */
 function get(address: string, headers: Record<string, string>, timeoutMs: number): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
     const url = new URL(address);
     const send = url.protocol === "https:" ? httpsRequest : httpRequest;
     const req = send(url, { method: "GET", headers, signal: AbortSignal.timeout(timeoutMs), agent: false }, (res) => {
       const chunks: Buffer[] = [];
-      res.on("data", (c: Buffer) => chunks.push(c));
+      let size = 0;
+      res.on("data", (c: Buffer) => {
+        size += c.length;
+        if (size > MODELS_BODY_MAX) {
+          req.destroy(new Error(`the answer is over ${MODELS_BODY_MAX / 1024 / 1024} MB`));
+          return;
+        }
+        chunks.push(c);
+      });
       res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
       res.on("error", reject);
     });
@@ -181,9 +217,12 @@ function get(address: string, headers: Record<string, string>, timeoutMs: number
 
 /**
  * doctor's line when a role's model isn't in a list it could get: `roles.<role>.model "<id>" isn't one of <agent>'s
- * models; see pairloop models <role>`. Null when the model is in the list, or there is no model or no list.
+ * models; see pairloop models <role>`. Null when the model is in the list, or there is no model, no list, or only a
+ * built-in one.
  */
 export function modelMismatch(role: string, rc: ModelRole & { model?: string | undefined }, list: ModelList, name = "pairloop"): string | null {
+  // a built-in list is a few aliases; the tool takes full model ids too, so one outside it isn't wrong
+  if (list.source === "builtin") return null;
   if (!rc.model || !list.models.length || list.models.some((m) => m.id === rc.model)) return null;
   const whose = rc.agent ? `${rc.agent}'s models` : `the models at ${modelSourceName(rc)}`;
   return `roles.${role}.model "${rc.model}" isn't one of ${whose}; see ${name} models ${role}`;

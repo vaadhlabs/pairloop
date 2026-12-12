@@ -8,7 +8,7 @@ import { restoreRun } from "../commands/restore.js";
 import { ConfigError, loadConfig, loadWorkspaceConfig, memberTests, saveConfig, saveWorkspaceConfig, type Config, type RoleName } from "../config/load.js";
 import { ROLES } from "../config/schema.js";
 import { DIR } from "../constants.js";
-import { detectAgents, detectEndpoints, findOnPath, hideUserinfo } from "../detect/detect.js";
+import { detectAgents, detectEndpoints, findOnPath, hideUserinfo, splitUserinfo } from "../detect/detect.js";
 import { PRESETS } from "../agents/presets.js";
 import { listModels, type ModelRole } from "../agents/models.js";
 import { openTerminal, type TerminalOpener } from "./terminal.js";
@@ -52,10 +52,25 @@ const isRule = (n: string): n is (typeof RULE_NAMES)[number] => (RULE_NAMES as r
 const isRole = (n: string): n is RoleName => (ROLES as string[]).includes(n);
 const tokens = (text: string) => Math.ceil(text.length / 4);
 
+/** What the page says when a draft's key or password was left off its model listing. */
+export const SAVE_TO_LIST = "save this role to list models with your key";
+
+/**
+ * Whether a draft endpoint may be asked with the saved role's credentials: only when its address has the same scheme,
+ * host and port as the saved role's endpoint (or its helper's) and it names the same key variable. Otherwise a page
+ * could send any variable's value, or the stored password, to an address of its choosing.
+ */
+function savedCredentials(saved: Config["roles"][RoleName] | undefined, endpoint: string, keyEnv: string | undefined): boolean {
+  if (!saved || saved === "none") return false;
+  return [saved, saved.helper].some((h) => !!h?.endpoint && sameOrigin(h.endpoint, endpoint) && (h.api_key_env ?? "") === (keyEnv ?? ""));
+}
+
 /**
  * The models a role can pick from, for the page's Model dropdown. The role is the page's draft (`role` in the body),
  * which may not be saved yet; a masked `user:***@` address is put back from the saved config first, as a save does.
- * Without a draft the saved role is used. `refresh: true` skips the cache.
+ * A draft endpoint is asked with a key or password only when its address and key variable are the saved role's;
+ * otherwise it is asked without them and the answer says to save the role first. Without a draft the saved role is
+ * used. `refresh: true` skips the cache.
  */
 async function roleModels(root: string, role: RoleName, body: unknown, deps: ApiDeps): Promise<ApiResult> {
   const b = objectBody(body);
@@ -76,13 +91,20 @@ async function roleModels(root: string, role: RoleName, body: unknown, deps: Api
   const str = (k: string) => (typeof r[k] === "string" && r[k] ? (r[k] as string) : undefined);
   const endpoint = str("endpoint");
   if (endpoint && !/^https?:\/\//i.test(endpoint)) return fail(400, "the endpoint address must start with http:// or https://");
+  const keyEnv = str("api_key_env");
+  // a tool's listing carries no credentials of ours; only a draft endpoint can be pointed somewhere new
+  const bare = !str("agent") && !!endpoint && b.role !== undefined && !savedCredentials(saved?.roles[role], endpoint, keyEnv);
+  const parts = endpoint ? splitUserinfo(endpoint) : null;
+  const withheld = bare && (!!keyEnv || !!parts?.basic);
   const draft: ModelRole = {
     ...(str("agent") ? { agent: str("agent") } : {}),
-    ...(endpoint ? { endpoint } : {}),
+    ...(endpoint ? { endpoint: bare ? parts!.clean : endpoint } : {}),
     ...(r.api === "anthropic" || r.api === "openai" ? { api: r.api } : {}),
-    ...(str("api_key_env") ? { api_key_env: str("api_key_env") } : {}),
+    ...(keyEnv && !bare ? { api_key_env: keyEnv } : {}),
   };
-  return ok(await listModels(draft, { refresh: b.refresh === true, custom: Object.keys(saved?.agents ?? {}) }));
+  const list = await listModels(draft, { refresh: b.refresh === true, custom: Object.keys(saved?.agents ?? {}) });
+  if (!withheld) return ok(list);
+  return ok({ ...list, note: list.note ? `${list.note}; ${SAVE_TO_LIST}` : SAVE_TO_LIST });
 }
 
 /** Opens a terminal running the role's tool's own sign-in command; the user finishes it there. */
@@ -238,12 +260,15 @@ async function runList(state: string): Promise<RunSummary[]> {
   return out;
 }
 
-/** Same scheme and host (port and path may differ), judged on the addresses with their userinfo hidden. */
-function sameHost(stored: string, edited: string): boolean {
+/**
+ * Same scheme, host and port (the path may differ), judged on the addresses with their userinfo hidden: a stored
+ * password only ever goes back to the server it was typed for, never to another port on the same machine.
+ */
+function sameOrigin(stored: string, edited: string): boolean {
   try {
     const a = new URL(hideUserinfo(stored).replace("***@", ""));
     const b = new URL(hideUserinfo(edited).replace("***@", ""));
-    return a.protocol === b.protocol && a.hostname === b.hostname;
+    return a.protocol === b.protocol && a.hostname === b.hostname && a.port === b.port;
   } catch {
     return false;
   }
@@ -310,7 +335,7 @@ async function unmaskEndpoints(root: string, next: unknown, deps: ApiDeps): Prom
         const m = MASKED.exec(endpoint);
         const info = USERINFO_OF.exec(wasEndpoint);
         if (m && info) {
-          if (sameHost(wasEndpoint, endpoint)) set(`${m[1]}${info[2]}@${endpoint.slice(m[0].length)}`);
+          if (sameOrigin(wasEndpoint, endpoint)) set(`${m[1]}${info[2]}@${endpoint.slice(m[0].length)}`);
           else errors.push({ path: slot.path(role), message: "retype the user name and password for the new host" });
         }
       }

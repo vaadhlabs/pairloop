@@ -1,12 +1,14 @@
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { ROLES } from "../config/schema.js";
+import { DEFAULTS, ROLES } from "../config/schema.js";
 import { NAME } from "../constants.js";
 import { diffStatSince, hasRef } from "../git/git.js";
 import { labelRefs, patchMembers, type RunMember } from "../run/members.js";
 import type { LogEntry, RoundRecord, Status } from "../run/store.js";
 import { writeAtomic } from "../util/fs.js";
 import { workspaceArg } from "../util/shell.js";
+import { took } from "../util/time.js";
+import { baselineTimedOut, timeoutLine } from "../steps/baseline.js";
 import type { Review } from "../steps/review.js";
 import { runTreeAlive } from "../worktree/tree.js";
 
@@ -85,12 +87,12 @@ export async function summaryLines(runDir: string, s: Status, last: Review | nul
   const ms = new Map<string, number>();
   // helper calls run inside an agent's own entry, so counting them per step would double the wall time
   for (const e of entries.filter((x) => x.role !== "helper")) ms.set(e.step, (ms.get(e.step) ?? 0) + (Date.parse(e.ended) - Date.parse(e.started)));
-  if (ms.size) lines.push(`Time: ${[...ms].map(([step, t]) => `${step} ${(t / 1000).toFixed(1)}s`).join(", ")}`);
+  if (ms.size) lines.push(`Time: ${[...ms].map(([step, t]) => `${step} ${took(t)}`).join(", ")}`);
 
   const helper = entries.filter((e) => e.role === "helper");
   if (helper.length) {
     const t = helper.reduce((sum, e) => sum + (Date.parse(e.ended) - Date.parse(e.started)), 0);
-    lines.push(`Helper calls: ${helper.length}, ${(t / 1000).toFixed(1)}s`);
+    lines.push(`Helper calls: ${helper.length}, ${took(t)}`);
   }
 
   const calls = entries.filter((e) => AGENT_ROLES.has(e.role));
@@ -115,14 +117,22 @@ export function worktreeLines(s: Status, patch: string | null): string[] {
   return lines;
 }
 
+/** The run stopped at its check before any change: its tests couldn't run there, or didn't finish. */
+export const stoppedAtBaseline = (s: Status): boolean => s.state === "stopped" && s.baseline_due === true;
+
 /**
  * The run's last line: what to do next. An accepted run says how to look at the changes and keep them; a run that
  * stopped for you says what needs deciding and the commands that act on it; an error or an interrupt says how to
- * resume. A worktree run prints it after the lines that say where its work is, so it is always the last line.
+ * resume. A run stopped by its tests before any change says how to start again (`timeoutS`: tests.timeout_s). A worktree run prints it after the lines that say where its work is, so it is always the last line.
  */
-export function nextLines(s: Status): string[] {
+export function nextLines(s: Status, timeoutS?: number): string[] {
   const ws = workspaceArg(s.workspace);
   const inTree = s.worktree !== undefined;
+  // stopped by the tests before any change: nothing was changed, so there is nothing to resume or restore
+  if (stoppedAtBaseline(s)) {
+    if (s.baseline && baselineTimedOut(s.baseline)) return [timeoutLine(s.baseline, timeoutS ?? DEFAULTS.tests.timeout_s)];
+    return ["Fix that, then run the same prompt again (or add --allow-failing-tests to go ahead anyway)."];
+  }
   if (s.state === "accepted") {
     return [inTree ? `Take the changes: ${NAME} apply ${s.id}${ws} · drop them: ${NAME} discard ${s.id}${ws}` : "Review the changes with git status and git diff, then commit when you're happy."];
   }

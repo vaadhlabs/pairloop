@@ -231,7 +231,7 @@ const modelKey = (rc) => JSON.stringify([rc.agent ?? null, rc.endpoint ?? null, 
 /**
  * The Model dropdown for a role's model and its list (`entry`): first the tool's default (an endpoint has none, so
  * it asks for a choice), then the list as `label (id)`, a current id the list lacks, and Other…, which opens a box
- * for any id. A list that couldn't be had keeps the box open and says why.
+ * for any id. A list that couldn't be had keeps the box open and says why; any note the list came with is shown.
  */
 export function modelChoices(model, entry, endpoint) {
   if (!entry || entry.loading) return { options: [{ value: "", text: "Loading models…", selected: true }], loading: true, box: false, note: null };
@@ -243,7 +243,8 @@ export function modelChoices(model, entry, endpoint) {
   if (model && !list.some((m) => m.id === model)) options.push({ value: model, text: `${model} (not in the list)` });
   options.push({ value: OTHER, text: "Other…" });
   for (const o of options) o.selected = o.value === picked;
-  return { options, loading: false, box: Boolean(entry.other) || failed, note: failed ? (entry.list.note ?? null) : null };
+  // a note also comes with a list asked without the role's key (an unsaved endpoint): it says to save first
+  return { options, loading: false, box: Boolean(entry.other) || failed, note: entry.list?.note ?? null };
 }
 
 async function loadModels(role, refresh) {

@@ -3,10 +3,12 @@ export function seconds(ms: number): string {
   return String(Number((ms / 1000).toFixed(3)));
 }
 
-/** How long a step took, short: `0.7s` under ten seconds, `12s` under a minute, then `2m05s`. */
+/**
+ * A duration as every progress line and end line writes it: `0.7s` and `12.3s` under a minute, then `6m12s`, and
+ * `1h02m03s` from an hour.
+ */
 export function took(ms: number): string {
-  if (ms < 9_950) return `${(ms / 1000).toFixed(1)}s`;
-  if (ms < 59_500) return `${Math.round(ms / 1000)}s`;
+  if (ms < 59_950) return `${(Math.max(0, ms) / 1000).toFixed(1)}s`;
   const s = Math.round(ms / 1000);
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);

@@ -75,19 +75,19 @@ describe("ui api", () => {
     expect((await loadConfig(repo.root)).roles.planner).toMatchObject({ endpoint: "http://bob:n3w@127.0.0.1:2/v1" });
   });
 
-  it("ui: editing an endpoint that still starts with ***@ keeps the stored userinfo", async () => {
+  it("ui: editing an endpoint's path that still starts with ***@ keeps the stored userinfo", async () => {
     await writeFile(cfgPath(), (await readFile(cfgPath(), "utf8")).replace("planner: { agent: claude-code }", `planner: { endpoint: "http://alice:s3cret@127.0.0.1:1/v1", model: m }`));
     const r = await api("GET", "/api/state");
-    const edited = { ...r.json.config, roles: { ...r.json.config.roles, planner: { endpoint: "http://***@127.0.0.1:2/v1", model: "m" } } };
+    const edited = { ...r.json.config, roles: { ...r.json.config.roles, planner: { endpoint: "http://***@127.0.0.1:1/v2", model: "m" } } };
     expect((await api("PUT", "/api/config", edited)).status).toBe(200);
-    expect((await loadConfig(repo.root)).roles.planner).toMatchObject({ endpoint: "http://alice:s3cret@127.0.0.1:2/v1" });
+    expect((await loadConfig(repo.root)).roles.planner).toMatchObject({ endpoint: "http://alice:s3cret@127.0.0.1:1/v2" });
   });
 
-  it("ui: a ***@ endpoint on a new host is a field error and writes nothing", async () => {
+  it("ui: a ***@ endpoint on a new host or port is a field error and writes nothing", async () => {
     await writeFile(cfgPath(), (await readFile(cfgPath(), "utf8")).replace("planner: { agent: claude-code }", `planner: { endpoint: "http://alice:s3cret@127.0.0.1:1/v1", model: m }`));
     const before = await readFile(cfgPath(), "utf8");
     const r = await api("GET", "/api/state");
-    for (const endpoint of ["http://***@example.com:1/v1", "https://***@127.0.0.1:1/v1"]) {
+    for (const endpoint of ["http://***@example.com:1/v1", "https://***@127.0.0.1:1/v1", "http://***@127.0.0.1:2/v1"]) {
       const edited = { ...r.json.config, roles: { ...r.json.config.roles, planner: { endpoint, model: "m" } } };
       const res = await api("PUT", "/api/config", edited);
       expect(res.status).toBe(400);
@@ -106,17 +106,19 @@ describe("ui api", () => {
 
     expect((await api("PUT", "/api/config", r.json.config)).status).toBe(200);
     expect(await readFile(cfgPath(), "utf8")).toBe(before);
-    // port edited, userinfo left masked: the stored userinfo comes back
+    // path edited, userinfo left masked: the stored userinfo comes back
     const moved = structuredClone(r.json.config);
-    moved.roles.implementer.helper.endpoint = "http://***@127.0.0.1:2/v1";
+    moved.roles.implementer.helper.endpoint = "http://***@127.0.0.1:1/v2";
     expect((await api("PUT", "/api/config", moved)).status).toBe(200);
-    expect((await loadConfig(repo.root)).roles.implementer).toMatchObject({ helper: { endpoint: "http://alice:s3cret@127.0.0.1:2/v1" } });
-    // a masked endpoint on a new host is refused, naming the helper field
-    const other = structuredClone(r.json.config);
-    other.roles.implementer.helper.endpoint = "http://***@example.com:1/v1";
-    const bad = await api("PUT", "/api/config", other);
-    expect(bad.status).toBe(400);
-    expect(bad.json.errors).toEqual([{ path: "roles.implementer.helper.endpoint", message: "retype the user name and password for the new host" }]);
+    expect((await loadConfig(repo.root)).roles.implementer).toMatchObject({ helper: { endpoint: "http://alice:s3cret@127.0.0.1:1/v2" } });
+    // a masked endpoint on a new host or port is refused, naming the helper field
+    for (const endpoint of ["http://***@example.com:1/v1", "http://***@127.0.0.1:2/v1"]) {
+      const other = structuredClone(r.json.config);
+      other.roles.implementer.helper.endpoint = endpoint;
+      const bad = await api("PUT", "/api/config", other);
+      expect(bad.status).toBe(400);
+      expect(bad.json.errors).toEqual([{ path: "roles.implementer.helper.endpoint", message: "retype the user name and password for the new host" }]);
+    }
     // retyped in full: saved as typed
     const typed = structuredClone(r.json.config);
     typed.roles.implementer.helper.endpoint = "http://bob:n3w@127.0.0.1:3/v1";
@@ -549,6 +551,84 @@ describe("ui api", () => {
         expect(seen).toHaveLength(2);
       } finally {
         await new Promise<void>((r) => server.close(() => r()));
+      }
+    });
+
+    /** A /models listener on 127.0.0.1 that records what credentials reached it. */
+    async function listener() {
+      const seen: IncomingHttpHeaders[] = [];
+      const server = createServer((req, res) => {
+        seen.push(req.headers);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "x" }] }));
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      return { port: (server.address() as AddressInfo).port, seen, close: () => new Promise<void>((r) => server.close(() => r())) };
+    }
+
+    it("ui: a draft endpoint never gets a key the saved role doesn't send there: listed bare, with a note to save first", async () => {
+      // the reviewer's reproduction: any variable's value, sent to any address the page names
+      vi.stubEnv("SOME_UNRELATED_SECRET", "s3cr3t-value");
+      vi.stubEnv("PAIRLOOP_TEST_KEY", "sk-saved-key");
+      const l = await listener();
+      try {
+        const r = await api("POST", "/api/models/reviewer", { role: { endpoint: `http://127.0.0.1:${l.port}/v1`, api: "openai", api_key_env: "SOME_UNRELATED_SECRET", model: "x" }, refresh: true });
+        expect(r.status).toBe(200);
+        expect(r.json).toEqual({ source: "endpoint", models: [{ id: "x", label: "x" }], note: "save this role to list models with your key" });
+        expect(l.seen).toHaveLength(1);
+        expect(l.seen[0]!.authorization).toBeUndefined();
+        expect(l.seen[0]!["x-api-key"]).toBeUndefined();
+
+        // the saved role's own key variable, but another address: still bare
+        await writeFile(cfgPath(), (await readFile(cfgPath(), "utf8")).replace("reviewer: { agent: claude-code }", `reviewer: { endpoint: "http://127.0.0.1:1/v1", model: m, api_key_env: PAIRLOOP_TEST_KEY }`));
+        const moved = await api("POST", "/api/models/reviewer", { role: { endpoint: `http://127.0.0.1:${l.port}/v1`, api_key_env: "PAIRLOOP_TEST_KEY", model: "m" }, refresh: true });
+        expect(moved.json.note).toBe("save this role to list models with your key");
+        expect(l.seen[1]!.authorization).toBeUndefined();
+
+        // once saved there, the same draft is asked with the key
+        await writeFile(cfgPath(), (await readFile(cfgPath(), "utf8")).replace("http://127.0.0.1:1/v1", `http://127.0.0.1:${l.port}/v1`));
+        const kept = await api("POST", "/api/models/reviewer", { role: { endpoint: `http://127.0.0.1:${l.port}/v1`, api_key_env: "PAIRLOOP_TEST_KEY", model: "m" }, refresh: true });
+        expect(kept.json).toEqual({ source: "endpoint", models: [{ id: "x", label: "x" }] });
+        expect(l.seen[2]!.authorization).toBe("Bearer sk-saved-key");
+        // and with another variable named, bare again
+        const other = await api("POST", "/api/models/reviewer", { role: { endpoint: `http://127.0.0.1:${l.port}/v1`, api_key_env: "SOME_UNRELATED_SECRET", model: "m" }, refresh: true });
+        expect(other.json.note).toBe("save this role to list models with your key");
+        expect(l.seen[3]!.authorization).toBeUndefined();
+        expect(JSON.stringify(l.seen)).not.toContain("s3cr3t-value");
+      } finally {
+        await l.close();
+      }
+    });
+
+    it("ui: a saved password never goes to another port of the same host; a typed one for a new address isn't sent either", async () => {
+      const l = await listener();
+      try {
+        // the reviewer's reproduction: the masked saved userinfo, moved to a listener on another port
+        await writeFile(cfgPath(), (await readFile(cfgPath(), "utf8")).replace("implementer: { agent: codex }", `implementer: { endpoint: "http://alice:s3cret-pass@127.0.0.1:1/v1", model: m }`));
+        const r = await api("POST", "/api/models/implementer", { role: { endpoint: `http://***@127.0.0.1:${l.port}/v1`, model: "m" }, refresh: true });
+        expect(r.status).toBe(400);
+        expect(r.json).toEqual({ error: "retype the user name and password for the new host" });
+        expect(l.seen).toHaveLength(0);
+        // retyped for the new port: listed, but without the password until the role is saved
+        const typed = await api("POST", "/api/models/implementer", { role: { endpoint: `http://bob:n3w-pass@127.0.0.1:${l.port}/v1`, model: "m" }, refresh: true });
+        expect(typed.json).toEqual({ source: "endpoint", models: [{ id: "x", label: "x" }], note: "save this role to list models with your key" });
+        expect(l.seen[0]!.authorization).toBeUndefined();
+      } finally {
+        await l.close();
+      }
+    });
+
+    it("ui: a draft that is the saved helper's endpoint and key may use them", async () => {
+      vi.stubEnv("PAIRLOOP_TEST_KEY", "sk-helper-key");
+      const l = await listener();
+      try {
+        const helper = `http://127.0.0.1:${l.port}/v1`;
+        await writeFile(cfgPath(), (await readFile(cfgPath(), "utf8")).replace("implementer: { agent: codex }", `implementer: { agent: claude-code, helper: { endpoint: "${helper}", model: m, api_key_env: PAIRLOOP_TEST_KEY } }`));
+        const r = await api("POST", "/api/models/implementer", { role: { endpoint: helper, api_key_env: "PAIRLOOP_TEST_KEY", model: "m" }, refresh: true });
+        expect(r.json).toEqual({ source: "endpoint", models: [{ id: "x", label: "x" }] });
+        expect(l.seen[0]!.authorization).toBe("Bearer sk-helper-key");
+      } finally {
+        await l.close();
       }
     });
 

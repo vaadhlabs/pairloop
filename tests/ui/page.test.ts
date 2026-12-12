@@ -153,6 +153,14 @@ describe("page", () => {
     expect(js).toContain('text: "Refresh"');
   });
 
+  it("page: a list asked without the role's key still shows, with the note that says to save first", async () => {
+    const { modelChoices } = await import("../../ui/app.js");
+    const note = "save this role to list models with your key";
+    const c = modelChoices(undefined, { list: { models: [{ id: "m1", label: "m1" }], source: "endpoint", note } }, true);
+    expect(c).toMatchObject({ loading: false, box: false, note });
+    expect(c.options.map((o: { text: string }) => o.text)).toEqual(["Choose a model", "m1", "Other…"]);
+  });
+
   it("page: a check that could not verify everything shows an amber Check chip, and notes are listed", async () => {
     const { chipState } = await import("../../ui/app.js");
     expect(chipState(null)).toEqual({ cls: "", text: "Not checked", detail: null, notes: [] });

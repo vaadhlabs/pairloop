@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, AgentResult, AgentTask } from "../../src/agents/types.js";
-import { clock, Progress, stderrLine } from "../../src/loop/progress.js";
+import { Progress, stderrLine } from "../../src/loop/progress.js";
+import { took } from "../../src/util/time.js";
 
 const result = (ok = true): AgentResult => ({ ok, exitCode: 0, timedOut: false, stdout: "", stderr: "", durationMs: 0 });
 const task = (): AgentTask => ({ role: "implementer", mode: "edit", cwd: "/x", runDir: "/x", promptFile: "/x/p.md", systemText: "", timeoutMs: 1000 });
@@ -29,11 +30,17 @@ describe("progress reporter", () => {
     vi.useRealTimers();
   });
 
-  it("formats elapsed time as minutes and seconds", () => {
-    expect(clock(41_000)).toBe("0m41s");
-    expect(clock(372_000)).toBe("6m12s");
-    expect(clock(423_000)).toBe("7m03s");
-    expect(clock(3_723_000)).toBe("1h02m03s");
+  it("writes every duration one way: seconds with a tenth under a minute, then minutes and seconds", () => {
+    expect(took(0)).toBe("0.0s");
+    expect(took(700)).toBe("0.7s");
+    expect(took(12_340)).toBe("12.3s");
+    expect(took(41_000)).toBe("41.0s");
+    expect(took(59_940)).toBe("59.9s");
+    // never "60.0s": the minute takes over where the tenth would round up to it
+    expect(took(59_960)).toBe("1m00s");
+    expect(took(372_000)).toBe("6m12s");
+    expect(took(423_000)).toBe("7m03s");
+    expect(took(3_723_000)).toBe("1h02m03s");
   });
 
   it("on a TTY redraws one line in place and clears it before the totals line", async () => {
@@ -76,8 +83,8 @@ describe("progress reporter", () => {
     const p = new Progress({ tty: { write: (s) => writes.push(s) } }, () => {});
     const agent = p.wrap(streaming([{ afterMs: 45_000, tokens: 20 }]), () => "plan");
     await agent.run(task());
-    expect(writes).toContain("\r\x1b[2K[plan] qwen3.8-27b · 0m29s");
-    expect(writes).toContain("\r\x1b[2K[plan] qwen3.8-27b · 0m30s · waiting for the model to start answering (reading the prompt)");
+    expect(writes).toContain("\r\x1b[2K[plan] qwen3.8-27b · 29.0s");
+    expect(writes).toContain("\r\x1b[2K[plan] qwen3.8-27b · 30.0s · waiting for the model to start answering (reading the prompt)");
   });
 
   it("shows a command agent's name and time only", async () => {
@@ -94,7 +101,7 @@ describe("progress reporter", () => {
     const logged: string[] = [];
     const p = new Progress({ line: () => {} }, (m) => logged.push(m));
     await p.wrap(streaming([{ afterMs: 3_000, tokens: 10 }], { ok: false }), () => "build").run(task());
-    expect(logged).toEqual(["[build] ended after 0m03s · 10 tokens"]);
+    expect(logged).toEqual(["[build] ended after 3.0s · 10 tokens"]);
   });
 
   it("logs a line in the middle of a step without tearing the live line", async () => {
@@ -103,7 +110,7 @@ describe("progress reporter", () => {
     p.start("review", "claude-code", false);
     writes.length = 0;
     p.say("warning: something");
-    expect(writes).toEqual(["\r\x1b[2K", "LOG warning: something\n", "\r\x1b[2K[review] claude-code · 0m00s"]);
+    expect(writes).toEqual(["\r\x1b[2K", "LOG warning: something\n", "\r\x1b[2K[review] claude-code · 0.0s"]);
     p.end(true);
   });
 
@@ -114,7 +121,7 @@ describe("progress reporter", () => {
     p.start("build", "claude-code", false);
     writes.length = 0;
     stderrLine("pairloop: warning: x");
-    expect(writes).toEqual(["\r\x1b[2K", "ERR pairloop: warning: x\n", "\r\x1b[2K[build] claude-code · 0m00s"]);
+    expect(writes).toEqual(["\r\x1b[2K", "ERR pairloop: warning: x\n", "\r\x1b[2K[build] claude-code · 0.0s"]);
     p.end(true);
     writes.length = 0;
     stderrLine("after");

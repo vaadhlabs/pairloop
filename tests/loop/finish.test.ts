@@ -23,7 +23,7 @@ describe("finish", () => {
       [entry("implementer", "build", 0, 100), entry("helper", "build", 10, 30), entry("helper", "build", 40, 50)].join("\n") + "\n",
     );
     const lines = await summaryLines(dir, { id: "r1", state: "accepted", verdicts: [] } as unknown as Status, null);
-    expect(lines.find((l) => l.startsWith("Time:"))).toBe("Time: build 100.0s");
+    expect(lines.find((l) => l.startsWith("Time:"))).toBe("Time: build 1m40s");
     expect(lines).toContain("Helper calls: 2, 30.0s");
   });
 

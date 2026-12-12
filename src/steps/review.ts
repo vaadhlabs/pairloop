@@ -198,8 +198,8 @@ function reachSection(files: string[], baseline: TestResult | undefined, environ
   const red = baseline?.ran && (baseline.timedOut || baseline.exitCode !== 0);
   return [
     "## What the implementer can change",
-    `The implementer may write only these paths, and can't run commands or install packages:\n\n${list}`,
-    "Problems that were there before the change, or that need something outside those paths (installing packages, editing files the implementer may not write, the environment), go under `notes` for the person, never in `findings` as must-fix.",
+    `The implementer may write the plan's paths below, plus any path inside the project that a finding names in its \`where\`; it can't run commands or install packages:\n\n${list}`,
+    "So a must-fix may name any file of the project in `where`, and the implementer may change it. Only what the implementer can't do goes under `notes` for the person, never in `findings` as must-fix: installing packages, the environment, running commands, and paths it is refused (outside the project: absolute, `~` or `..` paths).",
     ...(red && environment
       ? [
           "The tests already failed before the change (above), so failing tests alone don't show the change broke something: a failure that is in both outputs goes in `notes`. A must-fix about a test the change broke needs a `check` that runs that test alone, not the whole test command.",
@@ -207,7 +207,7 @@ function reachSection(files: string[], baseline: TestResult | undefined, environ
       : []),
     ...(red && !environment
       ? [
-          "Some tests already failed before the change (above); the prompt may be about them. They ran, so the implementer can make them pass, and the run is only accepted once the test command passes. A failure in both outputs that the change should fix is a must-fix like any other; one the implementer can't reach from the paths above goes in `notes`.",
+          "Some tests already failed before the change (above); the prompt may be about them. They ran, so the implementer can make them pass, and the run is only accepted once the test command passes. A failure in both outputs that the change should fix is a must-fix like any other, with the file to change in `where`.",
         ]
       : []),
   ].join("\n\n");

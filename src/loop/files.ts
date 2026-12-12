@@ -27,9 +27,9 @@ export async function testResult(runDir: string, rec: RoundRecord): Promise<Test
   if (t.members) {
     // a workspace run: each member's output is in its own file, shown under the member's name
     const members = [];
-    for (const m of t.members) members.push({ ...m, outputTail: await tail(`tests-${rec.round}-${m.name}.txt`) });
-    return { ...t, members, outputTail: groupedTail(members) };
+    for (const m of t.members) members.push({ ...m, environment: m.environment === true, outputTail: await tail(`tests-${rec.round}-${m.name}.txt`) });
+    return { ...t, environment: t.environment === true, members, outputTail: groupedTail(members) };
   }
   const { members: _none, ...counts } = t;
-  return { ...counts, outputTail: t.ran ? await tail(`tests-${rec.round}.txt`) : "" };
+  return { ...counts, environment: t.environment === true, outputTail: t.ran ? await tail(`tests-${rec.round}.txt`) : "" };
 }

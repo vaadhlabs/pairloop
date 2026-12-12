@@ -108,6 +108,30 @@ async function hashTree(dir: string, base = dir, out: Record<string, string> = {
 }
 
 describe("worktree mode", () => {
+  it("worktree mode: a run stopped by its tests before any change removes its worktree and points at worktree.setup", async () => {
+    await config();
+    const file = join(root, ".pairloop", "config.yaml");
+    await writeFile(file, (await readFile(file, "utf8")).replace('command: "node check.mjs", timeout_s: 30, baseline: false', `command: "echo 'sh: vitest: command not found'; exit 127", timeout_s: 30, baseline: true`));
+    await writeFile(join(root, "yarn.lock"), "# yarn\n");
+    await git("add", "-A");
+    await git("commit", "-q", "-m", "broken");
+    head = await git("rev-parse", "HEAD");
+    branches = await git("for-each-ref", "refs/heads", "refs/tags");
+    const r = await run({ planner: [], implementer: [], reviewer: [] });
+    expect(r.exitCode).toBe(3);
+    expect(r.status).toMatchObject({ state: "stopped", baseline_due: true, baseline_environment: true });
+    // installing in this worktree would be lost with it: the hint is the setting that installs in every worktree
+    expect(logs).toContain("the worktree has no dependencies installed: set worktree.setup (e.g. yarn install --frozen-lockfile) or worktree.link");
+    expect(logs.some((l) => l.startsWith("Install dependencies"))).toBe(false);
+    // nothing changed: the worktree and its snapshot refs go, and no patch is written
+    expect(existsSync(treeOf(r.runId))).toBe(false);
+    expect(existsSync(join(runDir(r.runId), "result.patch"))).toBe(false);
+    expect(await git("for-each-ref", `refs/pairloop/${r.runId}`)).toBe("");
+    expect(logs).toContain(`[worktree] removed ${treeOf(r.runId)}: the run stopped before any change`);
+    expect(logs.at(-1)).toBe("Fix that, then run the same prompt again (or add --allow-failing-tests to go ahead anyway).");
+    expect(logs.filter((l) => /\b(?:resume|restore|apply|discard)\b|^Patch:|^Worktree:/.test(l))).toEqual([]);
+  });
+
   it("worktree mode: agent edits land in the worktree, not the project", async () => {
     const r = await run(happy);
     expect(r.exitCode).toBe(0);

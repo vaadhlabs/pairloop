@@ -382,7 +382,7 @@ describe("doctor", () => {
     expect(said()).toEqual([`ok   tests: ${baselineNote(false)}`]);
   });
 
-  it("doctor: a model that isn't in the tool's list warns and points at pairloop models; one that is, or a list that failed, doesn't", async () => {
+  it("doctor: a model that isn't in the tool's list warns and points at pairloop models; one that is, a built-in list or a list that failed, doesn't", async () => {
     vi.stubEnv("XDG_CACHE_HOME", dir); // a cache of this test's own
     await fakeBin("claude");
     await fakeBin("codex");
@@ -402,8 +402,8 @@ describe("doctor", () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     await doctorCommand(repo.root);
     const warned = log.mock.calls.flat().map(String).filter((l) => l.includes(".model "));
+    // claude-code's list is built in (opus, sonnet, haiku) and it takes full model ids too, so "opux" isn't flagged
     expect(warned).toEqual([
-      `warn planner: roles.planner.model "opux" isn't one of claude-code's models; see pairloop models planner`,
       `warn escalation: roles.escalation.model "composer-9" isn't one of cursor-agent's models; see pairloop models escalation`,
     ]);
   });
