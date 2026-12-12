@@ -1151,4 +1151,15 @@ describe("loop", () => {
     );
   });
 
+
+  it("a role whose api key variable is unset stops the run before any agent is called", async () => {
+    await config();
+    const cfg = join(root, ".pairloop", "config.yaml");
+    await writeFile(cfg, (await readFile(cfg, "utf8")).replace("implementer: { agent: codex }", "implementer: { agent: codex, auth: api_key, api_key_env: PAIRLOOP_TEST_NO_SUCH_KEY }"));
+    await commitSetup();
+    let called = 0;
+    const counting = { planner: { name: "c", run: async () => (called++, { ok: true, exitCode: 0, timedOut: false, stdout: "", stderr: "", durationMs: 0 }) } } as unknown as Record<RoleName, Agent | null>;
+    await expect(runLoop(root, "x", { agents: counting })).rejects.toThrow("roles.implementer: auth api_key needs the variable PAIRLOOP_TEST_NO_SUCH_KEY, which is not set");
+    expect(called).toBe(0);
+  });
 });

@@ -123,6 +123,8 @@ const configSchema = z
         members: z.record(z.string(), memberWorktreeSchema).default(() => ({})),
       })
       .default(() => ({ ...DEFAULTS.worktree, link: [] as string[], members: {} })),
+    // Unattended runs (the queue worker, bench): true refuses a role that runs on a login instead of an API key.
+    unattended: z.object({ require_api_key: z.boolean().default(false) }).default(() => ({ require_api_key: false })),
     parallel: z.object({ max: z.number().int().min(1).max(8).default(DEFAULTS.parallel.max) }).default(() => ({ ...DEFAULTS.parallel })),
     agents: z.record(z.string(), commandAgentSchema).default(() => ({})),
     prices: z.record(z.string(), priceSchema).default(() => ({})),

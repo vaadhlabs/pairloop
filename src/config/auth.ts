@@ -1,0 +1,58 @@
+import { ROLES, type Config, type RoleConfig, type RoleName } from "./schema.js";
+
+const used = (config: Config): [RoleName, RoleConfig][] =>
+  ROLES.flatMap((r) => {
+    const rc = config.roles[r];
+    return rc === "none" ? [] : [[r, rc] as [RoleName, RoleConfig]];
+  });
+
+/** Roles that run a CLI tool on its sign-in. A role with an endpoint is paid in cash and never counts. */
+export function loginRoles(config: Config): RoleName[] {
+  return used(config)
+    .filter(([, rc]) => rc.agent && !rc.endpoint && rc.auth === "login")
+    .map(([r]) => r);
+}
+
+/** One refusal per api_key role whose key variable is empty or unset. */
+export function missingKeys(config: Config): string[] {
+  return used(config)
+    .filter(([, rc]) => rc.auth === "api_key" && rc.api_key_env && !process.env[rc.api_key_env])
+    .map(([r, rc]) => `roles.${r}: auth api_key needs the variable ${rc.api_key_env}, which is not set`);
+}
+
+/**
+ * What an unattended run (the queue, bench) says about roles on a login: one warning each, or with
+ * unattended.require_api_key one refusal each.
+ */
+export function unattendedLoginLines(config: Config): { lines: string[]; refuse: boolean } {
+  const roles = loginRoles(config);
+  if (config.unattended.require_api_key) {
+    return { refuse: roles.length > 0, lines: roles.map((r) => `roles.${r} uses a login; unattended.require_api_key is on`) };
+  }
+  return {
+    refuse: false,
+    lines: roles.map((r) => {
+      const agent = (config.roles[r] as RoleConfig).agent;
+      return `roles.${r} uses your ${agent} login; unattended runs should use an API key (auth: api_key) — see docs/config.md`;
+    }),
+  };
+}
+
+const LOCAL = /^(localhost|127\.\d+\.\d+\.\d+|\[?::1\]?|0\.0\.0\.0)$/;
+
+/** How a role is paid, for doctor: `your claude-code login (a seat)`, `API key in NAME (cash)`, `endpoint host (cash)`. */
+export function payLine(config: Config, role: RoleName): string | null {
+  const rc = config.roles[role];
+  if (rc === "none") return null;
+  if (rc.endpoint) {
+    let host = "";
+    try {
+      host = new URL(rc.endpoint).hostname;
+    } catch {
+      /* an endpoint that isn't a URL is reported by the role's own check */
+    }
+    return LOCAL.test(host) ? `${role}: endpoint on this machine (free)` : `${role}: endpoint ${host || "(unreadable address)"} (cash)`;
+  }
+  if (rc.auth === "api_key") return `${role}: API key in ${rc.api_key_env ?? "(no variable named)"} (cash)`;
+  return `${role}: your ${rc.agent ?? "tool"} login (a seat)`;
+}

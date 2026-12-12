@@ -49,6 +49,37 @@ const states = async () => Promise.all((await runIds()).map(async (id) => (await
 const refs = async (id: string) => (await execa("git", ["for-each-ref", "--format=%(refname)", `refs/pairloop/${id}/`], { cwd: root })).stdout.split("\n").filter(Boolean);
 
 describe("queue worker", () => {
+  it("worker: warns once about a login role, and refuses it under unattended.require_api_key", async () => {
+    await addQueued(root, "one");
+    expect(await workQueue(root, { log, agents: agents() })).toBe(0);
+    const tail = "; unattended runs should use an API key (auth: api_key) — see docs/config.md";
+    expect(logs.filter((l) => l.includes(" login;"))).toEqual([
+      `queue: roles.planner uses your claude-code login${tail}`,
+      `queue: roles.implementer uses your codex login${tail}`,
+      `queue: roles.reviewer uses your claude-code login${tail}`,
+    ]);
+
+    logs = [];
+    await writeConfig(root, "unattended: { require_api_key: true }");
+    await addQueued(root, "two");
+    await expect(workQueue(root, { log, agents: agents() })).rejects.toThrow("roles.planner uses a login; unattended.require_api_key is on");
+    expect((await listQueued(root)).map((i) => i.state)).toEqual(["waiting"]);
+    expect(await runIds()).toHaveLength(1);
+  });
+
+  it("worker: an unset key variable stops the run before any agent runs", async () => {
+    await writeConfig(root, "");
+    const cfg = join(root, ".pairloop", "config.yaml");
+    await writeFile(cfg, (await readFile(cfg, "utf8")).replace("planner: { agent: claude-code }", "planner: { agent: claude-code, auth: api_key, api_key_env: PAIRLOOP_TEST_NO_SUCH_KEY }"));
+    await addQueued(root, "one");
+    let called = 0;
+    const code = await workQueue(root, { log, agents: agents(() => void called++) });
+    expect(called).toBe(0);
+    expect(code).toBe(1);
+    expect(logs.join("\n")).toContain("roles.planner: auth api_key needs the variable PAIRLOOP_TEST_NO_SUCH_KEY, which is not set");
+    expect((await listQueued(root)).map((i) => i.state)).toEqual(["waiting"]);
+  });
+
   it("worker: two items with max 2 run at once (both started before either ends) and both finish", async () => {
     await addQueued(root, "write the first file");
     await addQueued(root, "write the second file");

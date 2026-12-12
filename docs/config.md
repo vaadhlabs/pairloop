@@ -31,7 +31,7 @@ A role is either a tool or an endpoint.
 | `endpoint` | none | Base URL of an OpenAI-compatible or Anthropic-compatible API. pairloop asks for a streamed answer and reads it as it comes; a server that answers with plain JSON works too. The role's `timeout_s` is the only time limit, however long the model takes to start answering. |
 | `model` | none | Model id. Required when `endpoint` is set without `agent`; left out for an agent, the tool uses its own default. `pairloop models <role>` lists the ids the tool or endpoint offers, and `doctor` warns about one that isn't in that list. |
 | `api_key_env` | none | Name of the environment variable that holds the key. `null` means no key. The key itself is never in the file. |
-| `auth` | `login` | `login` or `api_key`. Says how the tool is paid for. `login` is a subscription sign-in, so its calls count as list price but no cash. `api_key` is billed to a key, so its calls count as cash; it needs `api_key_env`. `doctor` warns when a `login` claude-code role would use `ANTHROPIC_API_KEY` from your environment instead. Endpoint roles always count as cash. |
+| `auth` | `login` | `login` or `api_key`. Says how the tool is paid for. `login` is a subscription sign-in, so its calls count as list price but no cash. `api_key` is billed to a key, so its calls count as cash; it needs `api_key_env`, and pairloop hands the key to the tool through the tool's own variable (`ANTHROPIC_API_KEY` for claude-code, `CURSOR_API_KEY` for cursor-agent), never on the command line. A claude-code role on `api_key` also runs with `--bare`: your plugins, hooks, MCP servers and memory aren't loaded, and `--add-dir` points claude at the folder it runs in so the repo's own CLAUDE.md is still read. A run stops before any agent starts when the variable is empty. `doctor` says how each role is paid, and warns when a `login` claude-code role would use `ANTHROPIC_API_KEY` from your environment instead. Endpoint roles always count as cash. |
 | `api` | `openai` | `openai` or `anthropic`. Only used when there is no `agent`. |
 | `timeout_s` | 1800 | Seconds before the step is stopped. |
 | `extra_args` | none | Extra arguments added to the end of the tool's command line. |
@@ -106,6 +106,12 @@ worktree:
 | Key | Default | Meaning |
 |---|---|---|
 | `max` | 2 | How many worktree runs may be active at once, 1 to 8. One more is refused with the ids of the running ones. A run in your own working tree still goes one at a time. |
+
+## unattended
+
+| Key | Default | Meaning |
+|---|---|---|
+| `require_api_key` | `false` | The queue worker and `bench` start runs nobody is watching. By default they print one line for each role that runs on a tool's sign-in (`roles.planner uses your claude-code login; unattended runs should use an API key (auth: api_key)`), because a login has a seat's limits and can expire mid-run. With `true` they refuse to start while any such role exists. Roles with an endpoint never count. |
 
 ## verify
 

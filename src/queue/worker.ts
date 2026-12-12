@@ -2,6 +2,7 @@ import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "nod
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { loadConfig, loadWorkspaceConfig } from "../config/load.js";
+import { unattendedLoginLines } from "../config/auth.js";
 import { NAME } from "../constants.js";
 import { ensureExcludes } from "../git/git.js";
 import { runLoop, type LoopOptions } from "../loop/orchestrator.js";
@@ -76,7 +77,12 @@ export async function workQueue(root: string, opts: WorkOptions = {}): Promise<n
   // the queue, its runs and their locks: the project's .pairloop, or the workspace's state folder
   const place: QueuePlace = ws ?? root;
   const state = stateOf(place);
-  const max = (ws ? await loadWorkspaceConfig(ws) : await loadConfig(root)).parallel.max;
+  const config = ws ? await loadWorkspaceConfig(ws) : await loadConfig(root);
+  const max = config.parallel.max;
+  // said once for the whole worker, before it takes the lock or any item
+  const login = unattendedLoginLines(config);
+  if (login.refuse) throw new RunRefused(login.lines.join("\n"));
+  for (const l of login.lines) log(`queue: ${l}`);
   await mkdir(queueDir(place), { recursive: true });
   const lockPath = join(queueDir(place), "worker.lock");
   let release: () => Promise<void>;

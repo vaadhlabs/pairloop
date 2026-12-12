@@ -11,6 +11,7 @@ import { assertTopLevel, deleteRunRefs, headCommit, isRepo, listChanges, snapsho
 import { inspectLevel } from "../rules/load.js";
 import { personalRulesDir } from "../rules/personal.js";
 import { clearActiveRun, setActiveRun, updateActiveStatus } from "../run/active.js";
+import { missingKeys } from "../config/auth.js";
 import { RunRefused } from "../run/refused.js";
 import { diffMembers, labelRefs, restoreMembers, runMembers, snapshotMembers, strayEntries, type RunMember } from "../run/members.js";
 import { RUN_ID, acquireLock, acquireLockIn, createRun, lockFile, lockFileIn, newRunId, newRunMarks, readStatus, runDirIn, writeStatus, type RoundRecord, type Status, type Step } from "../run/store.js";
@@ -136,6 +137,9 @@ async function prepare(root: string, opts: LoopOptions): Promise<{ config: Confi
   for (const n of ws?.notes ?? []) opts.log?.(`warning: ${n}`);
   const { config, warnings } = ws ? await loadWorkspaceConfigWithWarnings(ws) : await loadConfigWithWarnings(root);
   for (const w of warnings) opts.log?.(`warning: ${w}`);
+  // before any agent runs: a key variable that isn't set would fail every call of the role, and may cost a try each
+  const unset = missingKeys(config);
+  if (unset.length) throw new RunRefused(unset.join("\n"));
   for (const role of ROLES) {
     const note = helperIgnoredNote(config, role);
     if (note) opts.log?.(`warning: ${note}`);

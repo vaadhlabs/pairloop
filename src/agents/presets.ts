@@ -74,6 +74,12 @@ const model = (task: AgentTask, rc: RoleConfig): string[] => {
   return m ? ["--model", m] : [];
 };
 
+/** The role's key, copied from the variable api_key_env names, under the name the tool reads; nothing for a login role. */
+function keyEnv(rc: RoleConfig, name: string): Record<string, string> {
+  const v = rc.auth === "api_key" && rc.api_key_env ? process.env[rc.api_key_env] : undefined;
+  return v ? { [name]: v } : {};
+}
+
 function jsonField(stdout: string, key: string): unknown {
   try {
     const v = JSON.parse(stdout) as unknown;
@@ -120,6 +126,9 @@ const claudeCode: Preset = {
   argv: (task, rc) => [
     "-p",
     "--output-format", "json",
+    // On an API key claude runs bare: the user's plugins, hooks, MCP servers and memory aren't loaded, and it no longer
+    // finds the project's CLAUDE.md on its own, so --add-dir names the folder it runs in (claude --help, 2.1.148).
+    ...(rc.auth === "api_key" ? ["--bare", "--add-dir", task.cwd] : []),
     ...(task.systemText ? ["--append-system-prompt", task.systemText] : []),
     ...model(task, rc),
     ...(task.mode === "read_only" && task.noTools
@@ -156,6 +165,7 @@ const claudeCode: Preset = {
     return typeof v === "string" ? v : null;
   },
   parseFailure: errorResult,
+  env: (rc) => keyEnv(rc, "ANTHROPIC_API_KEY"),
   // claude 2.1.148: `claude --help` lists --session-id <uuid>, -r/--resume [value] and --fork-session ("When resuming,
   // create a new session ID"). A real `-p --output-format json` reply carries `session_id`, which is the new id of a fork;
   // a resumed call's reply carries it too (checked on a machine, Dec 12).
@@ -247,6 +257,7 @@ const cursorAgent: Preset = {
     return typeof v === "string" ? v : null;
   },
   parseFailure: errorResult,
+  env: (rc) => keyEnv(rc, "CURSOR_API_KEY"),
   // Checked on a machine (Dec 12): the JSON reply carries `usage` with inputTokens, outputTokens, cacheReadTokens and
   // cacheWriteTokens, and no cost. If inputTokens already counts the cached tokens, Cursor's input is overcounted.
   parseUsage: (s) => usageFrom(s, { input: "inputTokens", cacheWrite: "cacheWriteTokens", cacheRead: "cacheReadTokens", output: "outputTokens" }),

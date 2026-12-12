@@ -5,8 +5,9 @@ import { parse } from "yaml";
 import { exportDiffs, renderReport, summarize } from "../bench/report.js";
 import { badName, runOne, type BenchResult } from "../bench/runner.js";
 import { loadTasks, resolveTaskRefs } from "../bench/tasks.js";
+import { missingKeys, unattendedLoginLines } from "../config/auth.js";
 import { ConfigError } from "../config/load.js";
-import { configSchema } from "../config/schema.js";
+import { configSchema, type Config } from "../config/schema.js";
 import { DIR } from "../constants.js";
 import { ensureExcludes, headCommit, listChanges, sweepBenchWorktrees, uncommittedChanges } from "../git/git.js";
 import type { LoopOptions } from "../loop/orchestrator.js";
@@ -18,8 +19,8 @@ export type BenchOptions = { config: string[]; solo?: string[]; repeat: number; 
 /** `agentsFor` is for tests: fresh scripted agents for each run. */
 export type BenchDeps = { agentsFor?: () => LoopOptions["agents"] };
 
-/** The `git.require_clean` a config file asks for; a config that can't be read or is invalid stops the bench before anything starts. */
-async function requiresClean(file: string): Promise<boolean> {
+/** The config a bench arm's file holds; one that can't be read or is invalid stops the bench before anything starts. */
+async function readArm(file: string): Promise<Config> {
   let text: string;
   try {
     text = await readFile(file, "utf8");
@@ -36,7 +37,7 @@ async function requiresClean(file: string): Promise<boolean> {
   if (!parsed.success) {
     throw new ConfigError(`invalid config ${file}:\n${parsed.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("\n")}`);
   }
-  return parsed.data.git.require_clean;
+  return parsed.data;
 }
 
 /** The lock file a running bench holds; the single exit listener removes it, and a bench between runs holds none. */
@@ -65,7 +66,21 @@ export async function benchCommand(root: string, tasksDir: string, opts: BenchOp
     if (exportDir && (await readdir(exportDir).catch(() => [])).length > 0) {
       throw new UserError(`${opts.exportDiffs} is not empty; give --export-diffs a new or empty folder so old diffs don't mix with these`);
     }
-    const cleanNeeded = (await Promise.all(arms.map((a) => requiresClean(a.file)))).some(Boolean);
+    const armConfigs = await Promise.all(arms.map((a) => readArm(a.file)));
+    const cleanNeeded = armConfigs.some((c) => c.git.require_clean);
+    // an unattended run: say which roles run on a login, and stop before anything starts on a missing key or a refused login
+    const refusals: string[] = [];
+    const loginNotes: string[] = [];
+    arms.forEach((a, i) => {
+      const c = armConfigs[i]!;
+      const login = unattendedLoginLines(c);
+      for (const l of login.lines) {
+        if (login.refuse) refusals.push(`${a.name}: ${l}`);
+        else loginNotes.push(`${a.name}: ${l}`);
+      }
+      for (const l of missingKeys(c)) refusals.push(`${a.name}: ${l}`);
+    });
+    if (refusals.length) throw new UserError(refusals.join("\n"));
     const loaded = await loadTasks(resolve(tasksDir)).catch((e: NodeJS.ErrnoException) => {
       if (e.code === "ENOENT") throw new UserError(`no such tasks folder: ${tasksDir}`);
       throw e;
@@ -75,6 +90,7 @@ export async function benchCommand(root: string, tasksDir: string, opts: BenchOp
     const head = await headCommit(root);
     if (!head) throw new UserError("bench needs a commit to test; make one first");
     console.log(`Bench tests the last commit (HEAD ${head.slice(0, 7)}) unless a task names its own base; uncommitted changes are not included.`);
+    for (const n of loginNotes) console.error(n);
     const changed = cleanNeeded ? await uncommittedChanges(root) : [];
     if (changed.length) {
       throw new UserError(`the working tree has uncommitted changes (${listChanges(changed)}); commit or stash them, or set git.require_clean to false in the configs`);

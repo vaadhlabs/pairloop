@@ -95,6 +95,38 @@ describe("bench command", () => {
     }
   });
 
+  it("bench: says once per arm which roles use a login, and refuses them under unattended.require_api_key", async () => {
+    await addTask("a", "true");
+    const cfg = await writeCfg("c.yaml");
+    const strict = await writeCfg("strict.yaml", "unattended: { require_api_key: true }");
+    await commitAll();
+    expect(await benchCommand(root, tasksDir, { config: [cfg], repeat: 1 }, { agentsFor: agentsFor() })).toBe(0);
+    expect(out.filter((l) => l.includes("uses your"))).toEqual([
+      "c: roles.planner uses your claude-code login; unattended runs should use an API key (auth: api_key) — see docs/config.md",
+      "c: roles.implementer uses your codex login; unattended runs should use an API key (auth: api_key) — see docs/config.md",
+      "c: roles.reviewer uses your claude-code login; unattended runs should use an API key (auth: api_key) — see docs/config.md",
+    ]);
+    out.length = 0;
+    const before = await benchIds();
+    expect(await benchCommand(root, tasksDir, { config: [strict], solo: [strict], repeat: 1 }, { agentsFor: agentsFor() })).toBe(1);
+    expect(out.join("\n")).toContain("strict: roles.planner uses a login; unattended.require_api_key is on");
+    expect(out.join("\n")).toContain("solo-strict: roles.implementer uses a login; unattended.require_api_key is on");
+    expect(await benchIds()).toEqual(before);
+  });
+
+  it("bench: an unset key variable stops the bench before any agent runs", async () => {
+    await addTask("a", "true");
+    const cfg = await writeCfg("k.yaml");
+    await writeFile(cfg, (await readFile(cfg, "utf8")).replace("planner: { agent: claude-code }", "planner: { agent: claude-code, auth: api_key, api_key_env: PAIRLOOP_TEST_NO_SUCH_KEY }"));
+    await commitAll();
+    let made = 0;
+    const agentsMade = () => (made++, agentsFor()());
+    expect(await benchCommand(root, tasksDir, { config: [cfg], repeat: 1 }, { agentsFor: agentsMade })).toBe(1);
+    expect(made).toBe(0);
+    expect(out.join("\n")).toContain("k: roles.planner: auth api_key needs the variable PAIRLOOP_TEST_NO_SUCH_KEY, which is not set");
+    expect(await benchIds()).toEqual([]);
+  });
+
   it("bench: refuses without --config", async () => {
     await addTask("a", "true");
     await commitAll();

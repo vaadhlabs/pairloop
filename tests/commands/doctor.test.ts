@@ -627,4 +627,26 @@ describe("doctor speed", () => {
       await s.close();
     }
   });
+
+  it("doctor says how each role is paid", async () => {
+    await writeConfig(repo.root);
+    const file = join(repo.root, ".pairloop", "config.yaml");
+    await writeFile(
+      file,
+      (await readFile(file, "utf8"))
+        .replace("planner: { agent: claude-code }", "planner: { agent: claude-code }")
+        .replace("implementer: { agent: codex }", "implementer: { endpoint: 'http://127.0.0.1:9/v1', model: m }")
+        .replace("reviewer: { agent: claude-code }", "reviewer: { agent: claude-code, auth: api_key, api_key_env: ANTHROPIC_KEY_TEAM }")
+        .replace("escalation: none", "escalation: { endpoint: 'https://api.example.com/v1', model: m }"),
+    );
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await doctorCommand(repo.root);
+    const lines = log.mock.calls.flat().map(String).filter((l) => l.includes(" pay "));
+    expect(lines.map((l) => l.replace(/^ok\s+pay /, ""))).toEqual([
+      "planner: your claude-code login (a seat)",
+      "implementer: endpoint on this machine (free)",
+      "reviewer: API key in ANTHROPIC_KEY_TEAM (cash)",
+      "escalation: endpoint api.example.com (cash)",
+    ]);
+  });
 });

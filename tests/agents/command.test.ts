@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,9 +12,16 @@ const echo = [process.execPath, fileURLToPath(new URL("../fixtures/bin/echo-agen
 const rc = (o: Partial<RoleConfig> = {}): RoleConfig => ({ agent: "x", timeout_s: 60, ...o });
 
 const dirs: string[] = [];
+beforeEach(() => {
+  // a key in the developer's own environment would reach the child and hide what the preset set
+  delete process.env.ANTHROPIC_API_KEY;
+  delete process.env.CURSOR_API_KEY;
+});
 afterEach(async () => {
   delete process.env.ECHO_WRITE;
   delete process.env.PAIRLOOP_TEST_KEY;
+  delete process.env.ANTHROPIC_API_KEY;
+  delete process.env.CURSOR_API_KEY;
   for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true });
 });
 
@@ -29,7 +36,7 @@ async function setup(prompt = "do the thing", over: Partial<AgentTask> = {}): Pr
   };
 }
 
-type Echo = { argv: string[]; stdin: string; openaiKey: string | null };
+type Echo = { argv: string[]; stdin: string; openaiKey: string | null; anthropicKey: string | null; cursorKey: string | null };
 const echoed = (stdout: string) => JSON.parse(stdout) as Echo;
 
 describe("template agent", () => {
@@ -126,6 +133,49 @@ describe("command agent", () => {
     const other = await new CommandAgent("codex", PRESETS.codex!, rc(), echo).run(await setup("p", { mcpConfigPath: "/x/mcp.json" }));
     expect(echoed(other.stdout).argv.filter((a) => a.startsWith("--mcp-config") || a.includes("mcp__"))).toEqual([]);
     expect(Object.entries(PRESETS).filter(([, p]) => p.helperArgs).map(([n]) => n)).toEqual(["claude-code"]);
+  });
+
+  it("claude with auth api_key runs bare with the key in its environment, never on argv", async () => {
+    process.env.PAIRLOOP_TEST_KEY = "sk-test-key";
+    const task = await setup("p");
+    const agent = new CommandAgent("claude-code", PRESETS["claude-code"]!, rc({ auth: "api_key", api_key_env: "PAIRLOOP_TEST_KEY" }), echo);
+    const e = echoed((await agent.run(task)).stdout);
+    expect(e.argv).toEqual(expect.arrayContaining(["--bare", "--add-dir", task.cwd]));
+    expect(e.argv.join(" ")).not.toContain("sk-test-key");
+    // stdout is scrubbed, so a key that comes back hidden is proof the child got exactly that variable
+    expect(e.anthropicKey).toBe("[redacted]");
+    expect(e.cursorKey).toBeNull();
+  });
+
+  it("claude with auth api_key keeps its allowed-tools and no-tools flags next to --bare", async () => {
+    process.env.PAIRLOOP_TEST_KEY = "sk-test-key";
+    const mk = () => new CommandAgent("claude-code", PRESETS["claude-code"]!, rc({ auth: "api_key", api_key_env: "PAIRLOOP_TEST_KEY" }), echo);
+    const review = echoed((await mk().run(await setup("p", { mode: "read_only", noTools: true }))).stdout).argv;
+    expect(review).toEqual(expect.arrayContaining(["--bare", "--tools", "", "--strict-mcp-config"]));
+    const plan = echoed((await mk().run(await setup("p", { mode: "read_only", mcpConfigPath: "/x/mcp.json" }))).stdout).argv;
+    expect(plan).toContain("--bare");
+    expect(plan.filter((a) => a.startsWith("--allowedTools"))).toHaveLength(1);
+  });
+
+  it("claude with auth login is unchanged", async () => {
+    process.env.PAIRLOOP_TEST_KEY = "sk-test-key";
+    const task = await setup("p");
+    const e = echoed((await new CommandAgent("claude-code", PRESETS["claude-code"]!, rc({ api_key_env: "PAIRLOOP_TEST_KEY" }), echo).run(task)).stdout);
+    expect(e.argv).not.toContain("--bare");
+    expect(e.argv).not.toContain("--add-dir");
+    expect(e.anthropicKey).toBeNull();
+  });
+
+  it("cursor-agent with auth api_key gets CURSOR_API_KEY and nothing new on argv", async () => {
+    process.env.PAIRLOOP_TEST_KEY = "sk-test-key";
+    const task = await setup("p");
+    const on = echoed((await new CommandAgent("cursor-agent", PRESETS["cursor-agent"]!, rc({ auth: "api_key", api_key_env: "PAIRLOOP_TEST_KEY" }), echo).run(task)).stdout);
+    expect(on.cursorKey).toBe("[redacted]");
+    expect(on.anthropicKey).toBeNull();
+    expect(on.argv.join(" ")).not.toContain("sk-test-key");
+    expect(on.argv).not.toContain("--bare");
+    const off = echoed((await new CommandAgent("cursor-agent", PRESETS["cursor-agent"]!, rc({ api_key_env: "PAIRLOOP_TEST_KEY" }), echo).run(task)).stdout);
+    expect(off.cursorKey).toBeNull();
   });
 
   it("command: aider argv has --no-auto-commits", async () => {

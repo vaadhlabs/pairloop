@@ -1,7 +1,9 @@
 import { join } from "node:path";
 import { resolveAgent } from "../agents/registry.js";
+import { missingKeys } from "../config/auth.js";
 import { loadConfig } from "../config/load.js";
 import type { LoopOptions } from "../loop/orchestrator.js";
+import { RunRefused } from "../run/refused.js";
 import { createRun, newRunId, type Status } from "../run/store.js";
 import { runAgent } from "../steps/build.js";
 import type { StepContext } from "../steps/plan.js";
@@ -20,6 +22,8 @@ export async function runSolo(
   opts: { signal?: AbortSignal; agents?: LoopOptions["agents"] } = {},
 ): Promise<{ exitCode: 0 | 1; runDir: string; error?: string }> {
   const config = await loadConfig(tree);
+  const unset = missingKeys(config);
+  if (unset.length) throw new RunRefused(unset.join("\n"));
   const agent = opts.agents && "implementer" in opts.agents ? (opts.agents.implementer ?? null) : resolveAgent(config, "implementer");
   const { id, dir } = await createRun(tree, prompt, `solo-${newRunId()}`);
   if (!agent) return { exitCode: 1, runDir: dir, error: "no implementer agent is configured" };

@@ -6,6 +6,7 @@ import { readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { parse } from "yaml";
 import { loadConfigWithWarnings, loadWorkspaceConfigWithWarnings, memberTests, type Config, type RoleName } from "../config/load.js";
+import { payLine } from "../config/auth.js";
 import { ROLES } from "../config/schema.js";
 import { findOnPath, hideUserinfo, splitUserinfo } from "../detect/detect.js";
 import { helperIgnoredNote, helperUnusedNote, roleHelper } from "../helper/wire.js";
@@ -278,6 +279,8 @@ export async function doctorCommand(root: string, ws?: Workspace, opts: { speed?
       if (!r.ok) failed = true;
       else answered.push(role);
       console.log(`${!r.ok ? "FAIL" : r.warn ? "warn" : "ok  "} ${role}: ${r.message}`);
+      const paid = payLine(config, role);
+      if (paid) console.log(`ok   pay ${paid}`);
       for (const note of roleNotes(config, role)) console.log(`warn ${role}: ${note}`);
       const session = role === "escalation" ? null : sessionNote(config, role);
       if (session) console.log(`warn ${session}`);

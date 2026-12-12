@@ -34,6 +34,14 @@ roles:
 
 Real-tool smoke run: `tests/e2e/smoke.test.ts` runs a whole loop against whatever tools are installed. It only runs when `PAIRLOOP_E2E=1` is set, because it uses paid tools. Results of that run are not recorded here yet.
 
+### Running on an API key
+
+Set `auth: api_key` and `api_key_env: <VARIABLE>` on a role and pairloop reads the key from that variable and passes it to the tool in the tool's own environment variable: `ANTHROPIC_API_KEY` for claude-code, `CURSOR_API_KEY` for cursor-agent. The key is never on the command line and is hidden from the logs. If the variable is empty the run stops before any agent runs and says which one.
+
+claude-code on an API key also gets `--bare`. With `--bare` claude doesn't load your plugins, hooks, MCP servers or memory, so an unattended run behaves the same on any machine. It also stops finding the project's CLAUDE.md by itself, so pairloop adds `--add-dir` naming the folder the agent runs in (the worktree, or the workspace folder), and the repo's CLAUDE.md is read from there. With `auth: login` nothing changes.
+
+The queue worker and `bench` start runs nobody watches. They print a line for each role still on a login, and `unattended.require_api_key: true` in the config makes them refuse instead (see [config.md](config.md)). `pairloop doctor` prints how each role is paid: your login (a seat), an API key (cash), or an endpoint (cash, or free on this machine).
+
 ### On Windows
 
 npm installs these tools as `.cmd` files, and Windows can't pass an argument with a line break to one of those. So on Windows a tool that normally gets the prompt as an argument (`cursor-agent`, `grok`, `gemini`, `agy`, `opencode`, and `{prompt}` in your own agent) gets one line instead: "Read the task in <path> and do it.", where the file holds the rules and the prompt. `claude-code` gets its rules through `--append-system-prompt-file` rather than `--append-system-prompt`. `codex` and `aider` work the same as elsewhere. On macOS and Linux nothing changes.

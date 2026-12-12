@@ -37,7 +37,7 @@ describe("doctor --workspace", () => {
     expect(await doctorCommand(ws.folder, ws)).toBe(1); // nothing answers at the endpoint
     const text = out.join("\n");
     // the roles are checked once, from the workspace's config
-    expect(text.match(/ planner: /g)).toHaveLength(1);
+    expect(text.match(/(?:ok  |FAIL|warn) planner: /g)).toHaveLength(1);
     expect(text).toMatch(/FAIL planner: no answer from http:\/\/127\.0\.0\.1:1\/v1/);
     expect(text).toMatch(new RegExp(`member api: ${join(folder, "api").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}, branch \\S+, clean`));
     expect(text).toMatch(/member web: .*, branch \S+, changed/);
