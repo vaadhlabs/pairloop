@@ -49,9 +49,10 @@ export async function writeHelperFiles(
   step: HelperStep,
   helper: { endpoint: string; model: string; api?: "openai" | "anthropic" | undefined; api_key_env?: string | null | undefined },
   members?: ReadonlyArray<{ name: string; tree: string }>,
+  cost?: { auth: "login" | "api_key"; prices: Config["prices"] },
 ): Promise<string> {
   const listed = members ? { members: members.map((m) => ({ name: m.name, tree: m.tree })) } : {};
-  await writeAtomic(join(runDir, "helper.json"), JSON.stringify({ root, ...listed, ...helper, step }, null, 2) + "\n");
+  await writeAtomic(join(runDir, "helper.json"), JSON.stringify({ root, ...listed, ...helper, ...(cost ?? {}), step }, null, 2) + "\n");
   const server: Record<string, unknown> = {
     command: process.execPath,
     args: [cliEntry(), "helper", "--run-dir", runDir],

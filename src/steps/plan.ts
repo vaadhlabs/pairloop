@@ -1,4 +1,5 @@
 import { rm, readFile, writeFile } from "node:fs/promises";
+import { costFields } from "../cost/log.js";
 import { join } from "node:path";
 import type { Agent, AgentResult } from "../agents/types.js";
 import type { Config, RoleName } from "../config/schema.js";
@@ -231,7 +232,7 @@ export async function runPlanner(ctx: StepContext, opts: { feedback?: string } =
       started: started.toISOString(),
       ended: new Date().toISOString(),
       exit: res.exitCode,
-      cost_usd: res.costUsd ?? null,
+      ...costFields(res, rc, ctx.config.prices),
       ...(error ? { note: "re-asked for a plan in the right format" } : {}),
     });
     const saved = await saveOutput(ctx.runDir, "plan", 1, res);

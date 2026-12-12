@@ -106,7 +106,16 @@ export type LogEntry = {
   started: string;
   ended: string;
   exit: number | null;
+  /** The model the call used, when known. */
+  model?: string;
+  /** Tokens the call used; a kind the tool didn't report is null. Left out when the tool reported none. */
+  tokens?: { input: number | null; cache_write: number | null; cache_read: number | null; output: number | null };
+  /** What the call would cost at list price (the tool's own figure, or tokens at the price table). */
   cost_usd?: number | null;
+  /** What the call cost in cash: 0 on a subscription sign-in, the list price on an API key or a hosted endpoint. */
+  cash_usd?: number | null;
+  /** Where cost_usd came from. */
+  priced?: "tool" | "table" | "local" | "unpriced";
   note?: string;
 };
 

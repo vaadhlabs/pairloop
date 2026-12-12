@@ -1,4 +1,5 @@
 import { readdir, readFile, writeFile } from "node:fs/promises";
+import { costFields } from "../cost/log.js";
 import { join } from "node:path";
 import type { Agent, AgentResult } from "../agents/types.js";
 import { DEFAULTS, type RoleName } from "../config/schema.js";
@@ -25,7 +26,7 @@ async function runAgent(
   // in a workspace run the helper reads the members' files, by paths that start with the member's name
   const members = ctx.workspace ? ctx.members : undefined;
   const mcpFile =
-    helper && helperSupported(ctx.config, o.role) ? await writeHelperFiles(ctx.runDir, ctx.root, o.step as HelperStep, helper, members) : undefined;
+    helper && helperSupported(ctx.config, o.role) ? await writeHelperFiles(ctx.runDir, ctx.root, o.step as HelperStep, helper, members, { auth: role?.auth ?? "login", prices: ctx.config.prices }) : undefined;
   const started = new Date();
   let res: AgentResult;
   try {
@@ -54,7 +55,7 @@ async function runAgent(
     started: started.toISOString(),
     ended: new Date().toISOString(),
     exit: res.exitCode,
-    cost_usd: res.costUsd ?? null,
+    ...costFields(res, role ?? { auth: "login" as const }, ctx.config.prices),
     ...(o.note ? { note: o.note } : {}),
   });
   return { ...res, savedTo };

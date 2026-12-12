@@ -1,4 +1,5 @@
 import { readFile, writeFile } from "node:fs/promises";
+import { costFields } from "../cost/log.js";
 import { join } from "node:path";
 import { z } from "zod";
 import type { AgentResult } from "../agents/types.js";
@@ -299,7 +300,7 @@ export async function runReviewer(
       started: started.toISOString(),
       ended: new Date().toISOString(),
       exit: res.exitCode,
-      cost_usd: res.costUsd ?? null,
+      ...costFields(res, rc, ctx.config.prices),
       ...(error ? { note: "re-asked for findings in the right format" } : {}),
     });
     const saved = await saveOutput(ctx.runDir, "review", round, res);

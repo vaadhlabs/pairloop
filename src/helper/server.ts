@@ -9,7 +9,8 @@ import { chat, fileList, scrub } from "../agents/endpoint.js";
 import { readMemberFiles, readVisibleFiles } from "../agents/visible.js";
 import { NAME } from "../constants.js";
 import { splitUserinfo } from "../detect/detect.js";
-import { appendLog } from "../run/store.js";
+import { costFields } from "../cost/log.js";
+import { appendLog, type LogEntry } from "../run/store.js";
 import { VERSION } from "../version.js";
 
 /** Shortest secret that is hidden inside a successful answer. */
@@ -26,6 +27,9 @@ const HelperConfig = z.object({
   model: z.string().min(1),
   api: z.enum(["openai", "anthropic"]).optional(),
   api_key_env: z.string().nullable().optional(),
+  auth: z.enum(["login", "api_key"]).default("login"),
+  /** the price table overrides of the run's config (`prices`), as written there */
+  prices: z.record(z.string(), z.object({ input: z.number(), cache_write: z.number(), cache_read: z.number(), output: z.number() })).default(() => ({})),
   /** the loop step the calls are logged under */
   step: z.enum(["build", "fix", "escalate"]).default("build"),
 });
@@ -81,7 +85,7 @@ export async function startHelperServer(opts: {
   const cfg = await readHelperConfig(runDir);
   const server = new McpServer({ name: `${NAME}-helper`, version: VERSION });
 
-  async function log(started: Date, ok: boolean, note: string): Promise<void> {
+  async function log(started: Date, ok: boolean, note: string, cost: Pick<LogEntry, "model" | "tokens" | "cost_usd" | "cash_usd" | "priced"> = {}): Promise<void> {
     await appendLog(runDir, {
       role: "helper",
       agent: cfg.model,
@@ -89,12 +93,13 @@ export async function startHelperServer(opts: {
       started: started.toISOString(),
       ended: new Date().toISOString(),
       exit: ok ? 0 : 1,
+      ...cost,
       note,
     }).catch(() => {});
   }
 
   /** Sends the model one request. The key is read from its variable on every call; answers and errors are scrubbed of it. */
-  async function ask(user: string): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+  async function ask(user: string): Promise<{ ok: true; text: string; cost: Pick<LogEntry, "model" | "tokens" | "cost_usd" | "cash_usd" | "priced"> } | { ok: false; error: string }> {
     let key = "";
     if (cfg.api_key_env) {
       key = process.env[cfg.api_key_env] ?? "";
@@ -106,7 +111,8 @@ export async function startHelperServer(opts: {
     if (!r.text.trim()) return { ok: false, error: "empty reply from the helper model" };
     // Local endpoints use dummy keys such as "ollama"; hiding those would garble ordinary answers.
     const long = (x: string) => (x.length >= MIN_ANSWER_SECRET ? x : "");
-    return { ok: true, text: scrub(r.text, [long(key), ...secrets.map(long)], fragments.filter((f) => f.length >= MIN_ANSWER_SECRET)) };
+    const cost = costFields({ ...(r.usage ? { usage: r.usage } : {}), model: cfg.model }, { endpoint: cfg.endpoint, auth: cfg.auth, model: cfg.model }, cfg.prices);
+    return { ok: true, text: scrub(r.text, [long(key), ...secrets.map(long)], fragments.filter((f) => f.length >= MIN_ANSWER_SECRET)), cost };
   }
 
   /** The files section of a prompt and the notes for paths that weren't shown. */
@@ -153,7 +159,7 @@ export async function startHelperServer(opts: {
         } else prompt += await fileList(cfg.root, cfg.members);
         const r = await ask(prompt);
         if (!r.ok) return failed(started, "helper_search", r.error);
-        await log(started, true, `helper_search: ${paths?.length ?? 0} paths`);
+        await log(started, true, `helper_search: ${paths?.length ?? 0} paths`, r.cost);
         return reply(withNotes(r.text, notes));
       } catch (e) {
         return failed(started, "helper_search", e instanceof Error ? e.message : String(e));
@@ -175,7 +181,7 @@ export async function startHelperServer(opts: {
         if (!f.shown) return failed(started, "helper_read", withNotes("none of the paths could be shown", f.notes));
         const r = await ask(`${intro}\n\n---\nFiles:\n\n${f.section}\n`);
         if (!r.ok) return failed(started, "helper_read", r.error);
-        await log(started, true, `helper_read: ${f.shown} of ${paths.length} paths`);
+        await log(started, true, `helper_read: ${f.shown} of ${paths.length} paths`, r.cost);
         return reply(withNotes(r.text, f.notes));
       } catch (e) {
         return failed(started, "helper_read", e instanceof Error ? e.message : String(e));

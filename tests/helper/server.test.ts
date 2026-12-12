@@ -20,6 +20,7 @@ let runDir: string;
 let server: Server;
 let seen: Seen[];
 let reply: (s: Seen) => string;
+let usage: Record<string, number> | undefined;
 let client: Client;
 
 const textOf = (r: unknown) => (r as { content: { text: string }[] }).content.map((c) => c.text).join("\n");
@@ -46,6 +47,7 @@ beforeEach(async () => {
   await writeFile(join(repo.root, "secrets/k.txt"), "TOP_SECRET_VALUE=in-secrets-dir\n");
   seen = [];
   reply = () => "the helper answer";
+  usage = undefined;
   server = createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
@@ -53,7 +55,7 @@ beforeEach(async () => {
       const s: Seen = { headers: req.headers, body: JSON.parse(raw) };
       seen.push(s);
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ choices: [{ message: { content: reply(s) } }] }));
+      res.end(JSON.stringify({ choices: [{ message: { content: reply(s) } }], ...(usage ? { usage } : {}) }));
     });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -246,5 +248,24 @@ describe("helper wiring in the built package", () => {
     const entry = wire.cliEntry();
     expect(existsSync(entry)).toBe(true);
     expect(entry.replace(/\\/g, "/")).toMatch(/dist\/cli\.js$/);
+  });
+
+  it("helper: a call to a hosted endpoint is logged with its tokens and price", async () => {
+    usage = { prompt_tokens: 1000, completion_tokens: 100 };
+    // 0.0.0.0 reaches the fake server but is not a local address to pairloop, so the call is priced like a hosted one
+    await connect({ endpoint: `http://0.0.0.0:${(server.address() as AddressInfo).port}/v1`, model: "glm-5.3" });
+    await client.callTool({ name: "helper_search", arguments: { question: "q" } });
+    const entry = JSON.parse((await readFile(join(runDir, "log.jsonl"), "utf8")).trim().split("\n")[0]!);
+    expect(entry).toMatchObject({ role: "helper", model: "glm-5.3", priced: "table", tokens: { input: 1000, output: 100 } });
+    expect(entry.cost_usd).toBeCloseTo((1000 * 1.4) / 1e6 + (100 * 4.4) / 1e6, 8);
+    expect(entry.cash_usd).toBeCloseTo(entry.cost_usd, 12);
+  });
+
+  it("helper: a local endpoint is logged at no cost", async () => {
+    usage = { prompt_tokens: 1000, completion_tokens: 100 };
+    await connect();
+    await client.callTool({ name: "helper_search", arguments: { question: "q" } });
+    const entry = JSON.parse((await readFile(join(runDir, "log.jsonl"), "utf8")).trim().split("\n")[0]!);
+    expect(entry).toMatchObject({ priced: "local", cost_usd: 0, cash_usd: 0 });
   });
 });

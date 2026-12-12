@@ -1,3 +1,4 @@
+import type { Config } from "../config/schema.js";
 import { isLocalEndpoint } from "../util/local.js";
 import { findPrice, type ModelPrice } from "./prices.js";
 import type { Usage } from "./usage.js";
@@ -36,4 +37,11 @@ export function costOfCall(a: {
   }
   const cashUsd = listUsd === null ? null : a.endpoint || a.auth === "api_key" ? listUsd : 0;
   return { listUsd, cashUsd, source };
+}
+
+/** The config's `prices` (snake_case) as the camelCase prices `findPrice` reads. */
+export function pricesFromConfig(p: Config["prices"]): Record<string, ModelPrice> {
+  return Object.fromEntries(
+    Object.entries(p).map(([k, v]) => [k, { input: v.input, cacheWrite: v.cache_write, cacheRead: v.cache_read, output: v.output }]),
+  );
 }
