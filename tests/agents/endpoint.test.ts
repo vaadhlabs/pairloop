@@ -974,6 +974,43 @@ describe("endpoint usage", () => {
     expect(s.bodies[1].body.stream_options).toBeUndefined();
   });
 
+  it("an Anthropic-style gateway that refuses the cache_control block is asked again with a plain string system", async () => {
+    const s = await raw((_req, res, body) => {
+      if (typeof body.system !== "string") {
+        res.writeHead(400, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ error: { message: "system: Input should be a valid string; cache_control is not supported" } }));
+      }
+      res.writeHead(200, sse);
+      res.end(anChunk("hi") + an("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } }) + an("message_stop", {}));
+    });
+    const res = await new EndpointAgent({ endpoint: s.base, model: "claude-x", api: "anthropic" }).run(await task());
+    expect(res.ok).toBe(true);
+    expect(res.stdout).toBe("hi");
+    expect(s.bodies).toHaveLength(2);
+    expect(s.bodies[0].body.system).toEqual([{ type: "text", text: "SYS", cache_control: { type: "ephemeral" } }]);
+    expect(s.bodies[1].body.system).toBe("SYS");
+    expect(s.bodies[1].body.messages).toEqual([{ role: "user", content: "PROMPT" }]);
+  });
+
+  it("an Anthropic-style 400 that names neither system nor cache_control is not asked again", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "max_tokens: too large" } }));
+    });
+    const r = await chat({ endpoint: s.base, api: "anthropic" }, "", "m", "SYS", "hi", opts);
+    expect(r.ok).toBe(false);
+    expect(s.bodies).toHaveLength(1);
+  });
+
+  it("an OpenAI-style body never carries cache_control", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.end(`${oaChunk("hi")}data: [DONE]\n\n`);
+    });
+    await new EndpointAgent({ endpoint: s.base, model: "m1" }).run(await task());
+    expect(JSON.stringify(s.bodies[0].body)).not.toContain("cache_control");
+  });
+
   it("a 400 that doesn't mention stream_options is not asked again", async () => {
     const s = await raw((_req, res) => {
       res.writeHead(400, { "content-type": "application/json" });

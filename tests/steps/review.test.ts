@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FakeAgent } from "../../src/agents/fake.js";
 import { configSchema } from "../../src/config/schema.js";
 import type { Plan, StepContext } from "../../src/steps/plan.js";
-import { ReviewError, parseReview, renderRound, reviewRound, runReviewer, type Review } from "../../src/steps/review.js";
+import { MAX_NEED_FILES, ReviewError, parseNeedFiles, parseReview, renderRound, reviewRound, runReviewer, type Review } from "../../src/steps/review.js";
 import type { Agent, AgentTask } from "../../src/agents/types.js";
 import type { TestResult } from "../../src/steps/tests.js";
 import { makeRepo } from "../helpers/repo.js";
@@ -65,7 +65,7 @@ describe("review with a helper", () => {
     await runReviewer(c, 1, { plan: p, diff: "d", tests });
     expect(tasks[0]!.mode).toBe("read_only");
     expect(tasks[0]!.mcpConfigPath).toBe(join(runDir, "mcp-review.json"));
-    expect(tasks[0]!.systemText.endsWith("Use the pairloop-helper tools for searching and reading files; write the code yourself.")).toBe(true);
+    expect(tasks[0]!.systemText.endsWith("Use the pairloop-helper tools for searching and reading files.")).toBe(true);
     await expect(readFile(join(runDir, "mcp-review.json"), "utf8")).rejects.toThrow();
   });
 
@@ -536,6 +536,30 @@ describe("review", () => {
       const { c } = oneCall([{ output: need("a.ts") }, { output: need("a.ts") }, { output: need("a.ts") }]);
       const r = await runReviewer(c, 1, { plan, diff: "d", tests });
       expect(r.verdict).toBe("ask_human");
+    });
+
+    it("an empty need_files list doesn't use up the ask: it is a wrong format, and the reviewer can still ask", async () => {
+      expect(parseNeedFiles(need())).toBeUndefined();
+      expect(parseNeedFiles(need("a.ts", " a.ts ", "b.ts"))).toEqual(["a.ts", "b.ts"]);
+      await writeFile(join(repo.root, "a.ts"), "export const a = 1;\n");
+      const { c, prompts } = oneCall([{ output: need() }, { output: need("a.ts") }, { output: accept }]);
+      const r = await runReviewer(c, 1, { plan, diff: "d", tests });
+      expect(r.verdict).toBe("accept");
+      expect(prompts).toHaveLength(3);
+      expect(prompts[1]).toContain("rejected");
+      expect(prompts[2]).toContain("## Files you asked for");
+      expect(prompts[2]).toContain("export const a = 1;");
+    });
+
+    it("one ask sends at most MAX_NEED_FILES files and names the rest as not shown", async () => {
+      const paths = Array.from({ length: MAX_NEED_FILES + 3 }, (_, i) => `f${i}.ts`);
+      for (const p of paths) await writeFile(join(repo.root, p), `// ${p}\n`);
+      const { c, prompts } = oneCall([{ output: need(...paths) }, { output: accept }]);
+      await runReviewer(c, 1, { plan, diff: "d", tests });
+      const second = prompts[1]!;
+      expect(second).toContain(`// f${MAX_NEED_FILES - 1}.ts`);
+      expect(second).not.toContain(`// f${MAX_NEED_FILES}.ts`);
+      expect(second).toContain(`\`f${MAX_NEED_FILES + 2}.ts\`: over the limit of ${MAX_NEED_FILES} files for one ask`);
     });
 
     it("in agent mode a need_files answer is just a bad answer", async () => {

@@ -90,6 +90,14 @@ function probeReason(stdout: string, code: number | null): string {
   return stdout.trim() ? "the check printed something unreadable" : "the check printed nothing";
 }
 
+/** The four token counts from a JSON reply's `usage` object, under the tool's own key names; null without one. */
+function usageFrom(stdout: string, keys: { input: string; cacheWrite: string; cacheRead: string; output: string }): Usage | null {
+  const u = jsonField(stdout, "usage");
+  if (!u || typeof u !== "object") return null;
+  const n = (k: string) => (typeof (u as Record<string, unknown>)[k] === "number" ? ((u as Record<string, unknown>)[k] as number) : null);
+  return { input: n(keys.input), cacheWrite: n(keys.cacheWrite), cacheRead: n(keys.cacheRead), output: n(keys.output) };
+}
+
 /** The `result` text of a JSON reply that says `is_error: true`; null for anything else. */
 function errorResult(stdout: string): string | null {
   if (jsonField(stdout, "is_error") !== true) return null;
@@ -104,7 +112,8 @@ const claudeCode: Preset = {
   checkedOutsideRepo: true,
   verified: true,
   readOnly: true,
-  // `claude --help` lists --tools <tools...>, and "" disables all tools.
+  // `claude --help` lists --tools <tools...>, and "" disables all tools. Checked on a machine (2.1.148, Dec 12): a
+  // `-p --output-format json --tools ""` call still returns its answer in `result`.
   canDisableTools: true,
   promptVia: "stdin",
   rulesVia: "flag",
@@ -114,7 +123,9 @@ const claudeCode: Preset = {
     ...(task.systemText ? ["--append-system-prompt", task.systemText] : []),
     ...model(task, rc),
     ...(task.mode === "read_only" && task.noTools
-      ? ["--tools", ""]
+      ? // --tools covers only the built-in set; --strict-mcp-config with no --mcp-config also leaves out the user's and
+        // the project's MCP servers, so the call has no tools at all and pays for no tool schemas (claude --help, 2.1.148)
+        ["--tools", "", "--strict-mcp-config"]
       : task.mode === "read_only"
       ? [
           // --allowedTools only pre-approves; user settings can widen it, and git's --output flag
@@ -132,23 +143,22 @@ const claudeCode: Preset = {
           ...(task.readRoots?.rules.length ? ["--allowedTools", task.readRoots.rules.join(",")] : []),
         ]),
   ],
+  // Checked on a machine (2.1.148, Haiku, Dec 12): `total_cost_usd` and `usage` are for that call alone, a resumed call
+  // included (a first call $0.132, its resume $0.166, which was its own 132k cache-write tokens), so no running total is
+  // subtracted. A resumed call writes the conversation to the cache rather than reading it back.
   parseCost: (s) => {
     const v = jsonField(s, "total_cost_usd");
     return typeof v === "number" ? v : null;
   },
-  parseUsage: (s) => {
-    const u = jsonField(s, "usage");
-    if (!u || typeof u !== "object") return null;
-    const n = (k: string) => (typeof (u as Record<string, unknown>)[k] === "number" ? ((u as Record<string, unknown>)[k] as number) : null);
-    return { input: n("input_tokens"), cacheWrite: n("cache_creation_input_tokens"), cacheRead: n("cache_read_input_tokens"), output: n("output_tokens") };
-  },
+  parseUsage: (s) => usageFrom(s, { input: "input_tokens", cacheWrite: "cache_creation_input_tokens", cacheRead: "cache_read_input_tokens", output: "output_tokens" }),
   parseOutput: (s) => {
     const v = jsonField(s, "result");
     return typeof v === "string" ? v : null;
   },
   parseFailure: errorResult,
   // claude 2.1.148: `claude --help` lists --session-id <uuid>, -r/--resume [value] and --fork-session ("When resuming,
-  // create a new session ID"). A real `-p --output-format json` reply carries `session_id`, which is the new id of a fork.
+  // create a new session ID"). A real `-p --output-format json` reply carries `session_id`, which is the new id of a fork;
+  // a resumed call's reply carries it too (checked on a machine, Dec 12).
   sessions: {
     start: (id) => ["--session-id", id],
     resume: (id) => ["--resume", id],
@@ -237,9 +247,14 @@ const cursorAgent: Preset = {
     return typeof v === "string" ? v : null;
   },
   parseFailure: errorResult,
+  // Checked on a machine (Dec 12): the JSON reply carries `usage` with inputTokens, outputTokens, cacheReadTokens and
+  // cacheWriteTokens, and no cost. If inputTokens already counts the cached tokens, Cursor's input is overcounted.
+  parseUsage: (s) => usageFrom(s, { input: "inputTokens", cacheWrite: "cacheWriteTokens", cacheRead: "cacheReadTokens", output: "outputTokens" }),
   // cursor-agent 2026.04.17-787b533: `--help` lists `create-chat` ("Create a new empty chat and return its ID") and
   // `--resume [chatId]`. `cursor-agent create-chat` makes no model call and prints just the id on one line, e.g.
-  // 6e0b6868-4fe5-4125-9680-707af638f135. There is no fork.
+  // 6e0b6868-4fe5-4125-9680-707af638f135. There is no fork. Checked on a machine (Dec 12): `--resume` on a fresh
+  // create-chat id works, and the reply carries `session_id`. `--resume` with an id cursor doesn't know silently starts
+  // an empty chat under that id (exit 0, no error), so a chat that is gone can't be told apart and never falls back.
   sessions: {
     create: { argv: ["create-chat"], parse: (s) => s.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? null },
     start: (id) => ["--resume", id],

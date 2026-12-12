@@ -89,12 +89,13 @@ describe("command agent", () => {
     expect(e.stdin).toBe("plan it");
   });
 
-  it("command: claude-code with noTools passes --tools \"\" and none of the read-only tool flags", async () => {
+  it("command: claude-code with noTools passes --tools \"\" --strict-mcp-config and none of the read-only tool flags", async () => {
     const task = await setup("review it", { mode: "read_only", role: "reviewer", noTools: true });
     const agent = new CommandAgent("claude-code", PRESETS["claude-code"]!, rc(), echo);
     expect(agent.canDisableTools).toBe(true);
     const argv = echoed((await agent.run(task)).stdout).argv;
-    expect(argv.slice(argv.indexOf("--tools"), argv.indexOf("--tools") + 2)).toEqual(["--tools", ""]);
+    expect(argv.slice(argv.indexOf("--tools"), argv.indexOf("--tools") + 3)).toEqual(["--tools", "", "--strict-mcp-config"]);
+    expect(argv.some((a) => a.startsWith("--mcp-config"))).toBe(false);
     expect(argv).not.toContain("--allowedTools");
     expect(argv).not.toContain("--disallowedTools");
   });
@@ -301,6 +302,30 @@ describe("command agent on Windows", () => {
     const r = await new CommandAgent("claude-code", PRESETS["claude-code"]!, rc(), [process.execPath, script]).run(await setup());
     expect(r.ok).toBe(false);
     expect(r.usage).toEqual({ input: 5, cacheWrite: 0, cacheRead: 0, output: 1 });
+  });
+
+  // a real `cursor-agent -p --output-format json` reply, Dec 12
+  const CURSOR_REPLY = `{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"19958f24-8e14-4886-9e50-44f507a62f91","usage":{"inputTokens":18387,"outputTokens":134,"cacheReadTokens":512,"cacheWriteTokens":0}}`;
+
+  it("cursor-agent usage comes from the camel-case usage in its JSON, and it reports no cost", () => {
+    const p = PRESETS["cursor-agent"]!;
+    expect(p.parseUsage!(CURSOR_REPLY)).toEqual({ input: 18387, cacheWrite: 0, cacheRead: 512, output: 134 });
+    expect(p.parseOutput!(CURSOR_REPLY)).toBe("ok");
+    expect(p.parseCost).toBeUndefined();
+    expect(p.parseUsage!(`{"result":"ok","usage":{"inputTokens":10,"outputTokens":2}}`)).toEqual({ input: 10, cacheWrite: null, cacheRead: null, output: 2 });
+    expect(p.parseUsage!(`{"result":"ok"}`)).toBeNull();
+    expect(p.parseUsage!("not json")).toBeNull();
+  });
+
+  it("cursor-agent result carries usage from its JSON", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pairloop-usage-"));
+    dirs.push(dir);
+    const script = join(dir, "cursor.mjs");
+    await writeFile(script, `process.stdout.write(${JSON.stringify(CURSOR_REPLY)});`);
+    const res = await new CommandAgent("cursor-agent", PRESETS["cursor-agent"]!, rc({ agent: "cursor-agent" }), [process.execPath, script]).run(await setup());
+    expect(res.ok).toBe(true);
+    expect(res.usage).toEqual({ input: 18387, cacheWrite: 0, cacheRead: 512, output: 134 });
+    expect(res.costUsd).toBeUndefined();
   });
 
   it("command: is_error false with exit 0 stays ok", async () => {

@@ -640,30 +640,38 @@ async function reviewStep(run: Run, final: boolean): Promise<Step> {
   run.log(`[${step}] ${agentName(run, "reviewer")}`);
   const ask = (fresh: boolean) =>
     readOnly(run.members, run.status.id, "reviewer", () => reviewRound(run.ctx, status.round, input, fresh ? { fresh } : {}), heads(run), treeOpts(run), dropOwnSession(run, "reviewer"));
-  let review: Review;
-  try {
-    const first = await ask(false);
-    review = first.review;
-    // a reviewer that carried earlier history may lean on it; before accepting, one in a new session judges it afresh
-    if (run.config.review.fresh_final && first.carried && accepts(review)) {
-      run.log(`[${step}] fresh final review`);
-      review = (await ask(true)).review;
-      await actOnFinal(run.dir, status.round);
+  const asked = async (fresh: boolean) => {
+    try {
+      return await ask(fresh);
+    } catch (e) {
+      if (e instanceof ReviewError && !run.signal?.aborted) throw new Stop(e.message);
+      throw e;
     }
-  } catch (e) {
-    if (e instanceof ReviewError && !run.signal?.aborted) throw new Stop(e.message);
-    throw e;
-  }
-  if (run.signal?.aborted) throw new Aborted();
+  };
   // with --allow-failing-tests: the tests (or members) that couldn't run before the change and still can't
   const untestable = stillUntestable(status, rec.tests);
-  // before the checks run: a test-command check can't settle anything for those
-  const before = await testsFailedBeforeNotes(run.ctx, review, status.round, untestable);
-  review = before.review;
-  for (const f of before.moved) run.log(`[${final ? "final review" : "review"}] ${f.id} ${f.title}: the tests already failed before the change, so it goes in the notes for you`);
-  review = await verifyOrRestore(run.ctx, review, status.round);
-  // they don't gate the run either; every other test does, and the reviewer saw both outputs
-  review = await requireGreenTests(run.ctx, review, gatingTests(tests, untestable), status.round);
+  /** A review as the run acts on it: checks run, and red tests overrule an accept. Every review goes through this. */
+  const settle = async (r: Review): Promise<Review> => {
+    if (run.signal?.aborted) throw new Aborted();
+    // before the checks run: a test-command check can't settle anything for those
+    const before = await testsFailedBeforeNotes(run.ctx, r, status.round, untestable);
+    for (const f of before.moved) run.log(`[${step}] ${f.id} ${f.title}: the tests already failed before the change, so it goes in the notes for you`);
+    const verified = await verifyOrRestore(run.ctx, before.review, status.round);
+    // they don't gate the run either; every other test does, and the reviewer saw both outputs
+    return requireGreenTests(run.ctx, verified, gatingTests(tests, untestable), status.round);
+  };
+  const first = await asked(false);
+  let review = await settle(first.review);
+  // A reviewer that carried earlier history may lean on it and re-raise old findings whose checks now pass. When the
+  // round would end accepted once those are settled, one in a new session judges it afresh, and its review decides.
+  // A carried accept that red tests overrule is not checked again: it would be overruled whatever the fresh one said.
+  if (run.config.review.fresh_final && first.carried && accepts(review)) {
+    run.log(`[${step}] fresh final review`);
+    const fresh = await asked(true);
+    // the settled chained review is kept as findings-<n>-chained.json; the fresh one takes the round's place
+    await actOnFinal(run.dir, status.round);
+    review = await settle(fresh.review);
+  }
   const unverified = unverifiedOf(review);
   if (unverified.length) status.unverified = unverified;
   else delete status.unverified;

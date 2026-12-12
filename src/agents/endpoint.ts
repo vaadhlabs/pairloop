@@ -465,6 +465,15 @@ export async function chat(
         status = res.statusCode ?? 0;
         errorBody = undefined;
       }
+    } else if ((status === 400 || status === 422) && anthropic && system) {
+      // a gateway that copies the Messages API but takes `system` only as a string refuses the cache_control block;
+      // it is asked once more with the plain string, and its answers are then never cached
+      errorBody = await readAll(res);
+      if (/cache_control|system/i.test(errorBody)) {
+        res = await post(url, headers, JSON.stringify({ ...body, system }), signal);
+        status = res.statusCode ?? 0;
+        errorBody = undefined;
+      }
     }
     if (status < 200 || status >= 300) {
       // an error body can echo the key back; it never leaves here

@@ -2,7 +2,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { configSchema } from "../../src/config/schema.js";
-import { HELPER_RULE, withHelper } from "../../src/helper/wire.js";
+import { HELPER_READ_RULE, HELPER_RULE, withHelper } from "../../src/helper/wire.js";
 import type { StepContext } from "../../src/steps/plan.js";
 import { makeRepo } from "../helpers/repo.js";
 
@@ -36,10 +36,20 @@ describe("withHelper", () => {
       seen = h;
       onDisk = await readFile(h.mcpConfigPath!, "utf8");
     });
-    expect(seen).toEqual({ mcpConfigPath: join(runDir, "mcp-review.json"), ruleSuffix: `\n\n${HELPER_RULE}` });
+    // the reviewer only reads, so it isn't told to write code
+    expect(seen).toEqual({ mcpConfigPath: join(runDir, "mcp-review.json"), ruleSuffix: `\n\n${HELPER_READ_RULE}` });
+    expect(seen!.ruleSuffix).not.toMatch(/write/);
     expect(onDisk).toContain("pairloop-helper");
     expect(JSON.parse(await readFile(join(runDir, "helper.json"), "utf8")).step).toBe("review");
     await expect(readFile(join(runDir, "mcp-review.json"), "utf8")).rejects.toThrow();
+  });
+
+  it("the planner gets the read-only rule, and the implementer is told to write the code itself", async () => {
+    const plan = await withHelper(ctx({ planner: { agent: "claude-code", helper } }), "planner", "plan", async (h) => h.ruleSuffix);
+    expect(plan).toBe(`\n\n${HELPER_READ_RULE}`);
+    const build = await withHelper(ctx({ implementer: { agent: "claude-code", helper } }), "implementer", "build", async (h) => h.ruleSuffix);
+    expect(build).toBe(`\n\n${HELPER_RULE}`);
+    expect(build).toMatch(/write the code yourself/);
   });
 
   it("removes the mcp file and passes the error on when the step throws", async () => {

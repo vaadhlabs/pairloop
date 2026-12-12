@@ -76,9 +76,53 @@ describe("sessions", () => {
     expect(res.usage?.output).toBe(3);
   });
 
+  it("a fork whose planner session is gone falls back to a plain new session, without --fork-session", async () => {
+    const { task, log } = await setup({ id: "", resume: false, forkFrom: "p-gone" });
+    process.env.SESSION_FAIL_ONCE = join(task.cwd, "failed-once");
+    const res = await claude().run(task);
+    expect(res.ok).toBe(true);
+    expect(res.session).toEqual({ id: expect.stringMatching(/^[0-9a-f-]{36}$/), resumed: false, fellBack: true });
+    const calls = await log();
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toEqual(expect.arrayContaining(["--resume", "p-gone", "--fork-session"]));
+    expect(calls[1]).toEqual(expect.arrayContaining(["--session-id", res.session!.id]));
+    expect(calls[1]).not.toContain("--fork-session");
+    expect(calls[1]).not.toContain("p-gone");
+    expect(res.costUsd).toBeCloseTo(0.03);
+  });
+
+  it("gone-session wording on stdout alone is not a gone session: stdout can quote anything", async () => {
+    const { task, log } = await setup({ id: "u1", resume: true });
+    const agent = new CommandAgent("claude-code", PRESETS["claude-code"]!, rc, [process.execPath, "-e", "console.log('your session has expired'); process.exit(1)", "--"]);
+    const res = await agent.run(task);
+    expect(res.ok).toBe(false);
+    expect(res.session).toEqual({ id: "u1", resumed: true });
+    expect(await log()).toHaveLength(0);
+  });
+
+  it("gone-session wording in claude's JSON error counts", async () => {
+    const { task } = await setup({ id: "u1", resume: true });
+    const reply = JSON.stringify({ is_error: true, result: "No conversation found with session ID: u1" });
+    const agent = new CommandAgent("claude-code", PRESETS["claude-code"]!, rc, [process.execPath, "-e", `if (process.argv.includes("--resume")) { console.log(${JSON.stringify(reply)}); process.exit(1) } console.log(JSON.stringify({ result: "ok" }))`, "--"]);
+    const res = await agent.run(task);
+    expect(res.ok).toBe(true);
+    expect(res.session?.fellBack).toBe(true);
+  });
+
+  it("a timed-out or stopped call is never retried as a gone session", async () => {
+    const { task, log } = await setup({ id: "u1", resume: true });
+    const ctl = new AbortController();
+    ctl.abort();
+    process.env.SESSION_FAIL_ONCE = join(task.cwd, "failed-once");
+    const res = await claude().run({ ...task, signal: ctl.signal });
+    expect(res.ok).toBe(false);
+    expect(res.session?.fellBack).toBeUndefined();
+    expect((await log()).length).toBeLessThanOrEqual(1);
+  });
+
   it("a failed resume that isn't a gone session is not retried", async () => {
     const { task, log } = await setup({ id: "u1", resume: true });
-    const agent = new CommandAgent("claude-code", PRESETS["claude-code"]!, rc, [process.execPath, "-e", "console.error('boom'); process.exit(1)"]);
+    const agent = new CommandAgent("claude-code", PRESETS["claude-code"]!, rc, [process.execPath, "-e", "console.error('boom'); process.exit(1)", "--"]);
     const res = await agent.run(task);
     expect(res.ok).toBe(false);
     expect(res.session).toEqual({ id: "u1", resumed: true });

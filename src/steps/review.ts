@@ -10,7 +10,7 @@ import { readablePromptFile } from "../agents/command.js";
 import { readMemberFiles, readVisibleFiles, type VisibleFiles } from "../agents/visible.js";
 import { loadRules } from "../rules/load.js";
 import { strayEntries } from "../run/members.js";
-import { chains, noteSession, plannerFork, recordSession, sessionFor, sessionLog } from "../run/sessions.js";
+import { chains, dropSessions, noteSession, plannerFork, recordSession, sessionFor, sessionLog } from "../run/sessions.js";
 import { appendLog } from "../run/store.js";
 import { checkRulesText } from "./verify.js";
 import { agentFailure, saveOutput } from "./output.js";
@@ -133,16 +133,21 @@ export function parseNeedFiles(text: string): string[] | undefined {
   }
   if (!json || typeof json !== "object" || "verdict" in json) return undefined;
   const files = (json as { need_files?: unknown }).need_files;
-  if (!Array.isArray(files) || !files.every((f) => typeof f === "string" && f.trim())) return undefined;
-  return files.map((f: string) => f.trim());
+  // an empty list asks for nothing; it doesn't use up the round's one ask
+  if (!Array.isArray(files) || !files.length || !files.every((f) => typeof f === "string" && f.trim())) return undefined;
+  return [...new Set(files.map((f: string) => f.trim()))];
 }
 
+/** The most files a one-call reviewer is sent for one ask; the rest are named as not shown. */
+export const MAX_NEED_FILES = 20;
+
 /** The files a one-call reviewer asked for, as a prompt section: each file shown, then what wasn't and why. */
-export function filesSection(r: VisibleFiles): string {
+export function filesSection(r: VisibleFiles, over: string[] = []): string {
   const shown = r.items.filter((i) => i.text !== undefined).map((i) => i.slot);
-  const refused = r.items
-    .filter((i) => i.text === undefined)
-    .map((i) => `- \`${i.path}\`: ${i.reason ?? (i.isNew ? "no such file" : "not shown")}`);
+  const refused = [
+    ...r.items.filter((i) => i.text === undefined).map((i) => `- \`${i.path}\`: ${i.reason ?? (i.isNew ? "no such file" : "not shown")}`),
+    ...over.map((p) => `- \`${p}\`: over the limit of ${MAX_NEED_FILES} files for one ask`),
+  ];
   return [
     "## Files you asked for",
     ...(shown.length ? [shown.join("\n\n")] : []),
@@ -426,7 +431,12 @@ export async function reviewRound(ctx: StepContext, round: number, input: Review
     if (s?.forkFrom) {
       // a reviewer that doesn't chain keeps nothing of the fork for its next call
       if (chains(ctx.config, "reviewer", agent)) recordSession(ctx.status, "reviewer", res);
-      ctx.log(`[${step}] started from the planner's session`);
+      if (res.session?.fellBack) {
+        // the planner's session is gone: this review ran in a new one with the full prompt, and the planner's next
+        // call starts fresh instead of trying the same dead id (as would every resume of this run)
+        dropSessions(ctx.status, ["planner"]);
+        ctx.log(`[${step}] the planner's session was gone; started a new one`);
+      } else ctx.log(`[${step}] started from the planner's session`);
     } else noteSession(ctx, "reviewer", step, res);
     await appendLog(ctx.runDir, {
       role: "reviewer",
@@ -480,8 +490,9 @@ export async function reviewRound(ctx: StepContext, round: number, input: Review
       error = undefined;
       ctx.log(`[${step}] the reviewer asked for ${need.length} file${need.length === 1 ? "" : "s"}`);
       const used = text().length;
-      const read = ctx.workspace ? await readMemberFiles(ctx.members, need, used) : await readVisibleFiles(ctx.root, need, used);
-      files = filesSection(read);
+      const wanted = need.slice(0, MAX_NEED_FILES);
+      const read = ctx.workspace ? await readMemberFiles(ctx.members, wanted, used) : await readVisibleFiles(ctx.root, wanted, used);
+      files = filesSection(read, need.slice(MAX_NEED_FILES));
       continue;
     }
     try {

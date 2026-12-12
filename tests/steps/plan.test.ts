@@ -81,7 +81,7 @@ describe("plan with a helper", () => {
     await runPlanner({ ...withHelper("claude-code"), agents: { planner: agent, implementer: null, reviewer: null, escalation: null } });
     expect(task!.mode).toBe("read_only");
     expect(task!.mcpConfigPath).toBe(join(runDir, "mcp-plan.json"));
-    expect(task!.systemText.endsWith("Use the pairloop-helper tools for searching and reading files; write the code yourself.")).toBe(true);
+    expect(task!.systemText.endsWith("Use the pairloop-helper tools for searching and reading files.")).toBe(true);
     expect(JSON.parse(mcp!).mcpServers["pairloop-helper"].args.slice(1)).toEqual(["helper", "--run-dir", runDir]);
     expect(JSON.parse(helperJson!)).toMatchObject({ step: "plan", ...helper });
     await expect(readFile(join(runDir, "mcp-plan.json"), "utf8")).rejects.toThrow();

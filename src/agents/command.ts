@@ -170,7 +170,12 @@ export class CommandAgent implements Agent {
 
   async run(task: AgentTask): Promise<AgentResult> {
     let res = await this.attempt(task);
-    if (task.session?.resume && !res.ok && this.sessions && SESSION_GONE.test(`${res.stdout}\n${res.stderr}`)) {
+    // A fork resumes its source session too, so a fork of a gone session falls back the same way, as a plain new session.
+    const resumes = !!task.session?.resume || !!task.session?.forkFrom;
+    // Only the tool's own error text counts: stdout can quote anything (a reviewer reading code that says "session
+    // expired"), and a call that was stopped or timed out didn't fail because of its session.
+    const gone = !res.ok && !res.timedOut && !task.signal?.aborted && SESSION_GONE.test(`${res.stderr}\n${res.error ?? ""}`);
+    if (resumes && gone && this.sessions) {
       // The session is gone (cleaned up, or another machine): run the same task once in a new one. Both calls were paid for.
       const id = await this.sessions.newId(task.cwd).catch(() => null);
       if (id) {

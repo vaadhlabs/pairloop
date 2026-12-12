@@ -10,11 +10,12 @@ import { resumeLoop, runLoop } from "../../src/loop/orchestrator.js";
 import type { LogEntry } from "../../src/run/store.js";
 import { makeRepo } from "../helpers/repo.js";
 
+// `node check.mjs <n>` also fails while fewer than n tests pass: a check a reviewer can write that green tests don't settle
 const CHECK = `import { readFileSync } from "node:fs";
 let p = 0, f = 1;
 try { [p, f] = readFileSync("score.txt", "utf8").trim().split(/\\s+/).map(Number); } catch {}
 console.log(\`Tests: \${p} passed, \${f} failed\`);
-process.exit(f > 0 ? 1 : 0);
+process.exit(f > 0 || p < Number(process.argv[2] ?? 0) ? 1 : 0);
 `;
 const PLAN = (difficulty = "easy") =>
   `## Goal\nMake the tests pass.\n\n## Files\n- \`score.txt\`\n\n## Steps\n1. Write score.txt\n\n## Acceptance checks\n- \`node check.mjs\`\n\n## Difficulty\n${difficulty}\n`;
@@ -277,12 +278,12 @@ describe("sessions", () => {
     await config(["sessions: chain", "review: { fresh_final: true }"]);
     const r = await run({
       planner: [{ output: PLAN() }],
-      implementer: [score(1, 2), score(2, 1), score(3, 0)],
+      implementer: [score(1, 2), score(3, 0), score(4, 0)],
       reviewer: [
         review("fix", [must("R1.1", "two tests fail")]),
         review("accept"),
-        // another place than R1.1, or the run reads it as stuck on the same finding
-        review("fix", [{ ...must("R2.1", "one test still fails"), where: "check.mjs:1" }]),
+        // another place than R1.1, or the run reads it as stuck on the same finding; its check fails on green tests
+        review("fix", [{ ...must("R2.1", "one test still fails"), where: "check.mjs:1", check: "node check.mjs 4" }]),
         review("accept"),
         review("accept"),
       ],
@@ -311,6 +312,75 @@ describe("sessions", () => {
     expect((await entries(r.runId)).filter((e) => e.note === "fresh final review").length).toBe(2);
   });
 
+  it("fresh_final judges the chained review after its checks: a must-fix whose check passes doesn't skip the fresh review", async () => {
+    await config(["sessions: chain", "review: { fresh_final: true }"]);
+    const r = await run({
+      planner: [{ output: PLAN() }],
+      implementer: [score(2, 1), score(3, 0)],
+      reviewer: [
+        review("fix", [must("R1.1", "one test fails")]),
+        // the chained reviewer re-raises the old finding; its check passes now, so verification lowers it
+        review("fix", [{ ...must("R2.1", "one test still fails"), where: "check.mjs:1" }]),
+        review("ask_human"),
+      ],
+    });
+    expect(logs).toContain("[review] fresh final review");
+    expect(sessionsOf("reviewer")).toEqual([{ id: "fake-1", resume: false }, { id: "fake-1", resume: true }, { id: "fake-2", resume: false }]);
+    // the fresh review decides the run: it asked for a human, so the run stops instead of ending accepted
+    expect(r.exitCode).not.toBe(0);
+    expect(r.status.verdicts).toEqual(["fix", "ask_human"]);
+    const dir = runDir(r.runId);
+    const chained = JSON.parse(await readFile(join(dir, "findings-2-chained.json"), "utf8")) as { findings: Array<{ id: string; severity: string }> };
+    expect(chained.findings.map((f) => [f.id, f.severity])).toEqual([["R2.1", "should_fix"]]);
+    expect((JSON.parse(await readFile(join(dir, "findings-2.json"), "utf8")) as { verdict: string }).verdict).toBe("ask_human");
+  });
+
+  it("fresh_final doesn't pay for a fresh review of a chained accept that red tests overrule", async () => {
+    await config(["sessions: chain", "review: { fresh_final: true }"]);
+    const r = await run({
+      planner: [{ output: PLAN() }],
+      implementer: [score(1, 2), score(2, 1), score(3, 0)],
+      reviewer: [review("fix", [must("R1.1", "two tests fail")]), review("accept"), review("accept"), review("accept")],
+    });
+    expect(r.exitCode).toBe(0);
+    // round 2's accept is overruled by the failing test and goes to a fix; only round 3's green accept is checked afresh
+    expect(logs.filter((l) => l === "[review] fresh final review").length).toBe(1);
+    expect(sessionsOf("reviewer")).toEqual([
+      { id: "fake-1", resume: false },
+      { id: "fake-1", resume: true },
+      { id: "fake-1", resume: true },
+      { id: "fake-2", resume: false },
+    ]);
+  });
+
+  it("fresh_final checks a chained final review after an escalation afresh too, and its verdict decides", async () => {
+    await config(["sessions: chain", "review: { fresh_final: true }"]);
+    const r = await run({
+      planner: [{ output: PLAN() }],
+      implementer: [score(2, 1)],
+      escalation: [score(3, 0)],
+      reviewer: [
+        review("escalate"),
+        review("accept"),
+        review("fix", [{ ...must("R2.1", "one test still fails"), where: "check.mjs:1", check: "node check.mjs 4" }]),
+      ],
+    });
+    expect(logs).toContain("[final review] fresh final review");
+    expect(sessionsOf("reviewer")).toEqual([{ id: "fake-1", resume: false }, { id: "fake-1", resume: true }, { id: "fake-2", resume: false }]);
+    expect(r.exitCode).not.toBe(0);
+    expect(logs.join("\n")).toMatch(/final review still says fix/);
+  });
+
+  it("a format retry resumes the session the rejected answer came from", async () => {
+    const r = await run({ planner: [{ output: PLAN() }], implementer: [score(3, 0)], reviewer: [{ output: "not json" }, review("accept")] });
+    expect(r.exitCode).toBe(0);
+    expect(sessionsOf("reviewer")).toEqual([{ id: "fake-1", resume: false }, { id: "fake-1", resume: true }]);
+    expect((await entries(r.runId)).filter((e) => e.role === "reviewer").map((e) => [e.session, e.note])).toEqual([
+      ["new", undefined],
+      ["resumed", "re-asked for findings in the right format"],
+    ]);
+  });
+
   it("fresh_final leaves a review that started a new session alone", async () => {
     await config(["sessions: chain", "review: { fresh_final: true }"]);
     const r = await run({ planner: [{ output: PLAN() }], implementer: [score(3, 0)], reviewer: [review("accept")] });
@@ -329,6 +399,23 @@ describe("sessions", () => {
     expect(sessionsOf("reviewer")).toEqual([{ id: "", resume: false, forkFrom: "fake-1" }, { id: "fork-1", resume: true }]);
     expect(logs).toContain("[review] started from the planner's session");
     expect(r.status.sessions).toEqual({ planner: "fake-1", implementer: "fake-1", reviewer: "fork-1" });
+  });
+
+  it("from_planner whose planner session is gone reviews in a new session and forgets the planner's id", async () => {
+    await config(["sessions: chain", "review: { from_planner: true }"]);
+    const r = await run({
+      ...fixRound,
+      reviewer: [{ ...review("fix", [must("R1.1", "one test fails")]), session: { id: "fake-9", resumed: false, fellBack: true } }, review("accept")],
+    });
+    expect(r.exitCode).toBe(0);
+    // round 2 carries on in the new session, not in a fork of the gone one
+    expect(sessionsOf("reviewer")).toEqual([{ id: "", resume: false, forkFrom: "fake-1" }, { id: "fake-9", resume: true }]);
+    expect(logs).toContain("[review] the planner's session was gone; started a new one");
+    expect(logs).not.toContain("[review] started from the planner's session");
+    expect(r.status.sessions?.planner).toBeUndefined();
+    expect(r.status.sessions?.reviewer).toBe("fake-9");
+    expect((await entries(r.runId)).find((e) => e.role === "reviewer")?.session).toBe("fell_back");
+    expect(await readFile(join(runDir(r.runId), "review-prompt-1.md"), "utf8")).toContain("## Plan");
   });
 
   it("from_planner is ignored unless both the planner and the reviewer are claude-code", async () => {

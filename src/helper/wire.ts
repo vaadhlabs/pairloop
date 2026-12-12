@@ -9,6 +9,11 @@ import { writeAtomic } from "../util/fs.js";
 
 export const HELPER_SERVER = `${NAME}-helper`;
 export const HELPER_RULE = `Use the ${HELPER_SERVER} tools for searching and reading files; write the code yourself.`;
+/** The rule for the planner and the reviewer, which only read: telling them to write code would invite wasted turns. */
+export const HELPER_READ_RULE = `Use the ${HELPER_SERVER} tools for searching and reading files.`;
+
+/** The rule line a step's agent gets with its helper. */
+export const helperRule = (step: HelperStep): string => (step === "plan" || step === "review" ? HELPER_READ_RULE : HELPER_RULE);
 
 export type HelperStep = "plan" | "build" | "fix" | "escalate" | "review";
 
@@ -99,7 +104,7 @@ export async function withHelper<T>(
     prices: ctx.config.prices,
   });
   try {
-    return await fn({ mcpConfigPath: file, ruleSuffix: `\n\n${HELPER_RULE}` });
+    return await fn({ mcpConfigPath: file, ruleSuffix: `\n\n${helperRule(step)}` });
   } finally {
     await removeMcpFile(file);
   }
