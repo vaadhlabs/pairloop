@@ -87,6 +87,12 @@ describe("runs", () => {
     ]);
   });
 
+  it("runs: a run under a cent shows four decimals, not $0.00", async () => {
+    state = await mkdtemp(join(tmpdir(), "pairloop-runs-"));
+    await run("20261211-110000-aaaa", { minutesAgo: 60, prompt: "cheap", cost: { listUsd: 0.0042, cashUsd: 0, byRole: {}, unpriced: [], calls: 1 } });
+    expect(await runsText(state, { now: NOW })).toEqual(["20261211-110000-aaaa  accepted      1h ago  in place  $0.0042  cheap"]);
+  });
+
   it("runs: none yet", async () => {
     state = await mkdtemp(join(tmpdir(), "pairloop-runs-"));
     expect(await runsText(state, { now: NOW })).toEqual([`no runs yet; start one with pairloop "<what to build>"`]);

@@ -744,7 +744,7 @@ export function formatDuration(total) {
 }
 
 export function formatCost(usd) {
-  return typeof usd === "number" && Number.isFinite(usd) ? `$${usd.toFixed(2)}` : "—";
+  return typeof usd === "number" && Number.isFinite(usd) ? `$${usd === 0 || usd >= 0.01 ? usd.toFixed(2) : usd.toFixed(4)}` : "—";
 }
 
 /** One run as the strings its table row shows. Start time is in the viewer's local time. */

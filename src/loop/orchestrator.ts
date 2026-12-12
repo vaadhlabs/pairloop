@@ -469,7 +469,13 @@ async function end(run: Run, state: Status["state"], exitCode: LoopResult["exitC
   status.state = state;
   if (reason) status.reason = reason;
   else delete status.reason;
-  status.cost = summarizeCost(await readRunLog(run.dir));
+  // a log that can't be read must not cost the run its final status
+  try {
+    status.cost = summarizeCost(await readRunLog(run.dir));
+  } catch (e) {
+    delete status.cost;
+    run.log(`could not add up the run's cost: ${e instanceof Error ? e.message : String(e)}`);
+  }
   await save(run);
   // a worktree run lists its files, then says what to do next, after where its work is, when it hands the work back
   const files = run.worktree ? [] : await filesLines(run);

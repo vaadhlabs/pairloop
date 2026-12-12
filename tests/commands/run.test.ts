@@ -7,6 +7,7 @@ import { execa } from "execa";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCommand } from "../../src/commands/run.js";
 import { resumeCommand } from "../../src/commands/resume.js";
+import { summarizeCost } from "../../src/cost/summary.js";
 import { latestRun, readStatus } from "../../src/run/store.js";
 import { makeRepo } from "../helpers/repo.js";
 import { initCommand } from "../../src/commands/init.js";
@@ -44,6 +45,12 @@ describe("run", () => {
     expect(text).toMatch(/\[build\]/);
     expect(text).toMatch(/accepted/);
     expect(text).toMatch(/^Cost: /m);
+    // the same figure is saved with the run
+    const dir = join(repo.root, ".pairloop", "runs", (await latestRun(repo.root))!);
+    const saved = (await readStatus(dir)).cost;
+    const entries = (await readFile(join(dir, "log.jsonl"), "utf8")).split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    expect(saved).toEqual(summarizeCost(entries));
+    expect(saved!.calls).toBeGreaterThan(0);
     expect(text).toMatch(/Files changed:\n[^\n]*out\.txt/);
     // the file list comes before the next step, which is the last thing printed
     expect(text).toMatch(/Files changed:\n[^\n]*out\.txt[^\n]*\n[^\n]*1 file changed[^\n]*\nReview the changes with git status and git diff, then commit when you're happy\.$/);

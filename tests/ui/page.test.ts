@@ -86,7 +86,7 @@ describe("page", () => {
     });
     expect(runRow({ id: "r2", state: "stopped", round: 1, verdict: null, started_at: "nonsense", duration_s: null, cost_usd: null })).toMatchObject({ verdict: "—", started: "—", duration: "—", cost: "—" });
     expect([5, 60, 3600, 3725].map(formatDuration)).toEqual(["5s", "1m 0s", "1h 0m 0s", "1h 2m 5s"]);
-    expect([0, 0.004, 12].map(formatCost)).toEqual(["$0.00", "$0.00", "$12.00"]);
+    expect([0, 0.004, 0.42, 12].map(formatCost)).toEqual(["$0.00", "$0.0040", "$0.42", "$12.00"]);
   });
 
   it("page: the runs table scrolls inside its own box, not the page", async () => {

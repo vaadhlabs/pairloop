@@ -46,7 +46,7 @@ export function summarizeCost(entries: readonly LogEntry[]): RunCost {
 }
 
 /** Two decimals from a cent up, four below that so a cheap call doesn't read as $0.00. */
-function money(n: number): string {
+export function money(n: number): string {
   return `$${n === 0 || n >= 0.01 ? n.toFixed(2) : n.toFixed(4)}`;
 }
 

@@ -270,6 +270,21 @@ describe("ui api", () => {
     expect(runs[0]).toMatchObject({ id: b.id, duration_s: 30, cost_usd: null });
   });
 
+  it("ui: runs list carries cash_usd from the log, and a finished run's recorded cost wins over its log", async () => {
+    const a = await createRun(repo.root, "p", "20260101-000000-aaaa");
+    await writeStatus(a.dir, status(a.id, { started_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:09:00.000Z" }));
+    const call = (cost: number, cash: number) => JSON.stringify({ role: "reviewer", agent: "x", step: "review", started: "2026-01-01T00:00:00.000Z", ended: "2026-01-01T00:01:00.000Z", exit: 0, cost_usd: cost, cash_usd: cash, priced: "table" });
+    await writeFile(join(a.dir, "log.jsonl"), [call(0.5, 0.2), call(0.25, 0.05)].join("\n") + "\n");
+    const b = await createRun(repo.root, "p", "20260102-000000-bbbb");
+    const recorded = { listUsd: 7, cashUsd: 3, byRole: { reviewer: 7 }, unpriced: [], calls: 1 };
+    await writeStatus(b.dir, status(b.id, { started_at: "2026-01-02T00:00:00.000Z", updated_at: "2026-01-02T00:09:00.000Z", cost: recorded }));
+    await writeFile(join(b.dir, "log.jsonl"), call(1, 1) + "\n");
+    const runs = (await api("GET", "/api/state")).json.runs;
+    expect(runs[1].cost_usd).toBeCloseTo(0.75, 5);
+    expect(runs[1].cash_usd).toBeCloseTo(0.25, 5);
+    expect(runs[0]).toMatchObject({ id: b.id, cost_usd: 7, cash_usd: 3 });
+  });
+
   it("ui: runs list reads at most the last 1 MB of a log", async () => {
     const a = await createRun(repo.root, "p", "20260101-000000-aaaa");
     await writeStatus(a.dir, status(a.id, { started_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:09:00.000Z" }));
