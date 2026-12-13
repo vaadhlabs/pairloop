@@ -285,6 +285,17 @@ describe("ui api", () => {
     expect(runs[0]).toMatchObject({ id: b.id, cost_usd: 7, cash_usd: 3 });
   });
 
+  it("ui: a paused run's list entry says when its usage limit resets", async () => {
+    const a = await createRun(repo.root, "p", "20260101-000000-aaaa");
+    await writeStatus(a.dir, status(a.id, { state: "paused", paused: { role: "implementer", message: "usage limit reached", resetsAt: "2026-01-01T15:00:00.000Z" } }));
+    const b = await createRun(repo.root, "p", "20260102-000000-bbbb");
+    await writeStatus(b.dir, status(b.id, { state: "paused", paused: { role: "implementer", message: "usage limit reached" } }));
+    const runs = (await api("GET", "/api/state")).json.runs;
+    expect(runs[1]).toMatchObject({ id: a.id, state: "paused", resets_at: "2026-01-01T15:00:00.000Z" });
+    expect(runs[0]).toMatchObject({ id: b.id, state: "paused" });
+    expect(runs[0].resets_at).toBeUndefined();
+  });
+
   it("ui: runs list reads at most the last 1 MB of a log", async () => {
     const a = await createRun(repo.root, "p", "20260101-000000-aaaa");
     await writeStatus(a.dir, status(a.id, { started_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:09:00.000Z" }));

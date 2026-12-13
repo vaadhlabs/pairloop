@@ -27,7 +27,7 @@ import { baselineFailure, baselineTimedOut, environmentFailure, runBaseline, sti
 import { loadPlan, readReview, readReviewIfAny, testResult } from "./files.js";
 import { assertWithinCaps, SpendCapReached } from "../cost/limits.js";
 import { readRunLog, summarizeCost } from "../cost/summary.js";
-import { bestRoundMessage, filesChangedText, nextLines, patchFiles, stoppedAtBaseline, summaryLines, workspaceLines, worktreeLines, writeResultPatches } from "./finish.js";
+import { bestRoundMessage, filesChangedText, localTime, nextLines, patchFiles, stoppedAtBaseline, summaryLines, workspaceLines, worktreeLines, writeResultPatches } from "./finish.js";
 import { Aborted, assertMembersUnmoved, headState, readOnly, requireGreenTests, Stop, unverifiedOf, verifyOrRestore, type TreeOpts } from "./guard.js";
 import { createRunTree, keepRunTree, keptTreesWarning, removeRunTree } from "../worktree/tree.js";
 import type { Workspace } from "../workspace/file.js";
@@ -317,8 +317,12 @@ export async function resumeLoop(root: string, runId: string, opts: LoopOptions 
     if (status.worktree !== undefined) for (const f of patchFiles(status)) await rm(join(dir, f), { force: true });
     const work = status.worktree ?? root;
     if (!inWorktree) await warnKeptTrees(root, config, opts.log);
+    if (status.paused?.resetsAt && Date.parse(status.paused.resetsAt) > Date.now()) {
+      opts.log?.(`note: the ${status.paused.role}'s tool said its usage limit resets at ${localTime(status.paused.resetsAt)}; trying now anyway`);
+    }
     status.state = "running";
     delete status.reason;
+    delete status.paused;
     // the earlier stop's figure is stale once calls are made again; end() writes a new one
     delete status.cost;
     // the human may have committed while the run was stopped; only moves from here on are the agents'
@@ -449,6 +453,14 @@ async function drive(run: Run): Promise<LoopResult> {
         reset(status, before);
         return end(run, "stopped", 3, e.message);
       }
+      if (e instanceof AgentFailure && e.limit) {
+        // nothing is restored, so the sessions stay; resume runs the step again once the limit resets
+        reset(status, before);
+        const { role, message, resetsAt } = e.limit;
+        status.paused = { role, message, ...(resetsAt ? { resetsAt } : {}) };
+        run.log(`[${status.step}] ${agentName(run, role as RoleName)}: ${message}`);
+        return end(run, "paused", 3, `${agentName(run, role as RoleName)} says its usage limit was reached`);
+      }
       reset(status, before);
       return end(run, "error", 1, e instanceof Error ? e.message : String(e), e instanceof AgentFailure ? e.outFile : undefined);
     }
@@ -503,7 +515,7 @@ async function end(run: Run, state: Status["state"], exitCode: LoopResult["exitC
   if (state === "error") {
     run.log(`Error during ${status.step}: ${reason}`);
     if (outFile) run.log(`see ${shownPath(outFile)}`);
-  } else if (state !== "interrupted") {
+  } else if (state !== "interrupted" && state !== "paused") {
     const best = bestRoundMessage(status);
     if (best) run.log(best);
     const last = status.last_review_round ? await readReview(run.dir, status.last_review_round) : null;

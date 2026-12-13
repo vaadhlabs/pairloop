@@ -108,6 +108,8 @@ pairloop queue work
 
 The exit code is 0 when every run was accepted, 3 when any stopped for you, and 1 when any failed or you stopped the worker. Only one worker runs per repository (`.pairloop/queue/worker.lock`); a second one is refused. If worktree runs started elsewhere fill `parallel.max`, the worker waits for a free slot and looks again every few seconds; until a prompt gets a slot it stays `waiting`, so you can still remove it.
 
+When a run pauses because a tool's plan hit its usage limit, the worker starts no new prompt until the limit resets. It waits until the time the tool gave, or 30 minutes when the tool didn't say. Runs already going carry on meanwhile, and a run that pauses while the worker waits shares the same wait. Then it resumes the paused runs before it takes any new prompt. After three such pauses in a row with no run finishing in between, the worker starts nothing more, lets its runs end and stops with `queue: stopped after three usage-limit pauses in a row; the paused runs are listed in pairloop runs`. A paused run counts toward exit code 3, and `pairloop resume <run>` carries it on by hand.
+
 Ctrl-C stops the worker from starting anything new and cuts its runs short. They end `interrupted`, keep their worktrees and can be resumed with `pairloop resume <run>`; nothing goes back in the queue, and prompts that hadn't started stay where they were. A second Ctrl-C quits at once and leaves things the same way.
 
 ### Local models

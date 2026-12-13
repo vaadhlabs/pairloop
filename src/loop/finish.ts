@@ -98,10 +98,15 @@ export function worktreeLines(s: Status, patch: string | null): string[] {
 /** The run stopped at its check before any change: its tests couldn't run there, or didn't finish. */
 export const stoppedAtBaseline = (s: Status): boolean => s.state === "stopped" && s.baseline_due === true;
 
+/** An ISO time as the person reads it: their own locale and timezone, e.g. "Dec 13, 2026, 3:00 PM". */
+export function localTime(iso: string): string {
+  return new Date(iso).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+}
+
 /**
  * The run's last line: what to do next. An accepted run says how to look at the changes and keep them; a run that
  * stopped for you says what needs deciding and the commands that act on it; an error or an interrupt says how to
- * resume. A run stopped by its tests before any change says how to start again (`timeoutS`: tests.timeout_s). A worktree run prints it after the lines that say where its work is, so it is always the last line.
+ * resume, and a paused run says when to. A run stopped by its tests before any change says how to start again (`timeoutS`: tests.timeout_s). A worktree run prints it after the lines that say where its work is, so it is always the last line.
  */
 export function nextLines(s: Status, timeoutS?: number): string[] {
   const ws = workspaceArg(s.workspace);
@@ -116,6 +121,10 @@ export function nextLines(s: Status, timeoutS?: number): string[] {
   }
   if (s.state === "interrupted") return [`Interrupted during ${s.step}; ${NAME} resume ${s.id}${ws} continues from there.`];
   if (s.state === "error") return [`Fix the cause, then ${NAME} resume ${s.id}${ws} runs ${s.step} again.`];
+  if (s.state === "paused") {
+    const when = s.paused?.resetsAt ? `after ${localTime(s.paused.resetsAt)}` : "later";
+    return [`Paused: ${s.reason ?? "a tool says its usage limit was reached"}. Run ${NAME} resume ${s.id}${ws} ${when}`];
+  }
   if (s.state !== "stopped") return [];
   const reason = (s.reason ?? "the run stopped").trim();
   const said = /[.?!]$/.test(reason) ? reason : `${reason}.`;

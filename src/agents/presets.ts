@@ -2,6 +2,7 @@ import { join } from "node:path";
 import type { RoleConfig } from "../config/schema.js";
 import { stripUserinfo } from "../util/userinfo.js";
 import type { Usage } from "../cost/usage.js";
+import { parseClaudeLimit, parseCursorLimit, type UsageLimit } from "./limit.js";
 import type { AgentTask } from "./types.js";
 
 /** One model a tool or endpoint offers: the id that goes in `model:`, and the name people know it by. */
@@ -28,6 +29,8 @@ export type Preset = {
   parseOutput?(stdout: string): string | null;
   /** The tool's own error text when its output says it failed (`is_error: true`), else null. */
   parseFailure?(stdout: string): string | null;
+  /** The plan's usage limit when a failed call's error text (the JSON `result`, or stderr) says it was reached, else null. */
+  parseLimit?(text: string, now: Date): UsageLimit | null;
   /** Flags that hand the tool an MCP config file (helper mode). Absent: the tool can't use a helper. */
   helperArgs?(mcpConfigPath: string): string[];
   /** The tool has no model option, so a role's `model:` is ignored. doctor warns. */
@@ -167,6 +170,7 @@ const claudeCode: Preset = {
     return typeof v === "string" ? v : null;
   },
   parseFailure: errorResult,
+  parseLimit: parseClaudeLimit,
   env: (rc) => keyEnv(rc, "ANTHROPIC_API_KEY"),
   // claude 2.1.148: `claude --help` lists --session-id <uuid>, -r/--resume [value] and --fork-session ("When resuming,
   // create a new session ID"). A real `-p --output-format json` reply carries `session_id`, which is the new id of a fork;
@@ -259,6 +263,7 @@ const cursorAgent: Preset = {
     return typeof v === "string" ? v : null;
   },
   parseFailure: errorResult,
+  parseLimit: parseCursorLimit,
   env: (rc) => keyEnv(rc, "CURSOR_API_KEY"),
   // Checked on a machine (Dec 12): the JSON reply carries `usage` with inputTokens, outputTokens, cacheReadTokens and
   // cacheWriteTokens, and no cost. If inputTokens already counts the cached tokens, Cursor's input is overcounted.

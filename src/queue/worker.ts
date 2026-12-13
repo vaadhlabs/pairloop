@@ -5,7 +5,8 @@ import { loadConfig, loadWorkspaceConfig } from "../config/load.js";
 import { unattendedLoginLines } from "../config/auth.js";
 import { NAME } from "../constants.js";
 import { ensureExcludes } from "../git/git.js";
-import { runLoop, type LoopOptions } from "../loop/orchestrator.js";
+import { localTime } from "../loop/finish.js";
+import { resumeLoop, runLoop, type LoopOptions } from "../loop/orchestrator.js";
 import { RunRefused } from "../run/refused.js";
 import { LockError, ParallelLimitError, liveWorktreeRunsIn, lockFileIn, lockHeld, newRunId, runDirIn, takeLock, type Status } from "../run/store.js";
 import type { Workspace } from "../workspace/file.js";
@@ -18,7 +19,19 @@ export type WorkOptions = { signal?: AbortSignal; log?: (m: string) => void; age
 /** How often the worker looks again: for a free slot, for prompts added while it works, after a lost race for a slot. */
 const RETRY_MS = 2000;
 
-type Outcome = { item: QueueItem; runId: string; state: Status["state"] | "not started"; exitCode: 0 | 1 | 3; reason?: string };
+/** How long the worker waits after a usage limit whose tool didn't say when it resets. */
+export const LIMIT_WAIT_MS = 30 * 60_000;
+/** Usage-limit pauses in a row, with no run finishing in between, after which the worker gives up. */
+const PAUSES_TO_STOP = 3;
+
+type Outcome = { item: QueueItem; runId: string; state: Status["state"] | "not started"; exitCode: 0 | 1 | 3; reason?: string; resetsAt?: string };
+
+/** What a run ended as, for the worker. */
+const outcomeOf = (item: QueueItem, runId: string, r: { exitCode: 0 | 1 | 3; status: Status }): Outcome => ({
+  item, runId, state: r.status.state, exitCode: r.exitCode,
+  ...(r.status.reason ? { reason: r.status.reason } : {}),
+  ...(r.status.paused?.resetsAt ? { resetsAt: r.status.paused.resetsAt } : {}),
+});
 
 /** The short tag that tells concurrent runs' lines apart: the last four characters of the run id. */
 const tagOf = (runId: string) => `[${runId.slice(-4)}]`;
@@ -70,6 +83,12 @@ const recorded = (place: QueuePlace, runId: string) => existsSync(join(runDirIn(
  * An item is claimed when its run is about to start and leaves the queue once that run is recorded (the run folder
  * has a status), whatever the outcome: the run is resumable from there. An item whose run couldn't begin goes back
  * to waiting and is skipped until the next worker, so a broken worktree.setup doesn't eat the queue.
+ *
+ * A run that ends paused (a tool's plan hit its usage limit) holds the queue: no new item starts until the limit
+ * resets (LIMIT_WAIT_MS when the tool didn't say when), runs already going carry on, and then the paused runs are
+ * resumed before any new item. Runs that pause while the queue is already held wait for the same reset. After
+ * PAUSES_TO_STOP holds in a row with no run finishing in between, the worker starts nothing more and ends once its
+ * runs do; the paused runs stay paused.
  */
 export async function workQueue(root: string, opts: WorkOptions = {}): Promise<number> {
   const log = opts.log ?? (() => {});
@@ -124,6 +143,38 @@ export async function workQueue(root: string, opts: WorkOptions = {}): Promise<n
       });
     let retryAt = 0;
     let fullNoted = false;
+    /** Paused runs to resume once the hold ends, oldest first. */
+    const paused: Array<{ item: QueueItem; runId: string }> = [];
+    /** No new item or resume starts before this time (ms); 0 when the queue isn't held. */
+    let holdUntil = 0;
+    let pausesInRow = 0;
+    let gaveUp = false;
+    const wsArg = workspaceArg(ws?.file);
+
+    /** Keeps a run's latest outcome (a resumed run replaces its pause), says it, and holds the queue on a pause. */
+    const settle = (o: Outcome) => {
+      const at = outcomes.findIndex((x) => x.runId === o.runId);
+      if (at >= 0) outcomes.splice(at, 1);
+      outcomes.push(o);
+      log(`${tagOf(o.runId)} ${endLine(o, wsArg)}`);
+      if (o.state !== "paused") {
+        if (o.state !== "not started") pausesInRow = 0;
+        return;
+      }
+      paused.push({ item: o.item, runId: o.runId });
+      const reset = o.resetsAt ? Date.parse(o.resetsAt) : NaN;
+      const until = Number.isFinite(reset) ? Math.max(reset, Date.now()) : Date.now() + LIMIT_WAIT_MS;
+      // a run pausing while the queue already waits hit the same limit: it waits for the same reset, and isn't another pause in a row
+      const fresh = Date.now() >= holdUntil;
+      holdUntil = Math.max(holdUntil, until);
+      if (!fresh || gaveUp) return;
+      if (++pausesInRow >= PAUSES_TO_STOP) {
+        gaveUp = true;
+        log(`queue: stopped after three usage-limit pauses in a row; the paused runs are listed in ${NAME} runs${wsArg}`);
+        return;
+      }
+      log(`queue: starting nothing new until ${localTime(new Date(holdUntil).toISOString())}${o.resetsAt ? "" : " (the tool didn't say when its limit resets)"}; then ${o.runId} resumes first`);
+    };
 
     /** A run id no run folder, lock or earlier run of this worker has. */
     const freshId = () => {
@@ -150,7 +201,7 @@ export async function workQueue(root: string, opts: WorkOptions = {}): Promise<n
           },
           ...(opts.agents ? { agents: opts.agents } : {}),
         });
-        outcome = { item, runId, state: r.status.state, exitCode: r.exitCode, ...(r.status.reason ? { reason: r.status.reason } : {}) };
+        outcome = outcomeOf(item, runId, r);
       } catch (e) {
         // another process took the last slot between our count and the run's lock: not this item's fault
         if (e instanceof ParallelLimitError) lostSlot = true;
@@ -174,31 +225,76 @@ export async function workQueue(root: string, opts: WorkOptions = {}): Promise<n
       } else if (!outcome || (outcome.state === "not started" && signal.aborted)) {
         log(`${tag} not started (stopping); ${item.id} stays in the queue`);
       } else {
-        outcomes.push(outcome);
-        log(`${tag} ${endLine(outcome, workspaceArg(ws?.file))}`);
+        settle(outcome);
       }
+    };
+
+    /** Resumes a run that paused at a usage limit, now that the limit should have reset. */
+    const resumeItem = async (item: QueueItem, runId: string): Promise<void> => {
+      const tag = tagOf(runId);
+      log(`${tag} resuming ${runId} after its usage limit`);
+      try {
+        const r = await resumeLoop(root, runId, {
+          signal,
+          ...(ws ? { workspace: ws } : {}),
+          log: (m) => log(m.split("\n").map((l) => `${tag} ${l}`).join("\n")),
+          ...(opts.agents ? { agents: opts.agents } : {}),
+        });
+        settle(outcomeOf(item, runId, r));
+      } catch (e) {
+        if (e instanceof ParallelLimitError) {
+          // another process took the last slot: it resumes when one frees
+          paused.unshift({ item, runId });
+          retryAt = Date.now() + RETRY_MS + Math.floor(Math.random() * 500);
+          return;
+        }
+        log(`${tag} could not resume ${runId}: ${e instanceof Error ? e.message : String(e)}; ${NAME} resume ${runId}${wsArg} continues it`);
+      }
+    };
+
+    /** Starts `work` in a slot; its end wakes the loop. */
+    const occupy = (key: string, work: Promise<void>) => {
+      inflight.set(
+        key,
+        work.finally(() => {
+          inflight.delete(key);
+          ended.fire();
+        }),
+      );
     };
 
     let failure: unknown = null;
     try {
       while (!signal.aborted) {
-        const waiting = (await list()).filter((i) => i.state === "waiting" && !skip.has(i.id));
-        if (waiting.length === 0 && inflight.size === 0) break;
-        if (waiting.length > 0 && inflight.size < max) {
+        if (gaveUp) {
+          // nothing more starts; the runs going carry on to their end
+          if (inflight.size === 0) break;
+          await waitFor(ended.next, null, signal);
+          continue;
+        }
+        if (Date.now() < holdUntil) {
+          // a usage limit holds the queue; a run ending (perhaps paused too) wakes the loop early. At most an hour at a
+          // time: a timer longer than about 24 days would fire at once.
+          await waitFor(ended.next, Math.min(holdUntil - Date.now(), 60 * 60_000), signal);
+          continue;
+        }
+        const waiting = paused.length ? [] : (await list()).filter((i) => i.state === "waiting" && !skip.has(i.id));
+        if (waiting.length === 0 && paused.length === 0 && inflight.size === 0) break;
+        if ((paused.length > 0 || waiting.length > 0) && inflight.size < max) {
           // other processes' worktree runs count too; ours that haven't taken their lock yet are in inflight
           const others = (await liveWorktreeRunsIn(state)).filter((id) => !used.has(id));
           if (others.length + inflight.size < max && Date.now() >= retryAt) {
+            // the paused runs go before any new item
+            const next = paused.shift();
+            if (next) {
+              occupy(`resume ${next.runId}`, resumeItem(next.item, next.runId));
+              continue;
+            }
             const item = await claimQueued(place, waiting[0]!);
             if (item) {
               fullNoted = false;
               const runId = freshId();
-              inflight.set(
-                item.id,
-                runItem(item, runId).finally(() => {
-                  inflight.delete(item.id);
-                  ended.fire();
-                }),
-              );
+              occupy(item.id, runItem(item, runId));
             }
             continue;
           }
@@ -219,7 +315,7 @@ export async function workQueue(root: string, opts: WorkOptions = {}): Promise<n
 
     const left = (await list().catch(() => [] as QueueItem[])).filter((i) => i.state === "waiting").length;
     const stopped = signal.aborted;
-    for (const line of recap(outcomes, left, stopped)) log(line);
+    for (const line of recap(outcomes, left, stopped || gaveUp)) log(line);
     if (failure !== null || stopped || outcomes.some((o) => o.exitCode === 1)) return 1;
     return outcomes.some((o) => o.exitCode === 3) ? 3 : 0;
   } finally {

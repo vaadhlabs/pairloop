@@ -13,6 +13,7 @@ const EXIT_3: Array<[string, RegExp]> = [
   ["reviewer output unreadable", /reviewer's output can't be read/i],
   ["second replan", /second replan/i],
   ["agent commit", /agent (made a commit|commits)/i],
+  ["usage limit", /usage limit/i],
 ];
 
 describe("docs", () => {

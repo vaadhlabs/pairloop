@@ -187,6 +187,8 @@ type RunSummary = {
   worktree: string | null;
   /** A workspace run's member names, in folder order; a single-repo run has none. */
   members?: string[];
+  /** A paused run: when its tool said the usage limit resets (ISO), when it said. */
+  resets_at?: string;
 };
 
 const LOG_TAIL = 1024 * 1024;
@@ -256,6 +258,7 @@ async function runList(state: string): Promise<RunSummary[]> {
       out.push({
         id, state: s.state, round: s.round, verdict: s.verdicts.at(-1) ?? null, started_at: s.started_at, worktree: s.worktree ?? null,
         ...(s.members ? { members: s.members.map((m) => m.name) } : {}), ...(await runTiming(dir, s.started_at, s.updated_at, recordedCost(s))),
+        ...(s.state === "paused" && s.paused?.resetsAt ? { resets_at: s.paused.resetsAt } : {}),
       });
     } catch {
       /* a run directory without a readable status is not listed */

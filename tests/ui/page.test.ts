@@ -85,6 +85,10 @@ describe("page", () => {
       cost: "$0.42",
     });
     expect(runRow({ id: "r2", state: "stopped", round: 1, verdict: null, started_at: "nonsense", duration_s: null, cost_usd: null })).toMatchObject({ verdict: "—", started: "—", duration: "—", cost: "—" });
+    // a paused run says when its limit resets, in the viewer's local time
+    const resets = "2026-01-01T15:00:00.000Z";
+    expect(runRow({ id: "r3", state: "paused", round: 1, verdict: null, started_at: "nonsense", duration_s: null, cost_usd: null, resets_at: resets }).state).toBe(`paused until ${new Date(resets).toLocaleString()}`);
+    expect(runRow({ id: "r4", state: "paused", round: 1, verdict: null, started_at: "nonsense", duration_s: null, cost_usd: null }).state).toBe("paused");
     expect([5, 60, 3600, 3725].map(formatDuration)).toEqual(["5s", "1m 0s", "1h 0m 0s", "1h 2m 5s"]);
     expect([0, 0.004, 0.42, 12].map(formatCost)).toEqual(["$0.00", "$0.0040", "$0.42", "$12.00"]);
   });

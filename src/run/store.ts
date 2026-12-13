@@ -12,8 +12,11 @@ export type Step =
 export type Status = {
   id: string;
   prompt: string;
-  /** applied and discarded end a worktree run: its patch went into the project, or the user dropped it. */
-  state: "running" | "accepted" | "stopped" | "interrupted" | "error" | "applied" | "discarded";
+  /**
+   * applied and discarded end a worktree run: its patch went into the project, or the user dropped it. paused: a
+   * tool's plan hit its usage limit, and `resume` runs the same step again once it resets.
+   */
+  state: "running" | "accepted" | "stopped" | "paused" | "interrupted" | "error" | "applied" | "discarded";
   reason?: string;
   step: Step;
   round: number;
@@ -74,6 +77,8 @@ export type Status = {
    * entry goes when pairloop changes the files behind its back, so its next call starts a new session.
    */
   sessions?: { planner?: string; implementer?: string; reviewer?: string };
+  /** A paused run: the role whose tool hit its plan's usage limit, what the tool said, and when it resets (ISO) when it said. */
+  paused?: { role: string; message: string; resetsAt?: string };
 };
 
 /** One member of a workspace run. */

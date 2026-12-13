@@ -82,7 +82,7 @@ export async function readRunLog(runDir: string): Promise<LogEntry[]> {
   return out;
 }
 
-const FINAL = new Set(["accepted", "stopped", "error", "applied", "discarded"]);
+const FINAL = new Set(["accepted", "stopped", "paused", "error", "applied", "discarded"]);
 
 /** The cost saved in status.json, only for a run that ended in a final state; a running or interrupted run's saved figure may predate calls the log has. */
 export function recordedCost(s: { state: string; cost?: RunCost }): RunCost | undefined {

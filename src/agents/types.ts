@@ -60,6 +60,11 @@ export type AgentResult = {
    * the retry): a weak answer, not a broken connection, so another agent may do better. Never set with `ok`.
    */
   unusable?: true;
+  /**
+   * The call failed because the tool's plan hit its usage limit; `resetsAt` (an ISO time) is when the tool said it
+   * resets, when it said. The run pauses at the step instead of ending in error. Never set with `ok`.
+   */
+  limit?: { message: string; resetsAt?: string };
   /** Where the step saved this result (`<step>-<n>.out.txt`); set by the step, not the agent. */
   savedTo?: string;
 };

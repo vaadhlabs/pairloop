@@ -747,12 +747,12 @@ export function formatCost(usd) {
   return typeof usd === "number" && Number.isFinite(usd) ? `$${usd === 0 || usd >= 0.01 ? usd.toFixed(2) : usd.toFixed(4)}` : "—";
 }
 
-/** One run as the strings its table row shows. Start time is in the viewer's local time. */
+/** One run as the strings its table row shows. Start time, and when a paused run's limit resets, are in the viewer's local time. */
 export function runRow(r) {
   const at = new Date(r.started_at);
   return {
     id: r.id,
-    state: r.state,
+    state: r.state === "paused" && r.resets_at ? `paused until ${new Date(r.resets_at).toLocaleString()}` : r.state,
     verdict: r.verdict ?? "—",
     started: Number.isNaN(at.getTime()) ? "—" : at.toLocaleString(),
     duration: formatDuration(r.duration_s),

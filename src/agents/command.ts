@@ -107,7 +107,10 @@ function hideSecrets(res: AgentResult, rc: RoleConfig): AgentResult {
   const parts = [...fragments, ...names];
   if (!all.length && !parts.some((p) => p.length >= MIN_KEY)) return res;
   const hide = (t: string) => scrub(t, all, parts);
-  return { ...res, stdout: hide(res.stdout), stderr: hide(res.stderr), ...(res.error ? { error: hide(res.error) } : {}) };
+  return {
+    ...res, stdout: hide(res.stdout), stderr: hide(res.stderr), ...(res.error ? { error: hide(res.error) } : {}),
+    ...(res.limit ? { limit: { ...res.limit, message: hide(res.limit.message) } } : {}),
+  };
 }
 
 /**
@@ -266,22 +269,28 @@ export class CommandAgent implements Agent {
       });
 
       // The tool says it failed in its own JSON: that text beats "exited with code 1".
-      const failure = raw.timedOut || t.signal?.aborted ? null : this.preset.parseFailure?.(raw.stdout);
+      const cut = raw.timedOut || !!t.signal?.aborted;
+      const failure = cut ? null : this.preset.parseFailure?.(raw.stdout);
+      // Only a failed call's own error text is read for a usage limit: a good answer may quote anything.
+      const limitIn = (text: string) => (cut ? null : this.preset.parseLimit?.(text, new Date()) ?? null);
       if (failure) {
         const cost = this.preset.parseCost?.(raw.stdout);
         const usage = this.preset.parseUsage?.(raw.stdout);
+        const limit = limitIn(`${failure}\n${raw.stderr}`);
         return {
           ok: false, exitCode: raw.exitCode, timedOut: false, stdout: raw.stdout, stderr: raw.stderr,
           durationMs: raw.durationMs, error: failure,
           ...(cost === undefined ? {} : { costUsd: cost }),
           ...(usage ? { usage } : {}),
+          ...(limit ? { limit } : {}),
         };
       }
       await fillOutput(t, raw, this.preset.parseOutput);
       const result = await finishResult(t, raw);
       const cost = this.preset.parseCost?.(raw.stdout);
       const usage = this.preset.parseUsage?.(raw.stdout);
-      return { ...result, ...(cost === undefined ? {} : { costUsd: cost }), ...(usage ? { usage } : {}) };
+      const limit = result.ok ? null : limitIn(raw.stderr);
+      return { ...result, ...(cost === undefined ? {} : { costUsd: cost }), ...(usage ? { usage } : {}), ...(limit ? { limit } : {}) };
     } catch (e) {
       return {
         ok: false, exitCode: null, timedOut: false, stdout: "", stderr: "",

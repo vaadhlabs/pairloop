@@ -2,8 +2,9 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { execa } from "execa";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeAgent } from "../../src/agents/fake.js";
+import type { Agent, AgentResult } from "../../src/agents/types.js";
 import { removeLiveWorktreesSync } from "../../src/git/git.js";
 import { addQueued, claimQueued, listQueued, markRunning, removeQueued } from "../../src/queue/store.js";
 import { workQueue } from "../../src/queue/worker.js";
@@ -340,5 +341,93 @@ describe("queue worker", () => {
     expect((await listQueued(root)).map((i) => [i.id, i.state, i.run_id])).toEqual([[item.id, "running", "20261211-000000-cccc"]]);
     expect(logs.join("\n")).toMatch(/is still running as 20261211-000000-cccc; left as it is/);
     await rm(lock);
+  });
+});
+
+describe("queue worker at a usage limit", () => {
+  /** What a tool's preset reports when its plan's usage limit was reached. */
+  const limitResult = (resetsAt?: string): AgentResult => ({
+    ok: false, exitCode: 1, timedOut: false, stdout: "", stderr: "", durationMs: 1,
+    error: "usage limit reached", limit: { message: "usage limit reached", ...(resetsAt ? { resetsAt } : {}) },
+  });
+  /** Polls `test` on the (fake, still moving) clock; fails after about 1500 tries. */
+  async function poll(test: () => boolean | Promise<boolean>): Promise<void> {
+    for (let i = 0; i < 1500; i++) {
+      if (await test()) return;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error("condition never held");
+  }
+  const holds = () => logs.filter((l) => l.startsWith("queue: starting nothing new until")).length;
+  const MIN = 60_000;
+
+  beforeEach(() => {
+    // the clock still moves on its own, so git and the runs work as usual; a test jumps it past a reset
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("the queue waits for the reset, resumes the paused run, then takes new items", async () => {
+    await addQueued(root, "pause on the first file");
+    await addQueued(root, "write the second file");
+    await addQueued(root, "write the third file");
+    const second = deferred();
+    const a = agents(async (_t, role, prompt) => {
+      if (role === "planner" && prompt.includes("second")) await second.promise;
+    });
+    const resetsAt = new Date(Date.now() + 60 * MIN).toISOString();
+    const implementer = a.implementer!;
+    let limited = 0;
+    a.implementer = {
+      name: "fake",
+      async run(task) {
+        const prompt = await readFile(join(task.runDir, "prompt.md"), "utf8");
+        return prompt.includes("pause") && limited++ === 0 ? limitResult(resetsAt) : implementer.run(task);
+      },
+    } satisfies Agent;
+    const work = workQueue(root, { log, agents: a });
+    await poll(() => holds() === 1);
+    expect(logs.some((l) => / paused: fake says its usage limit was reached$/.test(l))).toBe(true);
+    // the run already going carries on while the queue waits
+    second.resolve();
+    await poll(() => logs.some((l) => / accepted; pairloop apply /.test(l)));
+    await vi.advanceTimersByTimeAsync(58 * MIN);
+    expect(await runIds()).toHaveLength(2);
+    expect((await listQueued(root)).map((i) => i.prompt)).toEqual(["write the third file"]);
+    await vi.advanceTimersByTimeAsync(2 * MIN);
+    expect(await work).toBe(0);
+    expect(await states()).toEqual(["accepted", "accepted", "accepted"]);
+    const resumed = logs.findIndex((l) => l.includes(" resuming ") && l.endsWith(" after its usage limit"));
+    const third = logs.findIndex((l) => l.includes(" started ") && l.endsWith("write the third file"));
+    expect(resumed).toBeGreaterThan(-1);
+    expect(third).toBeGreaterThan(resumed);
+    expect(logs.join("\n")).toMatch(/Queue done: 3 runs, 3 accepted\./);
+  });
+
+  it("three pauses in a row stop the queue", async () => {
+    await writeConfig(root, "parallel: { max: 1 }");
+    await addQueued(root, "pause every time");
+    await addQueued(root, "write the second file");
+    const a = agents();
+    let calls = 0;
+    a.implementer = { name: "fake", run: async () => (calls++, limitResult()) };
+    const work = workQueue(root, { log, agents: a });
+    await poll(() => holds() === 1);
+    // no reset time: it waits 30 minutes
+    await vi.advanceTimersByTimeAsync(29 * MIN);
+    expect(calls).toBe(1);
+    await vi.advanceTimersByTimeAsync(2 * MIN);
+    await poll(() => holds() === 2);
+    expect(calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(31 * MIN);
+    expect(await work).toBe(3);
+    expect(calls).toBe(3);
+    expect(logs).toContain("queue: stopped after three usage-limit pauses in a row; the paused runs are listed in pairloop runs");
+    expect(await states()).toEqual(["paused"]);
+    // the item that never started stays queued
+    expect((await listQueued(root)).map((i) => [i.prompt, i.state])).toEqual([["write the second file", "waiting"]]);
+    expect(logs.join("\n")).toMatch(/Queue stopped: 1 run, 1 paused; 1 item still waiting\./);
   });
 });

@@ -2,10 +2,13 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { AgentResult } from "../agents/types.js";
 
-/** An agent or tool failed (non-zero exit, timeout, missing program, HTTP error). The run ends in error, resumable. */
+/**
+ * An agent or tool failed (non-zero exit, timeout, missing program, HTTP error). The run ends in error, resumable. With
+ * `limit`, the tool's plan hit its usage limit and the run pauses instead.
+ */
 export class AgentFailure extends Error {
   /** The step's saved output (`<step>-<n>.out.txt`), when it was saved. */
-  constructor(message: string, readonly outFile?: string) {
+  constructor(message: string, readonly outFile?: string, readonly limit?: { role: string; message: string; resetsAt?: string }) {
     super(message);
     this.name = "AgentFailure";
   }
@@ -48,5 +51,5 @@ export async function saveOutput(runDir: string, step: string, n: number, res: A
 
 /** The failure for status.reason, carrying where the step's output was saved. */
 export function agentFailure(role: string, res: AgentResult, outFile: string | undefined = res.savedTo): AgentFailure {
-  return new AgentFailure(`${role} failed: ${failureCause(res)}`, outFile);
+  return new AgentFailure(`${role} failed: ${failureCause(res)}`, outFile, res.limit ? { role, ...res.limit } : undefined);
 }
