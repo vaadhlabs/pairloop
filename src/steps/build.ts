@@ -3,7 +3,7 @@ import { costFields } from "../cost/log.js";
 import { beforeCall, budgetStop, logCall } from "../cost/limits.js";
 import { join } from "node:path";
 import type { Agent, AgentResult } from "../agents/types.js";
-import { DEFAULTS, type RoleName } from "../config/schema.js";
+import { DEFAULTS, roleConfig, type RoleName } from "../config/schema.js";
 import { type HelperStep, withHelper } from "../helper/wire.js";
 import { loadRules } from "../rules/load.js";
 import { noteSession, sessionFor, sessionLog } from "../run/sessions.js";
@@ -25,7 +25,8 @@ export async function runAgent(
   ctx: StepContext,
   o: { role: RoleName; agent: Agent; step: Step; n: number; promptFile: string; prompt: string | ((resumed: boolean) => string); allowedPaths?: string[]; note?: string },
 ): Promise<AgentResult> {
-  const rc = o.role === "escalation" ? ctx.config.roles.escalation : ctx.config.roles[o.role];
+  // an escalation call is the current entry's: its model, timeout, auth and cap check
+  const rc = roleConfig(ctx.config, o.role, ctx.status.escalation_index ?? 0);
   const role = rc === "none" ? undefined : rc;
   const rules = await loadRules(ruleSources(ctx), o.role, ctx.config.rules.max_tokens);
   if (rules.warning) ctx.log(rules.warning);
@@ -168,12 +169,14 @@ export async function runEscalation(ctx: StepContext, plan: Plan, review: Review
     "Finish the task; the implementer could not.",
     NO_GIT,
   ].join("\n\n") + "\n";
+  // each escalation entry keeps its own prompt and output: escalate-prompt.md for the first, escalate-2-prompt.md after it
+  const n = (ctx.status.escalation_index ?? 0) + 1;
   return runAgent(ctx, {
     role: "escalation",
     agent,
     step: "escalate",
-    n: 1,
-    promptFile: join(ctx.runDir, "escalate-prompt.md"),
+    n,
+    promptFile: join(ctx.runDir, n === 1 ? "escalate-prompt.md" : `escalate-${n}-prompt.md`),
     prompt,
     ...(handedOver ? { note: "the implementer's edits couldn't be applied" } : {}),
     allowedPaths: [...new Set([...plan.files, ...(review?.findings ?? []).map((f) => findingPath(f.where)).filter((p): p is string => !!p)])],

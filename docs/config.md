@@ -29,7 +29,7 @@ Always `1`.
 
 ## roles
 
-Four entries: `planner`, `implementer`, `reviewer` and `escalation`. `escalation` can be `none`, which is also the default. The other three are required.
+Four entries: `planner`, `implementer`, `reviewer` and `escalation`. `escalation` can be `none`, which is also the default, one role, or a list of up to four roles (see [escalation list](#escalation-list)). The other three are required.
 
 A role is either a tool or an endpoint.
 
@@ -47,6 +47,21 @@ A role is either a tool or an endpoint.
 | `session` | none | `fresh` or `chain`. Replaces the top-level `sessions` for this role. Not allowed as `chain` on `escalation`. See [sessions](#sessions). |
 
 A role needs `agent`, or `endpoint` and `model`. Among the presets only `aider` accepts an `endpoint` next to its `agent`; a custom agent can use `{endpoint}`. The planner and reviewer must use something that can run read-only; see [agents.md](agents.md).
+
+### Escalation list
+
+`escalation` can be a list of one to four roles, tried in order. A common ladder puts a stronger editor first and an agentic tool second:
+
+```yaml
+roles:
+  escalation:
+    - { agent: aider, endpoint: "https://api.example.com/v1", model: big-coder, auth: api_key, api_key_env: CODER_KEY }
+    - { agent: claude-code, model: opus }
+```
+
+The run escalates to the first entry as it would to a single escalation agent. When that entry's final review accepts, the run ends accepted. When it doesn't, the next entry carries on from the tree the last one left, with that final review's findings, and the log says `[escalate] trying the next escalation agent: claude-code`. Each entry runs at most once per run. After the last entry the run stops for you with `escalated 2 times, and the last final review still says fix: <summary>`, and the summary names the round each entry left (`escalate`, `escalate-2`, and so on) so `pairloop restore` can bring back the one you like best. `status.json` keeps the entry the run is on as `escalation_index`, counted from 0, so `pairloop resume` carries on with that entry rather than the first.
+
+Every entry gets the same checks as a single escalation agent: it can't use `session: chain`, `auth: api_key` needs its variable set before the run starts, spend caps are checked before its call, its calls are logged with their cost, and the queue and bench warn about an entry that runs on a login. `pairloop doctor` checks every entry and names them `escalation[1]`, `escalation[2]` and so on. A list of one entry behaves exactly like a single role. The settings page shows a list without editing it and saves it back as it is.
 
 ## loop
 

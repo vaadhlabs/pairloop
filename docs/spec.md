@@ -92,12 +92,12 @@ A role entry is `{ agent, model?, endpoint?, api_key_env?, timeout_s?, extra_arg
    - `fix` with no rounds left, `escalate`, or a stuck signal: escalate.
    - `replan`: back to 2 once per run, then treat as `ask_human`.
    - `ask_human`: stop and say why.
-9. **Escalate.** The escalation agent gets the prompt, plan, latest findings and diff, and edits. A build or fix whose answer held no edits that could be applied (no blocks, or blocks still refused after the retry) comes here too when an escalation agent is set, with the reasons in the prompt and `[build]` or `[fix] the implementer's edits couldn't be applied; handing this to <agent>` in the log; any other failure of that step (endpoint unreachable, timeout, HTTP error, missing program) ends the run in error as before. Tests run, the reviewer does one last read-only review, and the run stops whatever the verdict.
+9. **Escalate.** The escalation agent gets the prompt, plan, latest findings and diff, and edits. A build or fix whose answer held no edits that could be applied (no blocks, or blocks still refused after the retry) comes here too when an escalation agent is set, with the reasons in the prompt and `[build]` or `[fix] the implementer's edits couldn't be applied; handing this to <agent>` in the log; any other failure of that step (endpoint unreachable, timeout, HTTP error, missing program) ends the run in error as before. Tests run, and the reviewer does one last read-only review. An accept ends the run. Anything else goes to the next entry when `roles.escalation` is a list with one left, which escalates again from the current tree with that review; otherwise the run stops.
 10. **Finish.** Print what changed, the final verdict, open findings, durations and known costs. Never commit, never push.
 
 **Commits.** pairloop records HEAD and the checked-out branch when a run starts or resumes. After every agent step it compares them; if either moved, the run stops (exit 3) with the commit's short sha and subject and the `git reset --soft` command that undoes it. Nothing is undone automatically.
 
-**Stuck signals** (any one escalates early): the implementer left the diff unchanged; a must-fix finding's title or location repeats from the previous round; fewer tests pass than in the previous round.
+**Stuck signals** (any one escalates early): the implementer left the diff unchanged; a must-fix finding's title or location repeats from the previous round; fewer tests pass than in the previous round; or, unless fewer tests pass, the same tests fail as in the previous round (compared by name, in any order, and only when names were found in both rounds' output).
 
 **Best round.** Every build and fix is snapshotted. If the final state is worse than an earlier round (more failing tests), pairloop says so and `pairloop restore <run> <round>` puts that round back.
 

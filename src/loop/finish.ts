@@ -62,6 +62,11 @@ export async function summaryLines(runDir: string, s: Status, last: Review | nul
   if (s.verdicts.length) lines.push(`Verdicts: ${s.verdicts.join(", ")}`);
   const open = (last?.findings ?? []).filter((f) => f.severity !== "optional");
   if (open.length) lines.push(`Open findings: ${open.map((f) => `${f.id} ${f.title}`).join("; ")}`);
+  // after more than one escalation entry: what each one left, so the person can bring back the one they like best
+  const ladder = (s.rounds ?? []).filter((r) => r.agent && /^escalate(-\d+)?$/.test(r.label));
+  if (ladder.length > 1) {
+    lines.push(`Escalations: ${ladder.map((r) => `${r.label} by ${r.agent}`).join(", ")}; ${NAME} restore ${s.id} <round>${workspaceArg(s.workspace)} brings one back.`);
+  }
   const unverified = s.unverified ?? [];
   if (unverified.length) {
     const n = unverified.length;

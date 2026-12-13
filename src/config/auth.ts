@@ -1,14 +1,13 @@
-import { ROLES, type Config, type RoleConfig, type RoleName } from "./schema.js";
+import { roleConfig, roleEntries, type Config, type RoleConfig, type RoleName } from "./schema.js";
 
-/** The roles a run uses (`only` narrows it, as a solo bench arm runs the implementer alone); "none" is never used. */
-const used = (config: Config, only?: readonly RoleName[]): [RoleName, RoleConfig][] =>
-  (only ?? ROLES).flatMap((r) => {
-    const rc = config.roles[r];
-    return rc === "none" ? [] : [[r, rc] as [RoleName, RoleConfig]];
-  });
+/**
+ * The roles a run uses (`only` narrows it, as a solo bench arm runs the implementer alone), escalation once per entry
+ * under its label (`escalation[2]`); "none" is never used.
+ */
+const used = (config: Config, only?: readonly RoleName[]): [string, RoleConfig][] => roleEntries(config, only).map((e) => [e.label, e.rc]);
 
 /** Roles that run a CLI tool on its sign-in. A role with an endpoint is paid in cash and never counts. */
-export function loginRoles(config: Config, only?: readonly RoleName[]): RoleName[] {
+export function loginRoles(config: Config, only?: readonly RoleName[]): string[] {
   return used(config, only)
     .filter(([, rc]) => rc.agent && !rc.endpoint && rc.auth === "login")
     .map(([r]) => r);
@@ -32,18 +31,17 @@ export function unattendedLoginLines(config: Config, only?: readonly RoleName[])
   }
   return {
     refuse: false,
-    lines: roles.map((r) => {
-      const agent = (config.roles[r] as RoleConfig).agent;
-      return `roles.${r} uses your ${agent} login; unattended runs should use an API key (auth: api_key) — see docs/config.md`;
-    }),
+    lines: used(config, only)
+      .filter(([r]) => roles.includes(r))
+      .map(([r, rc]) => `roles.${r} uses your ${rc.agent} login; unattended runs should use an API key (auth: api_key) — see docs/config.md`),
   };
 }
 
 const LOCAL = /^(localhost|127\.\d+\.\d+\.\d+|\[?::1\]?|0\.0\.0\.0)$/;
 
 /** How a role is paid, for doctor: `your claude-code login (a seat)`, `API key in NAME (cash)`, `endpoint host (cash)`. */
-export function payLine(config: Config, role: RoleName): string | null {
-  const rc = config.roles[role];
+export function payLine(config: Config, role: RoleName, label: string = role): string | null {
+  const rc = roleConfig(config, role);
   if (rc === "none") return null;
   if (rc.endpoint) {
     let host = "";
@@ -52,8 +50,8 @@ export function payLine(config: Config, role: RoleName): string | null {
     } catch {
       /* an endpoint that isn't a URL is reported by the role's own check */
     }
-    return LOCAL.test(host) ? `${role}: endpoint on this machine (free)` : `${role}: endpoint ${host || "(unreadable address)"} (cash)`;
+    return LOCAL.test(host) ? `${label}: endpoint on this machine (free)` : `${label}: endpoint ${host || "(unreadable address)"} (cash)`;
   }
-  if (rc.auth === "api_key") return `${role}: API key in ${rc.api_key_env ?? "(no variable named)"} (cash)`;
-  return `${role}: your ${rc.agent ?? "tool"} login (a seat)`;
+  if (rc.auth === "api_key") return `${label}: API key in ${rc.api_key_env ?? "(no variable named)"} (cash)`;
+  return `${label}: your ${rc.agent ?? "tool"} login (a seat)`;
 }

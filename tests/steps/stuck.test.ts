@@ -38,4 +38,24 @@ describe("stuck", () => {
     const prev = round("a", 5, rev(f("R1.1", "First", "")));
     expect(stuckSignals(prev, round("b", 5, rev(f("R2.1", "Second", "  "))))).toEqual([]);
   });
+
+  it("stuck: the same failing tests after a fix round", () => {
+    let n = 0;
+    const failing = (names: string[] | undefined, passed = 5) => ({ diff: String(++n), tests: { ...tests(passed), ...(names ? { failing: names } : {}) }, review: rev() });
+    expect(stuckSignals(failing(["a > b", "c"]), failing(["c", "a > b"]))).toContain("same tests failing");
+    // a different set, an empty one, or no names at all says nothing
+    expect(stuckSignals(failing(["a > b", "c"]), failing(["c"]))).toEqual([]);
+    expect(stuckSignals(failing(["a"]), failing(["a", "d"]))).toEqual([]);
+    expect(stuckSignals(failing([]), failing([]))).toEqual([]);
+    expect(stuckSignals(failing(undefined), failing(["a"]))).toEqual([]);
+    // worse tests already say it
+    expect(stuckSignals(failing(["a"], 5), failing(["a"], 4))).toEqual(["tests worse"]);
+  });
+
+  it("stuck: a workspace's failing tests are compared by member and name", () => {
+    const member = (name: string, failing: string[]) => ({ name, command: "t", exitCode: 1, passed: 1, failed: 1, timedOut: false, outputTail: "", failing });
+    const ws = (diff: string, ...members: ReturnType<typeof member>[]) => ({ diff, tests: { ...tests(2), members }, review: rev() });
+    expect(stuckSignals(ws("a", member("api", ["x"]), member("web", ["y"])), ws("b", member("web", ["y"]), member("api", ["x"])))).toEqual(["same tests failing"]);
+    expect(stuckSignals(ws("a", member("api", ["x"])), ws("b", member("web", ["x"])))).toEqual([]);
+  });
 });

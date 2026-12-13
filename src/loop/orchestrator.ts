@@ -5,7 +5,7 @@ import { helperIgnoredNote } from "../helper/wire.js";
 import { resolveAgent } from "../agents/registry.js";
 import type { Agent, AgentResult } from "../agents/types.js";
 import { loadConfigWithWarnings, loadWorkspaceConfigWithWarnings, memberTests } from "../config/load.js";
-import { ROLES, type Config, type RoleName } from "../config/schema.js";
+import { ROLES, roleChecks, type Config, type RoleName } from "../config/schema.js";
 import { DIR, NAME } from "../constants.js";
 import { assertTopLevel, deleteRunRefs, headCommit, isRepo, listChanges, snapshot, snapshotRef, sweepTempIndexes, uncommittedChanges } from "../git/git.js";
 import { inspectLevel } from "../rules/load.js";
@@ -40,6 +40,11 @@ export type LoopOptions = {
   signal?: AbortSignal;
   /** Replaces registry resolution per role; tests pass FakeAgents here. */
   agents?: Partial<Record<RoleName, Agent | null>>;
+  /**
+   * Replaces registry resolution for each escalation entry, in list order; tests pass FakeAgents here. When given, its
+   * first agent is the escalation agent, whatever `agents.escalation` says.
+   */
+  escalations?: Array<Agent | null>;
   log?: (m: string) => void;
   /**
    * Work in a worktree of HEAD plus the user's current changes (`.pairloop/worktrees/<id>`) and hand back
@@ -91,7 +96,9 @@ type Run = {
   worktree: boolean;
   dir: string;
   config: Config;
+  /** `agents.escalation` is the escalation entry the run is on; escalationAgent(i) resolves entry i. */
   agents: Record<RoleName, Agent | null>;
+  escalationAgent(index: number): Agent | null;
   status: Status;
   signal?: AbortSignal;
   log(m: string): void;
@@ -102,9 +109,10 @@ type Run = {
 
 const EDIT_STEPS: Step[] = ["build", "fix", "escalate"];
 
-function resolveAgents(config: Config, override: LoopOptions["agents"] = {}): Record<RoleName, Agent | null> {
+function resolveAgents(config: Config, override: LoopOptions["agents"] = {}, escalations?: LoopOptions["escalations"]): Record<RoleName, Agent | null> {
   const out = {} as Record<RoleName, Agent | null>;
   for (const r of ROLES) out[r] = r in override ? (override[r] ?? null) : resolveAgent(config, r);
+  if (escalations) out.escalation = escalations[0] ?? null;
   return out;
 }
 
@@ -119,6 +127,17 @@ function makeRun(project: string, dir: string, config: Config, bare: Run["agents
   const log = (m: string) => progress.say(m);
   const stepName = () => (status.step === "final_review" ? "final review" : status.step);
   const agents = Object.fromEntries(ROLES.map((r) => [r, bare[r] ? progress.wrap(bare[r], stepName) : null])) as Run["agents"];
+  // each escalation entry's agent, resolved once, when the run first needs it; entry 0 is the one resolved with the rest
+  const ladder = new Map<number, Agent | null>([[0, agents.escalation]]);
+  const escalationAgent = (i: number): Agent | null => {
+    if (!ladder.has(i)) {
+      const a = opts.escalations ? (opts.escalations[i] ?? null) : resolveAgent(config, "escalation", i);
+      ladder.set(i, a ? progress.wrap(a, stepName) : null);
+    }
+    return ladder.get(i)!;
+  };
+  // a run resumed part way up the ladder is on its entry from the start
+  agents.escalation = escalationAgent(status.escalation_index ?? 0);
   const root = status.worktree ?? project;
   const links = status.links ?? [];
   const worktree = status.worktree !== undefined;
@@ -130,7 +149,7 @@ function makeRun(project: string, dir: string, config: Config, bare: Run["agents
     ...(opts.signal ? { signal: opts.signal } : {}),
     ...(opts.spendDir ? { spendDir: opts.spendDir } : {}),
   };
-  return { root, project, members, worktree, dir, config, agents, status, log, ctx, filesChanged: opts.filesChanged === true, ...(opts.signal ? { signal: opts.signal } : {}) };
+  return { root, project, members, worktree, dir, config, agents, escalationAgent, status, log, ctx, filesChanged: opts.filesChanged === true, ...(opts.signal ? { signal: opts.signal } : {}) };
 }
 
 const treeOpts = (run: Run): TreeOpts => ({ worktree: run.worktree });
@@ -147,9 +166,9 @@ async function prepare(root: string, opts: LoopOptions): Promise<{ config: Confi
   // before any agent runs: a key variable that isn't set would fail every call of the role, and may cost a try each
   const unset = missingKeys(config);
   if (unset.length) throw new RunRefused(unset.join("\n"));
-  for (const role of ROLES) {
-    const note = helperIgnoredNote(config, role);
-    if (note) opts.log?.(`warning: ${note}`);
+  for (const { role, label, config: c } of roleChecks(config)) {
+    const note = helperIgnoredNote(c, role);
+    if (note) opts.log?.(`warning: ${label}${note.slice(role.length)}`);
   }
   const personal = personalRulesDir();
   const mine = await inspectLevel(personal);
@@ -169,7 +188,9 @@ async function prepare(root: string, opts: LoopOptions): Promise<{ config: Confi
       if (t.note) opts.log?.(`[test] ${t.note}`);
     }
   }
-  return { config, agents: resolveAgents(config, opts.agents), tests };
+  // a later escalation entry is resolved when the run climbs to it, but a config mistake in it is said now, before any call
+  if (!opts.escalations) for (let i = 1; i < config.escalations.length; i++) resolveAgent(config, "escalation", i);
+  return { config, agents: resolveAgents(config, opts.agents, opts.escalations), tests };
 }
 
 export async function runLoop(root: string, prompt: string, opts: LoopOptions = {}): Promise<LoopResult> {
@@ -632,13 +653,17 @@ async function fixStep(run: Run): Promise<Step> {
 
 async function escalateStep(run: Run): Promise<Step> {
   const { status } = run;
+  // the entry the run is on: the first, until a final review moves the run up the list
+  const index = (status.escalation_index ??= 0);
+  run.agents.escalation = run.escalationAgent(index);
   const review = status.last_review_round ? await readReview(run.dir, status.last_review_round) : null;
   const diff = await diffAt(run, "start");
   run.log(`[escalate] ${agentName(run, "escalation")}`);
   const res = await runEscalation(run.ctx, await loadPlan(run.dir), review, diff, status.handed_over);
   await warnStrays(run);
   await checkAgent(run, "escalation", res);
-  await newRound(run, "escalate");
+  await newRound(run, escalationLabel(index));
+  current(run).agent = agentName(run, "escalation");
   return "test";
 }
 
@@ -650,7 +675,7 @@ async function testStep(run: Run): Promise<Step> {
   if (run.signal?.aborted) throw new Aborted();
   run.log(`[test] ${t.ran ? testOutcome(t, Date.now() - started, run.dir, run.status.round) : "skipped: nothing to run"}`);
   current(run).tests = testCounts(t);
-  return run.status.label === "escalate" ? "final_review" : "review";
+  return isEscalationLabel(run.status.label) ? "final_review" : "review";
 }
 
 /** This round's tests without the parts `untestable` names: none left (or the single repo named) means nothing gates. */
@@ -718,7 +743,7 @@ async function reviewStep(run: Run, final: boolean): Promise<Step> {
   rec.diff_sha = createHash("sha256").update(diff).digest("hex");
   status.last_review_round = status.round;
   status.verdicts.push(review.verdict);
-  return final ? decideFinal(review) : decide(run, review);
+  return final ? decideFinal(run, review) : decide(run, review);
 }
 
 // ---- decisions ----------------------------------------------------------------------------------
@@ -755,11 +780,33 @@ async function decide(run: Run, review: Review): Promise<Step> {
   }
 }
 
-/** Same acceptance rule as a normal round; anything else after escalation is for the human. */
-function decideFinal(review: Review): Step {
-  if (review.verdict === "accept" || (review.verdict === "fix" && !hasMustFix(review))) return "done";
-  throw new Stop(`escalated, and the final review still says ${review.verdict}: ${review.summary}`, "test");
+/**
+ * Same acceptance rule as a normal round. Anything else goes to the next escalation entry, when the list has one, which
+ * carries on from this tree with this review; after the last entry it is for the human.
+ */
+function decideFinal(run: Run, review: Review): Step {
+  if (accepts(review)) return "done";
+  const { status } = run;
+  const index = status.escalation_index ?? 0;
+  const next = index + 1 < run.config.escalations.length ? run.escalationAgent(index + 1) : null;
+  if (next) {
+    status.escalation_index = index + 1;
+    run.agents.escalation = next;
+    run.log(`[escalate] trying the next escalation agent: ${next.name}`);
+    return "escalate";
+  }
+  const times = index + 1;
+  throw new Stop(
+    times === 1
+      ? `escalated, and the final review still says ${review.verdict}: ${review.summary}`
+      : `escalated ${times} times, and the last final review still says ${review.verdict}: ${review.summary}`,
+    "test",
+  );
 }
+
+/** The round an escalation entry leaves: `escalate` for the first, `escalate-2`, `escalate-3`… after it. */
+const escalationLabel = (index: number): string => (index === 0 ? "escalate" : `escalate-${index + 1}`);
+const isEscalationLabel = (label: string | undefined): boolean => label !== undefined && /^escalate(-\d+)?$/.test(label);
 
 function escalate(run: Run, why: string, resumeAt: Step): Step {
   if (!run.agents.escalation) throw new Stop(`${why}; no escalation agent is configured`, resumeAt);
@@ -909,7 +956,7 @@ async function actOnFinal(dir: string, round: number): Promise<void> {
 async function previousReview(run: Run): Promise<Review | undefined> {
   const { status } = run;
   const n = status.round - 1;
-  if (n < 1 || !(fixesUsed(run) > 0 || status.label === "escalate")) return undefined;
+  if (n < 1 || !(fixesUsed(run) > 0 || isEscalationLabel(status.label))) return undefined;
   return readReviewIfAny(run.dir, n);
 }
 

@@ -54,6 +54,11 @@ export type Status = {
    * escalation prompt says so.
    */
   handed_over?: string;
+  /**
+   * The escalation entry the run is on, counted from 0: an index into the escalation list. Left out until the run
+   * first escalates; each final review that doesn't settle the run moves it to the next entry, when there is one.
+   */
+  escalation_index?: number;
   /** What the reviews left for the person rather than the implementer, by title; printed at the end of the run. */
   notes?: Array<{ title: string; detail: string }>;
   /** A new run that hasn't checked its tests on the unchanged tree yet; its next step does that first. */
@@ -105,12 +110,17 @@ export type TestCounts = {
   timedOut: boolean;
   /** They failed because they couldn't run (a missing program, package or test script); left out otherwise. */
   environment?: true;
+  /** Names of the failing tests, when any were found; the next round's stuck check compares them. */
+  failing?: string[];
   /** A workspace run's counts per member that has a test command; the totals above add them up. */
-  members?: Array<{ name: string; command: string; exitCode: number | null; passed: number | null; failed: number | null; timedOut: boolean; environment?: true }>;
+  members?: Array<{ name: string; command: string; exitCode: number | null; passed: number | null; failed: number | null; timedOut: boolean; environment?: true; failing?: string[] }>;
 };
 
-/** What a round produced: its snapshot label, its test result and a hash of the diff its review saw. */
-export type RoundRecord = { round: number; label: string; tests?: TestCounts; diff_sha?: string };
+/**
+ * What a round produced: its snapshot label, its test result and a hash of the diff its review saw. An escalation
+ * round also names the agent that made it.
+ */
+export type RoundRecord = { round: number; label: string; tests?: TestCounts; diff_sha?: string; agent?: string };
 
 export type LogEntry = {
   role: string;

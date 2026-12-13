@@ -174,6 +174,11 @@ export function groupedTail(members: ReadonlyArray<{ name: string; outputTail: s
   return members.map((m) => `### ${m.name}\n\n${m.outputTail}`).join("\n\n");
 }
 
+/** The failing tests' names, each a workspace member's as `member: name`; empty when none were found. */
+export function failingNames(t: Pick<TestResult, "failing" | "members">): string[] {
+  return t.members ? t.members.flatMap((m) => (m.failing ?? []).map((n) => `${m.name}: ${n}`)) : (t.failing ?? []);
+}
+
 /**
  * Adds up a workspace run's member results: counts are summed (unknown when any member's is), the exit code is 0
  * only when every member passed, and otherwise the first failing member's.

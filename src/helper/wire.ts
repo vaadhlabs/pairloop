@@ -2,7 +2,7 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PRESETS } from "../agents/presets.js";
-import type { Config, RoleName } from "../config/schema.js";
+import { forEscalation, roleConfig, type Config, type RoleName } from "../config/schema.js";
 import type { StepContext } from "../steps/plan.js";
 import { NAME } from "../constants.js";
 import { writeAtomic } from "../util/fs.js";
@@ -20,13 +20,13 @@ export type HelperStep = "plan" | "build" | "fix" | "escalate" | "review";
 
 /** The role's helper block, if it has one. */
 export function roleHelper(config: Config, role: RoleName) {
-  const rc = config.roles[role];
+  const rc = roleConfig(config, role);
   return rc !== "none" ? rc.helper : undefined;
 }
 
 /** Can the role's agent be handed an MCP config? Only a built-in preset with `helperArgs` can. */
 export function helperSupported(config: Config, role: RoleName): boolean {
-  const rc = config.roles[role];
+  const rc = roleConfig(config, role);
   if (rc === "none" || !rc.agent || config.agents[rc.agent]) return false;
   return !!PRESETS[rc.agent]?.helperArgs;
 }
@@ -34,7 +34,7 @@ export function helperSupported(config: Config, role: RoleName): boolean {
 /** The one-line note when a role names a helper its agent can't use; null when there is nothing to say. */
 export function helperIgnoredNote(config: Config, role: RoleName): string | null {
   if (!roleHelper(config, role) || helperSupported(config, role)) return null;
-  const rc = config.roles[role];
+  const rc = roleConfig(config, role);
   const who = rc !== "none" && rc.agent ? rc.agent : "an endpoint role";
   return `${role}: ${who} can't use a helper yet; it will be ignored`;
 }
@@ -95,9 +95,11 @@ export async function withHelper<T>(
   step: HelperStep,
   fn: (h: { mcpConfigPath?: string; ruleSuffix: string }) => Promise<T>,
 ): Promise<T> {
-  const helper = roleHelper(ctx.config, role);
-  if (!helper || !helperSupported(ctx.config, role)) return fn({ ruleSuffix: "" });
-  const rc = ctx.config.roles[role];
+  // an escalation step runs the entry the run is on
+  const config = role === "escalation" ? forEscalation(ctx.config, ctx.status.escalation_index ?? 0) : ctx.config;
+  const helper = roleHelper(config, role);
+  if (!helper || !helperSupported(config, role)) return fn({ ruleSuffix: "" });
+  const rc = roleConfig(config, role);
   // in a workspace run the helper reads the members' files, by paths that start with the member's name
   const members = ctx.workspace ? ctx.members : undefined;
   const file = await writeHelperFiles(ctx.runDir, ctx.root, step, helper, members, {

@@ -184,6 +184,30 @@ describe("ui api", () => {
     expect((await readFile(cfgPath(), "utf8")).startsWith(before.trimEnd())).toBe(true);
   });
 
+  it("ui: the settings page doesn't rewrite a list as one entry, and masks each entry's endpoint", async () => {
+    await writeFile(
+      cfgPath(),
+      (await readFile(cfgPath(), "utf8")).replace(
+        "  escalation: none",
+        "  escalation: # strongest first\n    - { agent: claude-code, model: opus }\n    - { endpoint: 'http://me:s3cret@127.0.0.1:9/v1', model: m }",
+      ),
+    );
+    const before = await readFile(cfgPath(), "utf8");
+    const { json } = await api("GET", "/api/state");
+    expect(JSON.stringify(json)).not.toContain("s3cret");
+    expect(json.config.roles.escalation).toHaveLength(2);
+    expect(json.config.roles.escalation[1].endpoint).toBe("http://***@127.0.0.1:9/v1");
+    expect((await api("PUT", "/api/config", json.config)).status).toBe(200);
+    expect(await readFile(cfgPath(), "utf8")).toBe(before);
+    expect((await api("PUT", "/api/config", { ...json.config, loop: { ...json.config.loop, max_fix_rounds: 4 } })).status).toBe(200);
+    const after = await readFile(cfgPath(), "utf8");
+    expect(after).toContain("# strongest first");
+    expect(after).toContain("http://me:s3cret@127.0.0.1:9/v1");
+    const saved = await loadConfig(repo.root);
+    expect(saved.escalations.map((e) => e.agent ?? e.endpoint)).toEqual(["claude-code", "http://me:s3cret@127.0.0.1:9/v1"]);
+    expect(saved.loop.max_fix_rounds).toBe(4);
+  });
+
   it("ui: unknown keys are refused with their dotted path and nothing is written", async () => {
     const before = await readFile(cfgPath(), "utf8");
     const { json } = await api("GET", "/api/state");

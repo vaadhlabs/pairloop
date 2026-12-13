@@ -2,7 +2,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { PRESETS } from "../agents/presets.js";
 import type { AgentResult, AgentTask } from "../agents/types.js";
-import { ROLES, type Config, type RoleConfig, type RoleName } from "../config/schema.js";
+import { ROLES, roleConfig, type Config, type RoleConfig, type RoleName } from "../config/schema.js";
 import { appendLog, LockError, takeLock, type LogEntry } from "../run/store.js";
 import type { StepContext } from "../steps/plan.js";
 import { isLocalEndpoint } from "../util/local.js";
@@ -174,7 +174,7 @@ function paysCash(rc: Pick<RoleConfig, "auth" | "endpoint">): boolean {
 export function unpricedNote(config: Config, role: RoleName): string | null {
   const { run_usd, day_usd } = config.limits;
   if (run_usd === undefined && day_usd === undefined) return null;
-  const rc = config.roles[role];
+  const rc = roleConfig(config, role);
   if (rc === "none" || !paysCash(rc)) return null;
   if (rc.agent && !config.agents[rc.agent] && PRESETS[rc.agent]?.parseCost) return null;
   if (rc.model && findPrice(rc.model, pricesFromConfig(config.prices))) return null;
@@ -186,28 +186,32 @@ const unpricedLine = (role: string, model: string | undefined, agent: string | u
     ? `${role} (${model}) can't be priced, so its calls don't count toward limits; add it under prices:`
     : `${role} (${agent ?? "endpoint"}) can't be priced, so its calls don't count toward limits; set its model and add that under prices:`;
 
-/** Runs (by run folder) and roles already told that a call couldn't be priced. */
+/** Runs (by run folder) and roles (by role and agent, so each escalation entry is told) already told that a call couldn't be priced. */
 const toldUnpriced = new Map<string, Set<string>>();
 
 /**
  * Writes a call's log entry, then adds its cash to today's ledger. A ledger that can't be written is said, never fatal.
  * Under a cap, the first cash call of a role that comes back unpriced is said once per run: it counts $0 toward the caps.
  */
-export async function logCall(ctx: Pick<StepContext, "config" | "runDir" | "log"> & SpendCtx, entry: LogEntry): Promise<void> {
+type LogCtx = Pick<StepContext, "config" | "runDir" | "log"> & Partial<Pick<StepContext, "status">>;
+
+export async function logCall(ctx: LogCtx & SpendCtx, entry: LogEntry): Promise<void> {
   await appendLog(ctx.runDir, entry);
   if (entry.priced === "unpriced") warnUnpriced(ctx, entry);
   if (typeof entry.cash_usd !== "number" || !(entry.cash_usd > 0)) return;
   await addDaySpend(spendDirOf(ctx), entry.cash_usd).catch((e: Error) => ctx.log(`could not add this call to today's spend: ${e.message}`));
 }
 
-function warnUnpriced(ctx: Pick<StepContext, "config" | "runDir" | "log">, entry: LogEntry): void {
+function warnUnpriced(ctx: LogCtx, entry: LogEntry): void {
   const { run_usd, day_usd } = ctx.config.limits;
   if (run_usd === undefined && day_usd === undefined) return;
-  const rc = (ROLES as readonly string[]).includes(entry.role) ? ctx.config.roles[entry.role as RoleName] : "none";
+  // an escalation call is the current entry's
+  const rc = (ROLES as readonly string[]).includes(entry.role) ? roleConfig(ctx.config, entry.role as RoleName, ctx.status?.escalation_index ?? 0) : "none";
   if (rc === "none" || !paysCash(rc)) return;
   const told = toldUnpriced.get(ctx.runDir) ?? new Set<string>();
   toldUnpriced.set(ctx.runDir, told);
-  if (told.has(entry.role)) return;
-  told.add(entry.role);
+  const who = `${entry.role} ${entry.agent}`;
+  if (told.has(who)) return;
+  told.add(who);
   ctx.log(`warning: ${unpricedLine(entry.role, entry.model ?? rc.model, rc.agent)}`);
 }

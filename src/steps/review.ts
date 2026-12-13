@@ -15,7 +15,7 @@ import { chains, dropSessions, noteSession, plannerFork, recordSession, sessionF
 import { checkRulesText } from "./verify.js";
 import { agentFailure, saveOutput } from "./output.js";
 import { prepareOutput, ruleSources, workspaceText, type Plan, type StepContext } from "./plan.js";
-import { groupedTail, TAIL_LINES, type TestResult } from "./tests.js";
+import { failingNames, groupedTail, TAIL_LINES, type TestResult } from "./tests.js";
 
 export type Finding = {
   id: string;
@@ -217,7 +217,7 @@ function capTail(tail: string, max = MAX_DIFF_CHARS): string {
 
 /** `Failing tests: a, b` (above the output tail), or nothing when no names were found. */
 function failingLine(t: TestResult): string {
-  const names = t.members ? t.members.flatMap((m) => (m.failing ?? []).map((n) => `${m.name}: ${n}`)) : (t.failing ?? []);
+  const names = failingNames(t);
   return names.length ? `Failing tests: ${names.join(", ")}\n\n` : "";
 }
 

@@ -1,9 +1,9 @@
 import type { Review } from "./review.js";
-import type { TestResult } from "./tests.js";
+import { failingNames, type TestResult } from "./tests.js";
 
 type Round = { diff: string; tests: TestResult; review: Review };
 
-/** Signs that a round went nowhere: no change, the same must-fix again, fewer passing tests. */
+/** Signs that a round went nowhere: no change, the same must-fix again, fewer passing tests, or the same tests still failing. */
 export function stuckSignals(prev: Round | null, cur: Round): string[] {
   if (!prev) return [];
   const out: string[] = [];
@@ -21,5 +21,14 @@ export function stuckSignals(prev: Round | null, cur: Round): string[] {
   const a = prev.tests.passed;
   const b = cur.tests.passed;
   if (a !== null && b !== null && b < a) out.push("tests worse");
+  else if (sameSet(failingNames(prev.tests), failingNames(cur.tests))) out.push("same tests failing");
   return out;
+}
+
+/** Both non-empty and holding the same names, in any order. */
+function sameSet(a: string[], b: string[]): boolean {
+  if (!a.length || !b.length) return false;
+  const x = new Set(a);
+  const y = new Set(b);
+  return x.size === y.size && [...x].every((n) => y.has(n));
 }

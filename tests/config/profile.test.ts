@@ -115,4 +115,10 @@ describe("profile", () => {
       limits: { day_usd: 5 },
     });
   });
+
+  it("profile: stray keys are dropped from each entry of an escalation list", async () => {
+    const f = join(await tmp(), "team.yaml");
+    await writeFile(f, `${GOOD}  escalation:\n    - { agent: claude-code, api_key: sk-STRAY }\n    - { agent: codex, model: m }\n`);
+    expect(((await loadProfile(f)).config as { roles: { escalation: unknown } }).roles.escalation).toEqual([{ agent: "claude-code" }, { agent: "codex", model: "m" }]);
+  });
 });

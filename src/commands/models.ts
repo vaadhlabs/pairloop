@@ -1,5 +1,5 @@
 import { loadConfig, loadWorkspaceConfig, type RoleName } from "../config/load.js";
-import { ROLES } from "../config/schema.js";
+import { ROLES, roleChecks, roleConfig } from "../config/schema.js";
 import { listModels, modelSourceName } from "../agents/models.js";
 import type { Workspace } from "../workspace/file.js";
 import { guard, UserError } from "./common.js";
@@ -15,9 +15,10 @@ export async function modelsCommand(root: string, role: string | undefined, opts
     const config = opts.workspace ? await loadWorkspaceConfig(opts.workspace) : await loadConfig(root);
     const roles = role ? [role as RoleName] : ROLES;
     const custom = Object.keys(config.agents);
-    for (const [i, r] of roles.entries()) {
+    // an escalation list lists each entry's models under its own label
+    for (const [i, { role: name, label: r, config: c }] of roleChecks(config, roles).entries()) {
       if (i) console.log("");
-      const rc = config.roles[r];
+      const rc = roleConfig(c, name);
       if (rc === "none") {
         console.log(`${r}: none`);
         continue;

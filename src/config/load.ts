@@ -1,6 +1,6 @@
 import { mkdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, join, sep } from "node:path";
-import { Document, isMap, parse, parseDocument } from "yaml";
+import { Document, isMap, isSeq, parse, parseDocument } from "yaml";
 import { DIR, NAME } from "../constants.js";
 import { MAX_RULE_FILE_BYTES } from "../rules/load.js";
 import { writeAtomic } from "../util/fs.js";
@@ -124,7 +124,7 @@ export type FieldError = { path: string; message: string };
 
 const isPlain = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-const at = (v: unknown, path: string[]): unknown => path.reduce<unknown>((o, k) => (isPlain(o) ? o[k] : undefined), v);
+const at = (v: unknown, path: string[]): unknown => path.reduce<unknown>((o, k) => (isPlain(o) ? o[k] : Array.isArray(o) ? o[Number(k)] : undefined), v);
 
 /**
  * Makes the YAML at `path` equal `value`, touching as little as possible: a value already in the file is
@@ -143,6 +143,11 @@ function merge(doc: Document, path: string[], value: unknown, baseline: unknown)
       }
     }
     for (const [key, v] of Object.entries(value)) if (v !== undefined) merge(doc, [...path, key], v, baseline);
+    return;
+  }
+  // a list of the same length (an escalation list) is merged entry by entry, so defaults the page filled in stay out
+  if (Array.isArray(value) && isSeq(node) && node.items.length === value.length && value.every((v) => isPlain(v))) {
+    value.forEach((v, i) => merge(doc, [...path, String(i)], v, baseline));
     return;
   }
   if (node === undefined) {
@@ -199,6 +204,9 @@ async function saveConfigIn(dir: string, next: unknown): Promise<{ ok: true } | 
   const doc = parseDocument(text);
   if (doc.errors.length) return { ok: false, errors: [{ path: "", message: `${file} is not valid YAML: ${doc.errors[0]!.message}` }] };
   if (!isPlain(next)) return { ok: false, errors: [{ path: "", message: "config must be an object" }] };
+  // the run's own copy of the escalation list, never a key of the file
+  const { escalations: _derived, ...asSent } = next;
+  next = asSent;
 
   const asked = configSchema.safeParse(next);
   const errors: FieldError[] = asked.success ? unknownKeys(next, asked.data) : [];

@@ -240,7 +240,7 @@ async function configText(root: string | null, d: Detectors, profile: Profile | 
           planner: strip(roles.planner),
           implementer: strip(roles.implementer),
           reviewer: strip(roles.reviewer),
-          escalation: roles.escalation === "none" ? "none" : strip(roles.escalation),
+          escalation: roles.escalation === "none" ? "none" : Array.isArray(roles.escalation) ? roles.escalation.map(strip) : strip(roles.escalation),
         },
     ...Object.fromEntries(PROFILE_SECTIONS.filter((k) => profileRaw[k] !== undefined).map((k) => [k, profileRaw[k]])),
     tests: { command: testCmd },

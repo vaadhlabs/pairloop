@@ -62,3 +62,33 @@ describe("schema: helper", () => {
     expect(r.roles.planner).toMatchObject({ helper });
   });
 });
+
+describe("schema: escalation list", () => {
+  const withEscalation = (escalation: unknown) => configSchema.safeParse({ version: 1, roles: { ...roles, escalation } });
+
+  it("none, one role, or a list of one to four roles; escalations is always the list", () => {
+    expect(withEscalation("none").data!.escalations).toEqual([]);
+    expect(configSchema.parse({ version: 1, roles }).escalations).toEqual([]);
+    const one = withEscalation({ agent: "codex" }).data!;
+    expect(one.roles.escalation).toMatchObject({ agent: "codex" });
+    expect(one.escalations).toEqual([one.roles.escalation]);
+    const two = withEscalation([{ agent: "claude-code", model: "opus" }, { agent: "codex" }]).data!;
+    expect(Array.isArray(two.roles.escalation)).toBe(true);
+    expect(two.escalations.map((e) => e.agent)).toEqual(["claude-code", "codex"]);
+    expect(two.escalations[1]!.timeout_s).toBe(1800);
+    expect(withEscalation(Array(4).fill({ agent: "codex" })).success).toBe(true);
+  });
+
+  it("a list of five entries is refused, and so is an empty one", () => {
+    expect(withEscalation(Array(5).fill({ agent: "codex" })).success).toBe(false);
+    expect(withEscalation([]).success).toBe(false);
+  });
+
+  it("each entry gets the checks a single escalation gets", () => {
+    const r = withEscalation([{ agent: "codex" }, { agent: "claude-code", session: "chain" }, { agent: "codex", auth: "api_key", api_key_env: "K" }, { agent: "nope" }]);
+    const issues = r.error!.issues.map((i) => [i.path.join("."), i.message]);
+    expect(issues).toContainEqual(["roles.escalation.1.session", "escalation always starts a new session; remove session: chain"]);
+    expect(issues).toContainEqual(["roles.escalation.2.auth", "auth api_key works with claude-code, cursor-agent and endpoints"]);
+    expect(issues.find(([p]) => p === "roles.escalation.3.agent")?.[1]).toMatch(/unknown agent "nope"/);
+  });
+});

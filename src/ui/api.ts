@@ -6,7 +6,7 @@ import { discardRun } from "../commands/discard.js";
 import { oneWordProblem } from "../commands/run.js";
 import { restoreRun } from "../commands/restore.js";
 import { ConfigError, loadConfig, loadWorkspaceConfig, memberTests, saveConfig, saveWorkspaceConfig, type Config, type RoleName } from "../config/load.js";
-import { ROLES } from "../config/schema.js";
+import { ROLES, roleChecks, roleConfig, type RoleConfig } from "../config/schema.js";
 import { DIR } from "../constants.js";
 import { detectAgents, detectEndpoints, findOnPath, hideUserinfo, splitUserinfo } from "../detect/detect.js";
 import { PRESETS } from "../agents/presets.js";
@@ -61,7 +61,7 @@ export const SAVE_TO_LIST = "save this role to list models with your key";
  * host and port as the saved role's endpoint (or its helper's) and it names the same key variable. Otherwise a page
  * could send any variable's value, or the stored password, to an address of its choosing.
  */
-function savedCredentials(saved: Config["roles"][RoleName] | undefined, endpoint: string, keyEnv: string | undefined): boolean {
+function savedCredentials(saved: RoleConfig | "none" | undefined, endpoint: string, keyEnv: string | undefined): boolean {
   if (!saved || saved === "none") return false;
   return [saved, saved.helper].some((h) => !!h?.endpoint && sameOrigin(h.endpoint, endpoint) && (h.api_key_env ?? "") === (keyEnv ?? ""));
 }
@@ -81,7 +81,7 @@ async function roleModels(root: string, role: RoleName, body: unknown, deps: Api
   } catch (e) {
     if (!(e instanceof ConfigError)) throw e;
   }
-  let rc: unknown = b.role ?? saved?.roles[role];
+  let rc: unknown = b.role ?? (saved ? roleConfig(saved, role) : undefined);
   if (b.role !== undefined) {
     const un = await unmaskEndpoints(root, { roles: { [role]: b.role } }, deps);
     if (un.errors.length) return fail(400, un.errors[0]!.message);
@@ -94,7 +94,7 @@ async function roleModels(root: string, role: RoleName, body: unknown, deps: Api
   if (endpoint && !/^https?:\/\//i.test(endpoint)) return fail(400, "the endpoint address must start with http:// or https://");
   const keyEnv = str("api_key_env");
   // a tool's listing carries no credentials of ours; only a draft endpoint can be pointed somewhere new
-  const bare = !str("agent") && !!endpoint && b.role !== undefined && !savedCredentials(saved?.roles[role], endpoint, keyEnv);
+  const bare = !str("agent") && !!endpoint && b.role !== undefined && !savedCredentials(saved ? roleConfig(saved, role) : undefined, endpoint, keyEnv);
   const parts = endpoint ? splitUserinfo(endpoint) : null;
   const withheld = bare && (!!keyEnv || !!parts?.basic);
   const draft: ModelRole = {
@@ -110,7 +110,7 @@ async function roleModels(root: string, role: RoleName, body: unknown, deps: Api
 
 /** Opens a terminal running the role's tool's own sign-in command; the user finishes it there. */
 async function signIn(root: string, role: RoleName, deps: ApiDeps): Promise<ApiResult> {
-  const rc = (await loadPlaceConfig(root, deps)).roles[role];
+  const rc = roleConfig(await loadPlaceConfig(root, deps), role);
   const name = rc === "none" ? undefined : rc.agent;
   const preset = name ? PRESETS[name] : undefined;
   if (!name || !preset?.signIn) return fail(400, `${role}'s tool${name ? ` (${name})` : ""} has no sign-in command pairloop knows; sign in to it the way its docs say`);
@@ -294,24 +294,63 @@ const ENDPOINT_SLOTS: { path: (role: string) => string; pick: (rc: Record<string
   },
 ];
 
-/** The config as the page sees it: an endpoint's `user:pass@` shows as `***@`, so a password never reaches the browser. */
+/** One role (or escalation list entry) as the page sees it: each endpoint's `user:pass@` shows as `***@`. */
+function maskRole(rc: Record<string, unknown>): Record<string, unknown> {
+  for (const slot of ENDPOINT_SLOTS) {
+    const holder = slot.pick(rc);
+    if (holder && typeof holder.endpoint === "string") rc = slot.put(rc, { ...holder, endpoint: hideUserinfo(holder.endpoint) });
+  }
+  return rc;
+}
+
+/**
+ * The config as the page sees it: an endpoint's `user:pass@` shows as `***@`, so a password never reaches the browser.
+ * An escalation list stays a list, each entry masked; `escalations`, the run's own copy of it, is left out.
+ */
 export function pageConfig(config: Config): Config {
   const roles: Record<string, unknown> = { ...config.roles };
   for (const role of ROLES) {
-    let rc = roles[role] as Record<string, unknown> | "none";
+    const rc = roles[role] as Record<string, unknown> | Record<string, unknown>[] | "none";
     if (rc === "none") continue;
-    for (const slot of ENDPOINT_SLOTS) {
-      const holder = slot.pick(rc);
-      if (holder && typeof holder.endpoint === "string") rc = slot.put(rc, { ...holder, endpoint: hideUserinfo(holder.endpoint) });
-    }
-    roles[role] = rc;
+    roles[role] = Array.isArray(rc) ? rc.map(maskRole) : maskRole(rc);
   }
-  return { ...config, roles } as Config;
+  const { escalations: _run, ...rest } = config;
+  return { ...rest, roles } as unknown as Config;
+}
+
+/**
+ * One role from the page with each endpoint the user left alone put back as stored (`was`); `at` is its dotted path
+ * for an error. An edited endpoint is kept as typed.
+ */
+function unmaskRole(was: unknown, rc: unknown, at: string, errors: { path: string; message: string }[]): unknown {
+  if (typeof was !== "object" || was === null || typeof rc !== "object" || rc === null || Array.isArray(rc)) return rc;
+  for (const slot of ENDPOINT_SLOTS) {
+    const storedHolder = slot.pick(was as Record<string, unknown>);
+    const holder = slot.pick(rc as Record<string, unknown>);
+    const wasEndpoint = storedHolder?.endpoint;
+    const endpoint = holder?.endpoint;
+    if (!holder || typeof wasEndpoint !== "string" || !wasEndpoint || typeof endpoint !== "string") continue;
+    const masked = hideUserinfo(wasEndpoint);
+    if (masked === wasEndpoint) continue;
+    const set = (v: string) => (rc = slot.put(rc as Record<string, unknown>, { ...holder, endpoint: v }));
+    if (endpoint === masked) set(wasEndpoint);
+    else {
+      // still `scheme://***@rest`: the user changed the rest (a port, a path) and left the masked userinfo alone
+      const m = MASKED.exec(endpoint);
+      const info = USERINFO_OF.exec(wasEndpoint);
+      if (m && info) {
+        if (sameOrigin(wasEndpoint, endpoint)) set(`${m[1]}${info[2]}@${endpoint.slice(m[0].length)}`);
+        else errors.push({ path: slot.path(at), message: "retype the user name and password for the new host" });
+      }
+    }
+  }
+  return rc;
 }
 
 /**
  * A saved config from the page with each endpoint the user left alone put back as stored: a role whose endpoint
- * (or helper endpoint) still reads as the masked stored one keeps the stored address. An edited endpoint is saved as typed.
+ * (or helper endpoint) still reads as the masked stored one keeps the stored address, and so does each entry of an
+ * escalation list, matched by its place in the list. An edited endpoint is saved as typed.
  */
 async function unmaskEndpoints(root: string, next: unknown, deps: ApiDeps): Promise<{ body: unknown; errors: { path: string; message: string }[] }> {
   const errors: { path: string; message: string }[] = [];
@@ -324,32 +363,31 @@ async function unmaskEndpoints(root: string, next: unknown, deps: ApiDeps): Prom
   }
   const out: Record<string, unknown> = { ...roles };
   for (const role of ROLES) {
-    const was = stored.roles[role];
-    let rc = out[role];
-    if (was === "none" || typeof rc !== "object" || rc === null) continue;
-    for (const slot of ENDPOINT_SLOTS) {
-      const storedHolder = slot.pick(was as unknown as Record<string, unknown>);
-      const holder = slot.pick(rc as Record<string, unknown>);
-      const wasEndpoint = storedHolder?.endpoint;
-      const endpoint = holder?.endpoint;
-      if (!holder || typeof wasEndpoint !== "string" || !wasEndpoint || typeof endpoint !== "string") continue;
-      const masked = hideUserinfo(wasEndpoint);
-      if (masked === wasEndpoint) continue;
-      const set = (v: string) => (rc = slot.put(rc as Record<string, unknown>, { ...holder, endpoint: v }));
-      if (endpoint === masked) set(wasEndpoint);
-      else {
-        // still `scheme://***@rest`: the user changed the rest (a port, a path) and left the masked userinfo alone
-        const m = MASKED.exec(endpoint);
-        const info = USERINFO_OF.exec(wasEndpoint);
-        if (m && info) {
-          if (sameOrigin(wasEndpoint, endpoint)) set(`${m[1]}${info[2]}@${endpoint.slice(m[0].length)}`);
-          else errors.push({ path: slot.path(role), message: "retype the user name and password for the new host" });
-        }
-      }
-    }
-    out[role] = rc;
+    const was: unknown = stored.roles[role];
+    const rc = out[role];
+    if (Array.isArray(was) && Array.isArray(rc)) out[role] = rc.map((entry: unknown, i) => unmaskRole(was[i], entry, `${role}.${i}`, errors));
+    else if (!Array.isArray(was)) out[role] = unmaskRole(was, rc, role, errors);
   }
   return { body: "roles" in objectBody(next) ? { ...objectBody(next), roles: out } : next, errors };
+}
+
+/**
+ * The role's check for the page's chip. An escalation list is checked entry by entry: it passes when every entry
+ * does, and the message and notes name each entry.
+ */
+async function checkForPage(config: Config, role: RoleName) {
+  const entries = roleChecks(config, [role]);
+  if (entries.length === 1) return { ...(await checkRole(config, role)), notes: roleNotes(config, role) };
+  const each = [];
+  for (const e of entries) each.push({ label: e.label, check: await checkRole(e.config, role), notes: roleNotes(e.config, role) });
+  const signIn = each.find((x) => x.check.signIn)?.check.signIn;
+  return {
+    ok: each.every((x) => x.check.ok),
+    ...(each.some((x) => x.check.warn) ? { warn: true } : {}),
+    message: each.map((x) => `${x.label}: ${x.check.message}`).join("; "),
+    ...(signIn ? { signIn } : {}),
+    notes: each.flatMap((x) => x.notes.map((n) => `${x.label}: ${n}`)),
+  };
 }
 
 /** The workspace as the page shows it: each member's path, branch, whether it is clean and its test command; the skipped folders. */
@@ -383,7 +421,7 @@ async function state(root: string, deps: ApiDeps): Promise<ApiResult> {
   const keys: Record<string, { name: string; set: boolean }> = {};
   if (config) {
     for (const role of ROLES) {
-      const rc = config.roles[role];
+      const rc = roleConfig(config, role);
       if (rc !== "none" && rc.api_key_env) keys[role] = { name: rc.api_key_env, set: Boolean(process.env[rc.api_key_env]) };
     }
   }
@@ -526,8 +564,7 @@ export async function handleApi(root: string, method: string, pathname: string, 
       }
       case "POST /check/:x": {
         if (!isRole(b!)) return fail(404, `no role named ${b}`);
-        const config = await loadPlaceConfig(root, deps);
-        return ok({ ...(await checkRole(config, b)), notes: roleNotes(config, b) });
+        return ok(await checkForPage(await loadPlaceConfig(root, deps), b));
       }
       case "POST /models/:x": {
         if (!isRole(b!)) return fail(404, `no role named ${b}`);

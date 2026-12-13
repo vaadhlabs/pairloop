@@ -660,4 +660,19 @@ describe("doctor speed", () => {
       "escalation: endpoint api.example.com (cash)",
     ]);
   });
+
+  it("doctor checks every escalation entry and labels each when there are several", async () => {
+    const claude = await fakeBin("claude");
+    await writeConfig(repo.root);
+    const file = join(repo.root, ".pairloop", "config.yaml");
+    await writeFile(file, (await readFile(file, "utf8")).replace("escalation: none", "escalation: [{ agent: claude-code }, { agent: aider }]"));
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    expect(await doctorCommand(repo.root)).toBe(1);
+    const lines = log.mock.calls.flat().map(String);
+    expect(lines).toContain(`ok   escalation[1]: claude-code found at ${claude} (flags checked); signed in`);
+    expect(lines).toContain("FAIL escalation[2]: aider not found on PATH");
+    expect(lines).toContain("ok   pay escalation[1]: your claude-code login (a seat)");
+    expect(lines).toContain("ok   pay escalation[2]: your aider login (a seat)");
+    expect(lines.some((l) => / escalation: /.test(l))).toBe(false);
+  });
 });

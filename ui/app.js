@@ -357,8 +357,13 @@ function renderNotes(role) {
   return h("ul", { class: "notes", "data-notes": role, hidden: !notes.length }, notes.map((n) => h("li", { text: n })));
 }
 
+/** An escalation list is shown, not edited here; a save writes it back as it is. */
+const listRow = (role, list) => h("div", { class: "role-row", role: "group", "aria-label": role }, h("div", { class: "role-name", text: role }),
+  h("p", { class: "hint", text: `Tried in order: ${list.map((e) => `${e.agent ?? e.endpoint}${e.model ? ` (${e.model})` : ""}`).join(", then ")}. Change the list in config.yaml.` }), renderChip(role), renderNotes(role));
+
 function roleRow(role) {
   const rc = cfg.roles[role];
+  if (Array.isArray(rc)) return listRow(role, rc);
   const mode = modeOf(role);
   const tool = mode === "other" ? null : toolSelect(role, mode);
   const cells = [h("div", { class: "role-name", text: role })];

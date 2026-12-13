@@ -19,6 +19,7 @@ export function testCounts(t: TestResult): TestCounts {
   return {
     ran: t.ran, exitCode: t.exitCode, passed: t.passed, failed: t.failed, timedOut: t.timedOut,
     ...(!t.members && t.environment ? { environment: true as const } : {}),
+    ...(!t.members && t.failing?.length ? { failing: t.failing } : {}),
     ...(t.members
       ? { members: t.members.map(({ outputTail: _tail, environment, ...counts }) => ({ ...counts, ...(environment ? { environment: true as const } : {}) })) }
       : {}),

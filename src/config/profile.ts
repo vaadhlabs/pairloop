@@ -100,6 +100,7 @@ type SchemaDef = {
   shape?: Record<string, z.ZodType>;
   valueType?: z.ZodType;
   options?: z.ZodType[];
+  element?: z.ZodType;
 };
 const defOf = (schema: z.ZodType): SchemaDef => (schema as unknown as { _zod: { def: SchemaDef } })._zod.def;
 const isMapping = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -128,6 +129,8 @@ export function onlyKnown(raw: unknown, schema: z.ZodType): unknown {
     }
     case "record":
       return isMapping(raw) ? Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, onlyKnown(v, def.valueType!)])) : raw;
+    case "array":
+      return Array.isArray(raw) ? raw.map((v) => onlyKnown(v, def.element!)) : raw;
     case "union": {
       const fits = def.options!.find((o) => o.safeParse(raw).success);
       return fits ? onlyKnown(raw, fits) : raw;

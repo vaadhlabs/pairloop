@@ -8,7 +8,7 @@ import { parse } from "yaml";
 import { loadConfigWithWarnings, loadWorkspaceConfigWithWarnings, memberTests, type Config, type RoleName } from "../config/load.js";
 import { payLine } from "../config/auth.js";
 import { unpricedNote } from "../cost/limits.js";
-import { ROLES } from "../config/schema.js";
+import { roleChecks, roleConfig, roleEntries, type RoleConfig } from "../config/schema.js";
 import { findOnPath, hideUserinfo, splitUserinfo } from "../detect/detect.js";
 import { helperIgnoredNote, helperUnusedNote, roleHelper } from "../helper/wire.js";
 import { resolveAgent } from "../agents/registry.js";
@@ -37,7 +37,7 @@ export type RoleCheck = {
 
 /** Config notes for a role that doctor prints as warn lines. They never fail the check. */
 export function roleNotes(config: Config, role: RoleName): string[] {
-  const rc = config.roles[role];
+  const rc = roleConfig(config, role);
   if (rc === "none") return [];
   const notes: string[] = [];
   const ignored = helperIgnoredNote(config, role);
@@ -186,7 +186,7 @@ async function checkSignIn(signIn: NonNullable<Preset["signIn"]>, bin: string): 
 
 /** Checks one role the way a run would use it: its program, its endpoint and its key variable. */
 export async function checkRole(config: Config, role: RoleName): Promise<RoleCheck> {
-  const rc = config.roles[role];
+  const rc = roleConfig(config, role);
   if (rc === "none") return { ok: true, message: "not used" };
 
   const good: string[] = [];
@@ -277,24 +277,27 @@ export async function doctorCommand(root: string, ws?: Workspace, opts: { speed?
       for (const n of (await inspectLevel(sources.workspace!, ws.stateDir)).notes) console.log(`warn rules: ${n}`);
       for (const r of sources.repos) for (const n of (await inspectLevel(r.dir, r.within)).notes) console.log(`warn rules: ${n}`);
     }
-    const answered: RoleName[] = [];
-    for (const role of ROLES) {
-      const r = await checkRole(config, role);
+    const answered: Array<{ label: string; rc: RoleConfig | "none" }> = [];
+    const rulesRead = new Set<RoleName>();
+    // escalation once per entry, each under its own label when the list has several
+    for (const { role, label, config: c } of roleChecks(config)) {
+      const r = await checkRole(c, role);
+      const rc = roleConfig(c, role);
       if (!r.ok) failed = true;
-      else answered.push(role);
-      console.log(`${!r.ok ? "FAIL" : r.warn ? "warn" : "ok  "} ${role}: ${r.message}`);
-      const paid = payLine(config, role);
+      else answered.push({ label, rc });
+      console.log(`${!r.ok ? "FAIL" : r.warn ? "warn" : "ok  "} ${label}: ${r.message}`);
+      const paid = payLine(c, role, label);
       if (paid) console.log(`ok   pay ${paid}`);
-      for (const note of roleNotes(config, role)) console.log(`warn ${role}: ${note}`);
-      const session = role === "escalation" ? null : sessionNote(config, role);
+      for (const note of roleNotes(c, role)) console.log(`warn ${label}: ${note}`);
+      const session = role === "escalation" ? null : sessionNote(c, role);
       if (session) console.log(`warn ${session}`);
-      const rc = config.roles[role];
       if (r.ok && rc !== "none" && rc.model) {
         // a list that can't be had says nothing here: the check above has already said what's wrong, if anything is
         const odd = modelMismatch(role, rc, await listModels(rc, { custom: Object.keys(config.agents) }), NAME);
-        if (odd) console.log(`warn ${role}: ${odd}`);
+        if (odd) console.log(`warn ${label}: ${odd}`);
       }
-      if (config.roles[role] !== "none") {
+      if (rc !== "none" && !rulesRead.has(role)) {
+        rulesRead.add(role);
         const rules = await loadRules(sources, role, config.rules.max_tokens);
         if (rules.warning) console.log(`warn ${role}: ${rules.warning}`);
       }
@@ -303,7 +306,7 @@ export async function doctorCommand(root: string, ws?: Workspace, opts: { speed?
     if (fork) console.log(`warn ${fork}`);
     const single = singleCallNote(config);
     if (single) console.log(`warn ${single}`);
-    await speedLines(config, answered, opts.speed === true);
+    await speedLines(answered, opts.speed === true);
     const top = ws ? await repoTopLevel(ws.folder) : root;
     const share = top === null ? null : await sharingProblem(top, ws ? relative(top, ws.stateDir) : DIR);
     if (share) console.log(`warn git: ${share}`);
@@ -329,10 +332,9 @@ export async function doctorCommand(root: string, ws?: Workspace, opts: { speed?
  * roles that use it. Only roles whose check passed: one whose endpoint doesn't answer, or whose key isn't set, has
  * said so already.
  */
-async function speedLines(config: Config, roles: RoleName[], all: boolean): Promise<void> {
-  const groups = new Map<string, { rc: { endpoint: string; model: string; api?: "openai" | "anthropic"; api_key_env?: string | null }; roles: RoleName[] }>();
-  for (const role of roles) {
-    const rc = config.roles[role];
+async function speedLines(roles: Array<{ label: string; rc: RoleConfig | "none" }>, all: boolean): Promise<void> {
+  const groups = new Map<string, { rc: { endpoint: string; model: string; api?: "openai" | "anthropic"; api_key_env?: string | null }; roles: string[] }>();
+  for (const { label: role, rc } of roles) {
     if (rc === "none" || rc.agent || !rc.endpoint || !rc.model) continue;
     const id = JSON.stringify([rc.endpoint, rc.model, rc.api ?? "openai", rc.api_key_env ?? null]);
     const g = groups.get(id) ?? { rc: { ...rc, endpoint: rc.endpoint, model: rc.model }, roles: [] };
@@ -367,9 +369,8 @@ async function setsWorktreeDefault(root: string): Promise<boolean> {
  */
 export function uncheckedOutsideRepo(config: Config): string[] {
   const names = new Set<string>();
-  for (const role of ROLES) {
-    const rc = config.roles[role];
-    if (rc === "none" || !rc.agent || config.agents[rc.agent]) continue;
+  for (const { rc } of roleEntries(config)) {
+    if (!rc.agent || config.agents[rc.agent]) continue;
     const preset = PRESETS[rc.agent];
     if (preset && !preset.checkedOutsideRepo) names.add(rc.agent);
   }

@@ -84,6 +84,9 @@ const memberWorktreeSchema = z.object({
   setup: z.string().nullable().optional(),
 });
 
+/** The most entries an escalation list may have. */
+export const MAX_ESCALATIONS = 4;
+
 const configSchema = z
   .object({
     version: z.literal(1),
@@ -91,7 +94,8 @@ const configSchema = z
       planner: roleSchema,
       implementer: roleSchema,
       reviewer: roleSchema,
-      escalation: z.union([z.literal("none"), roleSchema]).default("none"),
+      // one role, or a ladder of up to four tried in order, each when the one before it still didn't settle the run
+      escalation: z.union([z.literal("none"), roleSchema, z.array(roleSchema).min(1).max(MAX_ESCALATIONS)]).default("none"),
     }),
     loop: z
       .object({
@@ -144,18 +148,22 @@ const configSchema = z
   })
   .superRefine((cfg, ctx) => {
     const known = [...PRESET_NAMES, ...Object.keys(cfg.agents)];
-    for (const [name, role] of Object.entries(cfg.roles)) {
+    // every escalation entry gets the checks one escalation gets, under its own place in the list
+    const entries: Array<[string, Array<string | number>, RoleConfig | "none"]> = Object.entries(cfg.roles).flatMap(([name, role]) =>
+      Array.isArray(role) ? role.map((r, i) => [name, ["roles", name, i], r] as [string, Array<string | number>, RoleConfig]) : [[name, ["roles", name], role] as [string, Array<string | number>, RoleConfig | "none"]],
+    );
+    for (const [name, at, role] of entries) {
       if (role !== "none" && name === "escalation" && role.session === "chain") {
-        ctx.addIssue({ code: "custom", path: ["roles", name, "session"], message: "escalation always starts a new session; remove session: chain" });
+        ctx.addIssue({ code: "custom", path: [...at, "session"], message: "escalation always starts a new session; remove session: chain" });
       }
       // only a tool pairloop can hand a key to is billed to one; any other would run on its own sign-in, unseen
       if (role !== "none" && role.auth === "api_key" && !role.endpoint && role.agent && (role.agent in cfg.agents || (PRESETS[role.agent] !== undefined && !PRESETS[role.agent]!.keyVar))) {
-        ctx.addIssue({ code: "custom", path: ["roles", name, "auth"], message: "auth api_key works with claude-code, cursor-agent and endpoints" });
+        ctx.addIssue({ code: "custom", path: [...at, "auth"], message: "auth api_key works with claude-code, cursor-agent and endpoints" });
       }
       if (role !== "none" && (name === "planner" || name === "reviewer") && role.agent && !(role.agent in cfg.agents) && PRESETS[role.agent]?.readOnly === false) {
         ctx.addIssue({
           code: "custom",
-          path: ["roles", name, "agent"],
+          path: [...at, "agent"],
           message: `${role.agent} can't run read-only; pick another agent for this role`,
         });
         continue;
@@ -163,11 +171,53 @@ const configSchema = z
       if (role === "none" || !role.agent || known.includes(role.agent)) continue;
       ctx.addIssue({
         code: "custom",
-        path: ["roles", name, "agent"],
+        path: [...at, "agent"],
         message: `unknown agent "${role.agent}" (known: ${known.join(", ")})`,
       });
     }
-  });
+  })
+  // roles.escalation stays as written, so a save writes a list back as a list; escalations is what a run reads
+  .transform((cfg) => ({ ...cfg, escalations: escalationList(cfg.roles.escalation) }));
 
 export { configSchema };
 export type Config = z.output<typeof configSchema>;
+
+/** The escalation entries in order: none for "none", one for a single role. */
+export function escalationList(escalation: "none" | RoleConfig | RoleConfig[]): RoleConfig[] {
+  return escalation === "none" ? [] : Array.isArray(escalation) ? escalation : [escalation];
+}
+
+/** A role's settings: for escalation, entry `index` of the list (the first when left out); "none" when there is none. */
+export function roleConfig(config: Pick<Config, "roles">, role: RoleName, index = 0): RoleConfig | "none" {
+  if (role !== "escalation") return config.roles[role];
+  return escalationList(config.roles.escalation)[index] ?? "none";
+}
+
+/**
+ * The config as escalation entry `index` sees it: that entry is the whole escalation setting. A check that reads one
+ * role at a time (doctor, helper notes, pay lines) runs once per entry on it.
+ */
+export function forEscalation(config: Config, index: number): Config {
+  const entry = escalationList(config.roles.escalation)[index];
+  return { ...config, roles: { ...config.roles, escalation: entry ?? "none" }, escalations: entry ? [entry] : [] };
+}
+
+/**
+ * Every role a check covers once, escalation once per entry: its label (`escalation[1]`, `escalation[2]`… when the
+ * list has several) and the config as that entry sees it. A role set to "none" is there once, as it is.
+ */
+export function roleChecks(config: Config, only: readonly RoleName[] = ROLES): Array<{ role: RoleName; label: string; config: Config }> {
+  return only.flatMap((role) => {
+    const n = role === "escalation" ? escalationList(config.roles.escalation).length : 0;
+    if (n < 2) return [{ role, label: role, config: n === 1 ? forEscalation(config, 0) : config }];
+    return Array.from({ length: n }, (_, i) => ({ role, label: `escalation[${i + 1}]`, config: forEscalation(config, i) }));
+  });
+}
+
+/** Every role the config uses, escalation once per entry, with the label checks print (as roleChecks names them). */
+export function roleEntries(config: Config, only: readonly RoleName[] = ROLES): Array<{ role: RoleName; label: string; rc: RoleConfig }> {
+  return roleChecks(config, only).flatMap(({ role, label, config: c }) => {
+    const rc = roleConfig(c, role);
+    return rc === "none" ? [] : [{ role, label, rc }];
+  });
+}
