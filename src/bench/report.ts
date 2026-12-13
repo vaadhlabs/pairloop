@@ -22,6 +22,8 @@ export type ConfigSummary = {
   escalations: number;
   /** Calls nobody could price, `"<role> (<model>)"`; the totals leave them out. */
   unpriced: string[];
+  /** Runs a spend cap or a usage limit kept from finishing; `runs` and everything per run leave them out. */
+  blocked: number;
 };
 
 /** The 95% Wilson score interval for `passed` out of `runs`; the whole range when there are no runs. */
@@ -50,29 +52,38 @@ function known(xs: Array<number | null>): number | null {
 
 const unique = (xs: string[][]): string[] => [...new Set(xs.flat())];
 
-/** One row per config, in the order configs first appear. Cost per success is the known total over passes, null when either is missing or zero. */
+/** Runs that finished, so they say something about their arm: every run but the blocked ones. */
+const finished = (rs: BenchResult[]): BenchResult[] => rs.filter((r) => !r.blocked);
+
+/**
+ * One row per config, in the order configs first appear. Blocked runs are counted apart and left out of the runs, the
+ * pass rate, the medians and cost per success; the totals keep what they spent. Cost per success is the known total of
+ * the finished runs over passes, null when either is missing or zero.
+ */
 export function summarize(results: BenchResult[]): ConfigSummary[] {
   const byConfig = new Map<string, BenchResult[]>();
   for (const r of results) byConfig.set(r.config, [...(byConfig.get(r.config) ?? []), r]);
-  return [...byConfig].map(([config, rs]) => {
+  return [...byConfig].map(([config, all]) => {
+    const rs = finished(all);
     const passed = rs.filter((r) => r.passed).length;
-    const listUsd = known(rs.map((r) => r.listUsd));
-    const cashUsd = known(rs.map((r) => r.cashUsd));
+    const listDone = known(rs.map((r) => r.listUsd));
+    const cashDone = known(rs.map((r) => r.cashUsd));
     return {
       config,
       runs: rs.length,
       passed,
-      passRate: passed / rs.length,
+      passRate: rs.length ? passed / rs.length : 0,
       interval: wilson(passed, rs.length),
       medianRounds: median(rs.map((r) => r.rounds)),
       medianSeconds: median(rs.map((r) => r.seconds)),
-      listUsd,
-      cashUsd,
-      listPerSuccess: listUsd !== null && passed > 0 ? listUsd / passed : null,
-      cashPerSuccess: cashUsd !== null && passed > 0 ? cashUsd / passed : null,
-      helperCalls: rs.reduce((a, r) => a + (r.helperCalls ?? 0), 0),
-      escalations: rs.reduce((a, r) => a + (r.escalations ?? 0), 0),
-      unpriced: unique(rs.map((r) => r.unpriced ?? [])),
+      listUsd: known(all.map((r) => r.listUsd)),
+      cashUsd: known(all.map((r) => r.cashUsd)),
+      listPerSuccess: listDone !== null && passed > 0 ? listDone / passed : null,
+      cashPerSuccess: cashDone !== null && passed > 0 ? cashDone / passed : null,
+      helperCalls: all.reduce((a, r) => a + (r.helperCalls ?? 0), 0),
+      escalations: all.reduce((a, r) => a + (r.escalations ?? 0), 0),
+      unpriced: unique(all.map((r) => r.unpriced ?? [])),
+      blocked: all.length - rs.length,
     };
   });
 }
@@ -92,7 +103,8 @@ function pairs(results: BenchResult[], arms: string[]): string[] {
   if (!ref || others.length === 0) return [];
   const passedTasks = (arm: string): Map<string, boolean> => {
     const byTask = new Map<string, BenchResult[]>();
-    for (const r of results.filter((x) => x.config === arm)) byTask.set(r.task, [...(byTask.get(r.task) ?? []), r]);
+    // a task whose every run was blocked has no result, so it is in no pair
+    for (const r of finished(results.filter((x) => x.config === arm))) byTask.set(r.task, [...(byTask.get(r.task) ?? []), r]);
     return new Map([...byTask].map(([t, rs]) => [t, rs.filter((r) => r.passed).length * 2 > rs.length]));
   };
   const refPassed = passedTasks(ref);
@@ -109,15 +121,21 @@ function pairs(results: BenchResult[], arms: string[]): string[] {
 }
 
 export function renderReport(summary: ConfigSummary[], results: BenchResult[]): string {
+  const anyBlocked = summary.some((s) => s.blocked > 0);
   const byArm = table(
-    ["Arm", "Passed", "Pass rate", "List per success", "Cash per success"],
-    summary.map((s) => [s.config, `${s.passed}/${s.runs}`, `${Math.round(s.passRate * 100)}% (${Math.round(s.interval[0] * 100)}–${pct(s.interval[1])})`, cost(s.listPerSuccess), cost(s.cashPerSuccess)]),
+    ["Arm", "Passed", "Pass rate", "List per success", "Cash per success", ...(anyBlocked ? ["Blocked"] : [])],
+    summary.map((s) => [
+      s.config, `${s.passed}/${s.runs}`, `${Math.round(s.passRate * 100)}% (${Math.round(s.interval[0] * 100)}–${pct(s.interval[1])})`, cost(s.listPerSuccess), cost(s.cashPerSuccess),
+      ...(anyBlocked ? [String(s.blocked)] : []),
+    ]),
   );
   const effort = table(
     ["Arm", "Median rounds", "Median seconds", "Total list", "Total cash", "Escalations", "Helper calls"],
     summary.map((s) => [s.config, num(s.medianRounds), num(s.medianSeconds), cost(s.listUsd), cost(s.cashUsd), String(s.escalations), String(s.helperCalls)]),
   );
-  const note = "The range after each pass rate is a 95% Wilson score interval. Escalations counts calls to the escalation agent; an arm that passes by escalating every time shows it here.";
+  const note =
+    "The range after each pass rate is a 95% Wilson score interval. Escalations counts calls to the escalation agent; an arm that passes by escalating every time shows it here." +
+    (anyBlocked ? " A blocked run was stopped by a spend cap or a usage limit before it finished. It is left out of the pass rate, cost per success and medians, its spend is in the totals, and its reason is under Errors." : "");
   const notPriced = summary.filter((s) => s.unpriced.length).map((s) => `- ${s.config}: ${s.unpriced.join(", ")}`);
   const pair = pairs(results, summary.map((s) => s.config));
   const keys = [...new Set(results.map((r) => `${r.task}\0${r.config}`))];
@@ -125,8 +143,9 @@ export function renderReport(summary: ConfigSummary[], results: BenchResult[]): 
     ["Task", "Arm", "Passed", "Median rounds", "Median seconds", "List cost", "Cash"],
     keys.map((k) => {
       const [task, config] = k.split("\0") as [string, string];
-      const rs = results.filter((r) => r.task === task && r.config === config);
-      return [task, config, `${rs.filter((r) => r.passed).length}/${rs.length}`, num(median(rs.map((r) => r.rounds))), num(median(rs.map((r) => r.seconds))), cost(known(rs.map((r) => r.listUsd))), cost(known(rs.map((r) => r.cashUsd)))];
+      const all = results.filter((r) => r.task === task && r.config === config);
+      const rs = finished(all);
+      return [task, config, `${rs.filter((r) => r.passed).length}/${rs.length}`, num(median(rs.map((r) => r.rounds))), num(median(rs.map((r) => r.seconds))), cost(known(all.map((r) => r.listUsd))), cost(known(all.map((r) => r.cashUsd)))];
     }),
   );
   const errors = results.filter((r) => r.error).map((r) => `- ${r.config} / ${r.task} / ${r.repeat}: ${r.error!.trim().replace(/\s*\r?\n\s*/g, " ")}`);

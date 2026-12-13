@@ -4,7 +4,8 @@ import { DIR } from "../constants.js";
 import { runLoop, type LoopOptions } from "../loop/orchestrator.js";
 import { readRunLog, summarizeCost, type RunCost } from "../cost/summary.js";
 import { headCommit, patchSince } from "../git/git.js";
-import { RUN_ID } from "../run/store.js";
+import { RUN_ID, type Status } from "../run/store.js";
+import { RunRefused } from "../run/refused.js";
 import { runShell } from "../steps/tests.js";
 import type { BenchTask } from "./tasks.js";
 import { runSolo } from "./solo.js";
@@ -31,9 +32,21 @@ export type BenchResult = {
   diffFile?: string;
   runId: string;
   error?: string;
+  /**
+   * Why the run couldn't finish for a reason that says nothing about its setup: a spend cap, or a tool's usage limit.
+   * Its check isn't run, and the report leaves it out of the pass rate, cost per success and medians.
+   */
+  blocked?: string;
 };
 
 let counter = 0;
+
+/** Why a loop run is blocked: it paused at a tool's usage limit, or stopped at a spend cap. Undefined otherwise. */
+function blockedBy(status: Status): string | undefined {
+  if (status.state === "paused") return `usage limit: ${status.paused?.message ?? status.reason ?? "the tool's plan ran out"}`;
+  if (status.state === "stopped" && status.reason?.startsWith("spend cap reached")) return status.reason;
+  return undefined;
+}
 
 /** True for a config or task name that could escape the bench folder. */
 export const badName = (v: string): boolean => /[\\/]/.test(v) || v.includes("..");
@@ -61,6 +74,8 @@ export async function runOne(
   for (const [what, v] of [["config", config], ["task", task.name]] as const) {
     if (badName(v)) throw new Error(`bench ${what} name ${JSON.stringify(v)} may not contain "/", "\\" or ".."`);
   }
+  // every arm's spend goes to the project's day ledger: the tree, and any ledger in it, is thrown away after the run
+  const spendDir = join(root, DIR);
   const result: BenchResult = { config, task: task.name, repeat, exitCode: 1, passed: false, rounds: 0, seconds: 0, listUsd: null, cashUsd: null, unpriced: [], helperCalls: 0, escalations: 0, runId: "" };
   const started = Date.now();
   const cleanupErrors: string[] = [];
@@ -79,23 +94,29 @@ export async function runOne(
         let loop: { runId: string } | undefined;
         try {
           const keep = join(benchDir, "runs", config, task.name, String(repeat));
+          const shared = { spendDir, ...(opts.signal ? { signal: opts.signal } : {}), ...(opts.agents ? { agents: opts.agents } : {}) };
           if (mode === "solo") {
-            const solo = await runSolo(wt, task.prompt, { ...(opts.signal ? { signal: opts.signal } : {}), ...(opts.agents ? { agents: opts.agents } : {}) });
+            const solo = await runSolo(wt, task.prompt, shared);
             loop = { runId: basename(solo.runDir) };
             result.exitCode = solo.exitCode;
             result.runId = loop.runId;
-            if (solo.error) result.error = solo.error;
+            if (solo.blocked) result.blocked = solo.blocked;
+            else if (solo.error) result.error = solo.error;
           } else {
-            const done = await runLoop(wt, task.prompt, { worktree: false, ...(opts.signal ? { signal: opts.signal } : {}), ...(opts.agents ? { agents: opts.agents } : {}) });
+            const done = await runLoop(wt, task.prompt, { worktree: false, ...shared });
             loop = done;
             result.exitCode = done.exitCode;
             result.runId = done.runId;
             result.rounds = done.status.round;
+            const why = blockedBy(done.status);
+            if (why) result.blocked = why;
           }
           await mkdir(dirname(keep), { recursive: true });
           await cp(join(runsDir, loop.runId), keep, { recursive: true });
         } catch (e) {
-          result.error = (e as Error).message;
+          // at the day cap the run is refused before it starts
+          if (e instanceof RunRefused && e.why === "cap") result.blocked = e.message;
+          else result.error = (e as Error).message;
         } finally {
           // a loop that threw still logged helper calls and spend; the run folder is the only place they are
           const id = loop?.runId ?? (await runDirs()).filter((n) => !before.has(n)).sort().at(-1);
@@ -119,6 +140,11 @@ export async function runOne(
           } catch (e) {
             result.error = [result.error, `could not save the diff: ${(e as Error).message}`].filter(Boolean).join("; ");
           }
+        }
+        if (result.blocked) {
+          // the work stopped part way for a reason outside the setup: checking it would score the arm on that
+          result.error = [result.error, `blocked: ${result.blocked}`].filter(Boolean).join("; ");
+          return;
         }
         if (task.hidden) await revealHidden(root, wt, task.hidden);
         const check = await runShell(task.check, { cwd: wt, timeoutMs: task.timeout_s * 1000, ...(opts.signal ? { signal: opts.signal } : {}) });

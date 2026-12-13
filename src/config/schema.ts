@@ -148,6 +148,10 @@ const configSchema = z
       if (role !== "none" && name === "escalation" && role.session === "chain") {
         ctx.addIssue({ code: "custom", path: ["roles", name, "session"], message: "escalation always starts a new session; remove session: chain" });
       }
+      // only a tool pairloop can hand a key to is billed to one; any other would run on its own sign-in, unseen
+      if (role !== "none" && role.auth === "api_key" && !role.endpoint && role.agent && (role.agent in cfg.agents || (PRESETS[role.agent] !== undefined && !PRESETS[role.agent]!.keyVar))) {
+        ctx.addIssue({ code: "custom", path: ["roles", name, "auth"], message: "auth api_key works with claude-code, cursor-agent and endpoints" });
+      }
       if (role !== "none" && (name === "planner" || name === "reviewer") && role.agent && !(role.agent in cfg.agents) && PRESETS[role.agent]?.readOnly === false) {
         ctx.addIssue({
           code: "custom",

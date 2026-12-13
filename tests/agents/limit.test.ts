@@ -21,7 +21,7 @@ describe("usage limit messages", () => {
       message: "You've hit your limit · resets 3pm",
       resetsAt: new Date(2025, 11, 13, 15, 0, 0).toISOString(),
     });
-    // later today stays today; minutes and a timezone in brackets are read too
+    // later today stays today, and minutes are read; the zone in brackets is ignored, so the clock time is taken as local
     expect(parseClaudeLimit("5-hour limit reached ∙ resets at 6:30pm (Europe/London)", now)?.resetsAt).toBe(new Date(2025, 11, 12, 18, 30).toISOString());
     expect(parseCursorLimit("You've hit your usage limit. Resets at 17:15", now)?.resetsAt).toBe(new Date(2025, 11, 12, 17, 15).toISOString());
   });
@@ -38,6 +38,18 @@ describe("usage limit messages", () => {
     expect(parseClaudeLimit('API Error: 529 {"type":"overloaded_error"} usage limit reached', now)).toBeNull();
     expect(parseCursorLimit("429 Too Many Requests: usage limit", now)).toBeNull();
     expect(parseCursorLimit("The model is overloaded", now)).toBeNull();
+  });
+
+  it("a 429 elsewhere in the text doesn't hide a limit on another line", () => {
+    const text = "API Error: 429 rate_limit_error, retrying in 2s\nClaude AI usage limit reached|1765555200";
+    expect(parseClaudeLimit(text, now)).toEqual({ message: "Claude AI usage limit reached", resetsAt: "2025-12-12T16:00:00.000Z" });
+  });
+
+  it("a context, turn or budget limit is the call's, not the plan's", () => {
+    expect(parseClaudeLimit("Context limit reached · /compact or /clear to continue", now)).toBeNull();
+    expect(parseClaudeLimit("Error: max turns limit reached", now)).toBeNull();
+    expect(parseClaudeLimit("Budget limit reached", now)).toBeNull();
+    expect(parseCursorLimit("context usage limit exceeded", now)).toBeNull();
   });
 
   it("other failures are not usage limits", () => {
@@ -78,6 +90,15 @@ describe("usage limits from the tools", () => {
   it("cursor-agent's is_error result that names a limit comes back as one", async () => {
     const r = await call("cursor-agent", `process.stdout.write(JSON.stringify({type:"result",is_error:true,result:"You've hit your usage limit"}));process.exit(1);`);
     expect(r.limit).toEqual({ message: "You've hit your usage limit" });
+  });
+
+  it("claude's error_max_budget_usd reply is a budget stop that keeps the call's cost", async () => {
+    // the reply claude 2.1.148 gave on a real machine at --max-budget-usd 0.0001, with exit 1
+    const reply = { type: "result", subtype: "error_max_budget_usd", is_error: true, result: null, duration_ms: 2875, num_turns: 1, session_id: "0b1c", total_cost_usd: 0.1347, usage: { input_tokens: 3, cache_creation_input_tokens: 35921, cache_read_input_tokens: 0, output_tokens: 1 } };
+    const r = await call("claude-code", `process.stdout.write(${JSON.stringify(JSON.stringify(reply))});process.exit(1);`);
+    expect(r).toMatchObject({ ok: false, exitCode: 1, budgetStop: true, costUsd: 0.1347, error: "claude stopped at the spend figure it was given" });
+    expect(r.usage).toEqual({ input: 3, cacheWrite: 35921, cacheRead: 0, output: 1 });
+    expect(r.limit).toBeUndefined();
   });
 
   it("an answer that only talks about limits is not one", async () => {

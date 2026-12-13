@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { ALL_IGNORED_NOTE, EXCLUDED_NOTE, initCommand, STATE_IGNORE } from "../../src/commands/init.js";
+import { ALL_IGNORED_NOTE, EXCLUDED_NOTE, initCommand, initWorkspaceCommand, STATE_IGNORE } from "../../src/commands/init.js";
 import { existsSync } from "node:fs";
 import { execa } from "execa";
 import { loadConfig } from "../../src/config/load.js";
@@ -433,6 +433,46 @@ describe("init", () => {
       quiet();
       await initCommand(root, { detectors: none, profile: "https://team.example/p.yaml", fetch: (async () => new Response(text)) as unknown as typeof fetch });
       expect((await loadConfig(root)).roles.planner.agent).toBe("claude-code");
+    });
+
+    it("init: a profile URL's token never reaches the committed config, and stray keys are left out", async () => {
+      const root = await repo();
+      const text = "version: 1\nroles:\n  planner: { agent: claude-code, api_key: sk-STRAY-123 }\n  implementer: { agent: claude-code }\n  reviewer: { agent: claude-code }\nlimits: { day_usd: 5, typo_usd: 1 }\n";
+      quiet();
+      await initCommand(root, { detectors: none, profile: "https://raw.team.example/p.yaml?token=SECRET123", fetch: (async () => new Response(text)) as unknown as typeof fetch });
+      const written = await readFile(join(root, ".pairloop", "config.yaml"), "utf8");
+      expect(written.split("\n")[0]).toBe("# from profile https://raw.team.example/p.yaml");
+      expect(written).not.toMatch(/SECRET123|sk-STRAY|api_key:|typo_usd/);
+      expect((await loadConfig(root)).limits).toEqual({ day_usd: 5 });
+    });
+
+    it("init: an invalid personal profile is refused and init writes nothing", async () => {
+      const root = await repo();
+      const { dir } = await profileFile("version: 1\nroles:\n  planner: { agent: nope }\n");
+      await rename(join(dir, "team.yaml"), join(dir, "profile.yaml"));
+      vi.stubEnv("PAIRLOOP_CONFIG_DIR", dir);
+      quiet();
+      try {
+        await expect(initCommand(root, { detectors: none })).rejects.toThrow(/profile .*profile\.yaml isn't a valid config: roles\.implementer/);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      expect(existsSync(join(root, ".pairloop"))).toBe(false);
+    });
+
+    it("init --workspace: --profile writes the profile's roles into the workspace's config", async () => {
+      const folder = await mkdtemp(join(tmpdir(), "pairloop-init-ws-"));
+      cleanups.push(() => rm(folder, { recursive: true, force: true }));
+      const ws = { folder, stem: "shop", stateDir: join(folder, ".pairloop", "ws-shop"), file: join(folder, "shop.code-workspace") };
+      quiet();
+      await initWorkspaceCommand(ws, { detectors: none, profile: "api-keys" });
+      const text = await readFile(join(ws.stateDir, "config.yaml"), "utf8");
+      expect(text.split("\n")[0]).toBe("# from profile api-keys");
+      expect(text).toMatch(/implementer:.*agent: claude-code.*auth: api_key/s);
+      expect(text).toMatch(/day_usd: 50/);
+      // a workspace has no test command of its own
+      expect(text).toMatch(/command: null/);
+      expect(existsSync(join(folder, ".pairloop", "config.yaml"))).toBe(false);
     });
 
     it("init: an invalid profile is refused and init writes nothing", async () => {

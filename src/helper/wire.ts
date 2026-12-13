@@ -6,6 +6,7 @@ import type { Config, RoleName } from "../config/schema.js";
 import type { StepContext } from "../steps/plan.js";
 import { NAME } from "../constants.js";
 import { writeAtomic } from "../util/fs.js";
+import { spendDirOf } from "../cost/limits.js";
 
 export const HELPER_SERVER = `${NAME}-helper`;
 export const HELPER_RULE = `Use the ${HELPER_SERVER} tools for searching and reading files; write the code yourself.`;
@@ -67,7 +68,7 @@ export async function writeHelperFiles(
   step: HelperStep,
   helper: { endpoint: string; model: string; api?: "openai" | "anthropic" | undefined; api_key_env?: string | null | undefined },
   members?: ReadonlyArray<{ name: string; tree: string }>,
-  cost?: { auth: "login" | "api_key"; prices: Config["prices"] },
+  cost?: { auth: "login" | "api_key"; prices: Config["prices"]; spend_dir?: string },
 ): Promise<string> {
   const listed = members ? { members: members.map((m) => ({ name: m.name, tree: m.tree })) } : {};
   await writeAtomic(join(runDir, "helper.json"), JSON.stringify({ root, ...listed, ...helper, ...(cost ?? {}), step }, null, 2) + "\n");
@@ -102,6 +103,8 @@ export async function withHelper<T>(
   const file = await writeHelperFiles(ctx.runDir, ctx.root, step, helper, members, {
     auth: rc !== "none" ? (rc.auth ?? "login") : "login",
     prices: ctx.config.prices,
+    // the day ledger the run counts against, which isn't always beside the run folder (a bench run's isn't)
+    spend_dir: spendDirOf(ctx),
   });
   try {
     return await fn({ mcpConfigPath: file, ruleSuffix: `\n\n${helperRule(step)}` });

@@ -23,6 +23,30 @@ describe("bench report", () => {
     expect(md).toMatch(/\| c \| 1 \| 10 \| \$3\.00 \| — \| 0 \|/);
   });
 
+  it("report: blocked runs are counted per arm and left out of the pass rate, medians, cost per success and pairs", () => {
+    const blocked = (o: Partial<BenchResult>) => r({ passed: false, blocked: "spend cap reached: $50.10 of the $50.00 day cap; raise limits.day_usd to continue", error: "blocked: spend cap reached: $50.10 of the $50.00 day cap; raise limits.day_usd to continue", ...o });
+    const rs = [
+      r({ config: "a", task: "t1", rounds: 2, seconds: 10, cashUsd: 1 }),
+      blocked({ config: "a", task: "t2", rounds: 9, seconds: 900, cashUsd: 3 }),
+      r({ config: "b", task: "t1", cashUsd: 1 }),
+      r({ config: "b", task: "t2", cashUsd: 1, passed: false }),
+    ];
+    const [a, b] = summarize(rs);
+    expect(a).toMatchObject({ runs: 1, passed: 1, passRate: 1, blocked: 1, medianRounds: 2, medianSeconds: 10, cashUsd: 4, cashPerSuccess: 1 });
+    expect(b).toMatchObject({ runs: 2, passed: 1, blocked: 0 });
+    const md = renderReport([a!, b!], rs);
+    expect(md).toContain("| Arm | Passed | Pass rate | List per success | Cash per success | Blocked |");
+    expect(md).toMatch(/\| a \| 1\/1 \| 100% .* \| 1 \|/);
+    expect(md).toContain("A blocked run was stopped by a spend cap or a usage limit before it finished.");
+    expect(md).toContain("- a / t2 / 1: blocked: spend cap reached: $50.10 of the $50.00 day cap");
+    // t2 has no result for a, so b's failure there is no win for a and no loss for b
+    expect(md).toContain("- b passed 0 tasks a failed");
+    expect(md).toContain("- a passed 0 tasks b failed");
+    expect(md).toMatch(/\| t2 \| a \| 0\/0 \|/);
+    // with nothing blocked there is no Blocked column
+    expect(renderReport(summarize([rs[0]!]), [rs[0]!])).not.toContain("Blocked");
+  });
+
   it("report: medians", () => {
     const [s] = summarize([
       r({ rounds: 1, seconds: 5 }), r({ rounds: 5, seconds: 100 }), r({ rounds: 2, seconds: 7 }), r({ rounds: 4, seconds: 9 }),

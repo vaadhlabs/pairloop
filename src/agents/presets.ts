@@ -31,6 +31,13 @@ export type Preset = {
   parseFailure?(stdout: string): string | null;
   /** The plan's usage limit when a failed call's error text (the JSON `result`, or stderr) says it was reached, else null. */
   parseLimit?(text: string, now: Date): UsageLimit | null;
+  /** True when the output says the tool stopped the call at the spend figure it was given (a budget flag). */
+  parseBudgetStop?(stdout: string): boolean;
+  /**
+   * The variable the tool reads its API key from. Only a preset that has one can take `auth: api_key` without an
+   * endpoint: pairloop copies the key from api_key_env into it.
+   */
+  keyVar?: string;
   /** Flags that hand the tool an MCP config file (helper mode). Absent: the tool can't use a helper. */
   helperArgs?(mcpConfigPath: string): string[];
   /** The tool has no model option, so a role's `model:` is ignored. doctor warns. */
@@ -131,10 +138,14 @@ const claudeCode: Preset = {
     "--output-format", "json",
     // On an API key claude runs bare: the user's plugins, hooks, MCP servers and memory aren't loaded, and it no longer
     // finds the project's CLAUDE.md on its own, so --add-dir names the folder it runs in (claude --help, 2.1.148).
+    // --add-dir takes several folders, so it could swallow a positional from extra_args; the prompt goes on stdin, so none follows today.
     ...(rc.auth === "api_key" ? ["--bare", "--add-dir", task.cwd] : []),
     ...(task.systemText ? ["--append-system-prompt", task.systemText] : []),
     ...model(task, rc),
-    // claude stops itself at this figure (claude --help, 2.1.148: --max-budget-usd, only with --print); a cent at least, as 0.00 would mean none
+    // claude stops itself near this figure (claude --help, 2.1.148: --max-budget-usd, only with --print); a cent at least,
+    // as 0.00 would mean none. It checks the budget after each turn, so a call can go over by one turn. Checked on a
+    // machine (2.1.148, Haiku, Dec 12): at 0.0001 claude exited 1 with `{"subtype":"error_max_budget_usd","is_error":true,
+    // "result":null,...,"total_cost_usd":0.1347}`, the whole first turn.
     ...(task.budgetUsd !== undefined && rc.auth === "api_key" ? ["--max-budget-usd", Math.max(0.01, task.budgetUsd).toFixed(2)] : []),
     ...(task.mode === "read_only" && task.noTools
       ? // --tools covers only the built-in set; --strict-mcp-config with no --mcp-config also leaves out the user's and
@@ -171,6 +182,8 @@ const claudeCode: Preset = {
   },
   parseFailure: errorResult,
   parseLimit: parseClaudeLimit,
+  parseBudgetStop: (s) => jsonField(s, "subtype") === "error_max_budget_usd",
+  keyVar: "ANTHROPIC_API_KEY",
   env: (rc) => keyEnv(rc, "ANTHROPIC_API_KEY"),
   // claude 2.1.148: `claude --help` lists --session-id <uuid>, -r/--resume [value] and --fork-session ("When resuming,
   // create a new session ID"). A real `-p --output-format json` reply carries `session_id`, which is the new id of a fork;
@@ -264,6 +277,7 @@ const cursorAgent: Preset = {
   },
   parseFailure: errorResult,
   parseLimit: parseCursorLimit,
+  keyVar: "CURSOR_API_KEY",
   env: (rc) => keyEnv(rc, "CURSOR_API_KEY"),
   // Checked on a machine (Dec 12): the JSON reply carries `usage` with inputTokens, outputTokens, cacheReadTokens and
   // cacheWriteTokens, and no cost. If inputTokens already counts the cached tokens, Cursor's input is overcounted.

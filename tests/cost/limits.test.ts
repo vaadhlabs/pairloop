@@ -7,7 +7,7 @@ import { PRESETS } from "../../src/agents/presets.js";
 import type { AgentTask } from "../../src/agents/types.js";
 import { runSolo } from "../../src/bench/solo.js";
 import { configSchema, type Config, type RoleConfig } from "../../src/config/schema.js";
-import { addDaySpend, beforeCall, remainingCash, SpendCapReached } from "../../src/cost/limits.js";
+import { addDaySpend, beforeCall, dayCapReached, remainingCash, SpendCapReached, unpricedNote } from "../../src/cost/limits.js";
 import type { StepContext } from "../../src/steps/plan.js";
 
 let dir: string;
@@ -102,6 +102,10 @@ describe("limits", () => {
     const priced = { endpoint: "https://x.example/v1", model: "claude-sonnet-5-5", auth: "login" } as RoleConfig;
     // 16000 tokens out at $10 per million is $0.16
     await expect(beforeCall(ctxOf(cfg({ run_usd: 1 })), priced, "hello")).rejects.toBeInstanceOf(SpendCapReached);
+    // there is room left, so the line says why it still refused
+    await expect(beforeCall(ctxOf(cfg({ run_usd: 1 })), priced, "hello")).rejects.toThrow(
+      "spend cap reached: $0.99 of the $1.00 run cap, and the next call could cost up to $0.16; raise limits.run_usd to continue",
+    );
     const room = cfg({ run_usd: 1.5 });
     expect(await beforeCall(ctxOf(room), priced, "hello")).toEqual({});
     const unpriced = { ...priced, model: "mystery-model" } as RoleConfig;
@@ -121,5 +125,45 @@ describe("limits", () => {
     const r = await runSolo(dir, "write a", { agents: { planner: null, reviewer: null, escalation: null, implementer: agent } });
     expect(r.exitCode).toBe(1);
     expect(r.error).toBe("spend cap reached: $1.00 of the $1.00 day cap; raise limits.day_usd to continue");
+    expect(r.blocked).toBe(r.error);
+  });
+
+  test("a solo arm given a spend folder counts against that folder's day ledger", async () => {
+    await mkdir(join(dir, ".pairloop"), { recursive: true });
+    await writeFile(
+      join(dir, ".pairloop", "config.yaml"),
+      ["version: 1", "roles:", "  planner: { agent: claude-code }", "  implementer: { agent: codex }", "  reviewer: { agent: claude-code }", "  escalation: none", "limits: { day_usd: 1 }", ""].join("\n"),
+    );
+    const elsewhere = join(dir, "project-state");
+    await addDaySpend(elsewhere, 1);
+    const agent = () => ({ planner: null, reviewer: null, escalation: null, implementer: new FakeAgent([{ write: { "a.txt": "x" } }]) });
+    expect((await runSolo(dir, "write a", { agents: agent() })).exitCode).toBe(0);
+    expect((await runSolo(dir, "write a", { agents: agent(), spendDir: elsewhere })).blocked).toBe("spend cap reached: $1.00 of the $1.00 day cap; raise limits.day_usd to continue");
+  });
+
+  test("dayCapReached says today's spend once it reaches the day cap, and nothing without one", async () => {
+    expect(await dayCapReached(cfg({ run_usd: 1 }), stateDir())).toBeNull();
+    await addDaySpend(stateDir(), 0.5);
+    expect(await dayCapReached(cfg({ day_usd: 1 }), stateDir())).toBeNull();
+    await addDaySpend(stateDir(), 0.5);
+    expect(await dayCapReached(cfg({ day_usd: 1 }), stateDir())).toEqual({ spent: 1, limit: 1 });
+  });
+
+  test("unpricedNote names a cash role under a cap whose calls can't be priced", () => {
+    const roles = (implementer: Record<string, unknown>) => ({ roles: { planner: { agent: "claude-code" }, implementer, reviewer: { agent: "claude-code" }, escalation: "none" } });
+    const note = (implementer: Record<string, unknown>, limits: Config["limits"] = { day_usd: 5 }, extra: Record<string, unknown> = {}) =>
+      unpricedNote(cfg(limits, { ...roles(implementer), ...extra }), "implementer");
+    const cursor = { agent: "cursor-agent", auth: "api_key", api_key_env: "K" };
+    expect(note(cursor)).toBe("implementer (cursor-agent) can't be priced, so its calls don't count toward limits; set its model and add that under prices:");
+    expect(note({ ...cursor, model: "mystery-model" })).toBe("implementer (mystery-model) can't be priced, so its calls don't count toward limits; add it under prices:");
+    expect(note({ ...cursor, model: "mystery-model" }, { day_usd: 5 }, { prices: { "mystery-model": { input: 1, output: 2 } } })).toBeNull();
+    expect(note({ ...cursor, model: "claude-sonnet-5-5" })).toBeNull();
+    // claude reports what each call cost
+    expect(note({ agent: "claude-code", auth: "api_key", api_key_env: "K" })).toBeNull();
+    // no cap, a login, a local endpoint: nothing to say
+    expect(note(cursor, {})).toBeNull();
+    expect(note({ agent: "cursor-agent" })).toBeNull();
+    expect(note({ endpoint: "http://localhost:11434/v1", model: "qwen" })).toBeNull();
+    expect(note({ endpoint: "https://llm.example/v1", model: "qwen" })).toBe("implementer (qwen) can't be priced, so its calls don't count toward limits; add it under prices:");
   });
 });

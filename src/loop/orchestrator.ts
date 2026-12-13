@@ -25,7 +25,7 @@ import { stuckSignals } from "../steps/stuck.js";
 import { combineTests, runTests, type TestResult } from "../steps/tests.js";
 import { baselineFailure, baselineTimedOut, environmentFailure, runBaseline, stillUntestable, testCounts, testOutcome, testsFailedBeforeNotes } from "../steps/baseline.js";
 import { loadPlan, readReview, readReviewIfAny, testResult } from "./files.js";
-import { assertWithinCaps, SpendCapReached } from "../cost/limits.js";
+import { assertWithinCaps, dayCapReached, SpendCapReached } from "../cost/limits.js";
 import { readRunLog, summarizeCost } from "../cost/summary.js";
 import { bestRoundMessage, filesChangedText, localTime, nextLines, patchFiles, stoppedAtBaseline, summaryLines, workspaceLines, worktreeLines, writeResultPatches } from "./finish.js";
 import { Aborted, assertMembersUnmoved, headState, readOnly, requireGreenTests, Stop, unverifiedOf, verifyOrRestore, type TreeOpts } from "./guard.js";
@@ -73,6 +73,11 @@ export type LoopOptions = {
    * is told what failed, and the tests don't gate the run. Left out: such a run stops before any agent works.
    */
   allowFailingTests?: boolean;
+  /**
+   * The folder whose `spend/` day ledger limits.day_usd counts against. Left out: the run's own state folder. Bench
+   * passes its project's `.pairloop`, since its runs work in throwaway trees whose state goes with them.
+   */
+  spendDir?: string;
 };
 export type LoopResult = { runId: string; exitCode: 0 | 1 | 3; status: Status };
 
@@ -123,6 +128,7 @@ function makeRun(project: string, dir: string, config: Config, bare: Run["agents
     root, members, runDir: dir, config, status, agents, log,
     ...(ws ? { workspace: { file: ws.file, stateDir: ws.stateDir, tests } } : worktree ? { project, links } : {}),
     ...(opts.signal ? { signal: opts.signal } : {}),
+    ...(opts.spendDir ? { spendDir: opts.spendDir } : {}),
   };
   return { root, project, members, worktree, dir, config, agents, status, log, ctx, filesChanged: opts.filesChanged === true, ...(opts.signal ? { signal: opts.signal } : {}) };
 }
@@ -169,6 +175,9 @@ async function prepare(root: string, opts: LoopOptions): Promise<{ config: Confi
 export async function runLoop(root: string, prompt: string, opts: LoopOptions = {}): Promise<LoopResult> {
   if (opts.runId !== undefined && !RUN_ID.test(opts.runId)) throw new RunRefused(`not a run id: ${opts.runId}`);
   const { config, agents, tests } = await prepare(root, opts);
+  // at the day cap no call could be made: refused before the lock, the worktree, its setup and the baseline tests cost anything
+  const day = await dayCapReached(config, opts.spendDir ?? (opts.workspace ? opts.workspace.stateDir : join(root, DIR)));
+  if (day) throw new RunRefused(new SpendCapReached("day", day.spent, day.limit).message, "cap");
   const id = opts.runId ?? newRunId();
   if (opts.workspace) return runInWorkspace(opts.workspace, prompt, id, config, agents, opts, tests);
   if (opts.worktree ?? config.worktree.default) return runInWorktree(root, prompt, id, config, agents, opts);
@@ -310,8 +319,8 @@ export async function resumeLoop(root: string, runId: string, opts: LoopOptions 
     const gone = await treeGoneMessage(status);
     if (gone) throw new RunRefused(gone);
     // a run stopped at a cap stays stopped until the cap is raised (or the day turns)
-    await assertWithinCaps(config, dir, state).catch((e) => {
-      throw e instanceof SpendCapReached ? new RunRefused(e.message) : e;
+    await assertWithinCaps(config, dir, opts.spendDir ?? state).catch((e) => {
+      throw e instanceof SpendCapReached ? new RunRefused(e.message, "cap") : e;
     });
     // a patch on disk always matches the worktree: this one goes now, and the end of the run writes it again
     if (status.worktree !== undefined) for (const f of patchFiles(status)) await rm(join(dir, f), { force: true });

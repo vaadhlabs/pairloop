@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { execa } from "execa";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -42,7 +42,11 @@ beforeEach(async () => {
   await git("add", "-A");
   await git("commit", "-q", "-m", "cfg");
 });
-afterEach(() => repo.cleanup());
+const cleanupsAfter: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  for (const c of cleanupsAfter.splice(0)) await c();
+  await repo.cleanup();
+});
 
 /** An implementer that, like a run with helper mode, leaves helper entries in the run's log. */
 class HelperLoggingAgent extends FakeAgent {
@@ -195,5 +199,66 @@ describe("bench runner", () => {
     const diff = await readFile(r.diffFile!, "utf8");
     expect(diff).toContain("+++ b/out.txt");
     expect(diff).toContain("+hello");
+  });
+});
+
+describe("bench runs under spend caps and usage limits", () => {
+  const KEY = "PAIRLOOP_BENCH_CAP_KEY";
+  let capped: string;
+  beforeEach(async () => {
+    process.env[KEY] = "sk-test";
+    const role = (a: string) => `{ agent: ${a}, auth: api_key, api_key_env: ${KEY} }`;
+    capped = join(root, "cfg-capped.yaml");
+    await writeFile(capped, [
+      "version: 1", "roles:", `  planner: ${role("claude-code")}`, `  implementer: ${role("cursor-agent")}`,
+      `  reviewer: ${role("claude-code")}`, "  escalation: none",
+      "loop: { max_fix_rounds: 1, difficulty_gate: false, verify_findings: false }",
+      "limits: { day_usd: 1.2 }", "",
+    ].join("\n"));
+  });
+  afterEach(() => {
+    delete process.env[KEY];
+  });
+  const paid = () => ({
+    planner: new FakeAgent([{ output: PLAN, costUsd: 0.6 }]),
+    implementer: new FakeAgent([{ write: { "out.txt": "hi" }, costUsd: 0.5 }]),
+    reviewer: new FakeAgent([{ ...review("accept"), costUsd: 0.2 }]),
+    escalation: null,
+  });
+
+  it("runner: every bench run counts against the project's day ledger, so the run after the cap is refused and marked blocked", async () => {
+    const first = await runOne(root, benchDir, capped, task("test -f out.txt"), 1, { agents: paid() });
+    expect(first).toMatchObject({ exitCode: 0, passed: true, cashUsd: 1.3 });
+    expect(first.blocked).toBeUndefined();
+    // the ledger is the project's, not the throwaway tree's
+    const day = (await readFile(join(root, ".pairloop", "spend", (await readdir(join(root, ".pairloop", "spend"))).find((f) => f.endsWith(".json"))!), "utf8"));
+    expect(JSON.parse(day).cash_usd).toBeCloseTo(1.3);
+    const second = await runOne(root, benchDir, capped, task("test -f out.txt"), 2, { agents: paid() });
+    const line = "spend cap reached: $1.30 of the $1.20 day cap; raise limits.day_usd to continue";
+    expect(second).toMatchObject({ passed: false, blocked: line, error: `blocked: ${line}` });
+    // a solo arm counts against the same ledger
+    const solo = await runOne(root, benchDir, capped, task("test -f out.txt"), 3, { agents: paid(), mode: "solo" });
+    expect(solo).toMatchObject({ passed: false, blocked: line });
+  });
+
+  it("runner: a run a usage limit paused is blocked, and its check isn't run", async () => {
+    const marker = join(root, "..", `checked-${Date.now()}`);
+    cleanupsAfter.push(() => rm(marker, { force: true }));
+    const limited = {
+      name: "fake",
+      run: async () => ({ ok: false, exitCode: 1, timedOut: false, stdout: "", stderr: "", durationMs: 1, error: "usage limit reached", limit: { message: "usage limit reached" } }),
+    };
+    const r = await runOne(root, benchDir, cfg, task(`node -e "require('fs').writeFileSync(process.argv[1], 'x')" ${JSON.stringify(marker)}`), 1, {
+      agents: { ...agents([]), implementer: limited },
+    });
+    expect(r).toMatchObject({ exitCode: 3, passed: false, blocked: "usage limit: usage limit reached", error: "blocked: usage limit: usage limit reached" });
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("runner: a run stopped mid-way at a spend cap is blocked", async () => {
+    await writeFile(capped, (await readFile(capped, "utf8")).replace("day_usd: 1.2", "run_usd: 1"));
+    const r = await runOne(root, benchDir, capped, task("true"), 1, { agents: paid() });
+    expect(r.blocked).toBe("spend cap reached: $1.10 of the $1.00 run cap; raise limits.run_usd to continue");
+    expect(r.passed).toBe(false);
   });
 });

@@ -131,7 +131,7 @@ export async function benchCommand(root: string, tasksDir: string, opts: BenchOp
               const r = await runOne(root, benchDir, arm.file, task, repeat, { signal, mode: arm.mode, ...(agents ? { agents } : {}) });
               if (signal.aborted) return true; // cut short: not a result
               results.push(r);
-              console.log(`${r.config} / ${r.task} / ${repeat}: ${r.passed ? "passed" : "failed"}`);
+              console.log(`${r.config} / ${r.task} / ${repeat}: ${r.blocked ? `blocked (${r.blocked.split("\n")[0]})` : r.passed ? "passed" : "failed"}`);
               await save(false);
             }
           }

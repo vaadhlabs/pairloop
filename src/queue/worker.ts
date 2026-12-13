@@ -6,6 +6,8 @@ import { unattendedLoginLines } from "../config/auth.js";
 import { NAME } from "../constants.js";
 import { ensureExcludes } from "../git/git.js";
 import { localTime } from "../loop/finish.js";
+import { dayCapReached } from "../cost/limits.js";
+import { money } from "../cost/summary.js";
 import { resumeLoop, runLoop, type LoopOptions } from "../loop/orchestrator.js";
 import { RunRefused } from "../run/refused.js";
 import { LockError, ParallelLimitError, liveWorktreeRunsIn, lockFileIn, lockHeld, newRunId, runDirIn, takeLock, type Status } from "../run/store.js";
@@ -89,6 +91,9 @@ const recorded = (place: QueuePlace, runId: string) => existsSync(join(runDirIn(
  * resumed before any new item. Runs that pause while the queue is already held wait for the same reset. After
  * PAUSES_TO_STOP holds in a row with no run finishing in between, the worker starts nothing more and ends once its
  * runs do; the paused runs stay paused.
+ *
+ * Before it starts or resumes anything the worker checks today's spend against limits.day_usd. At the cap it starts
+ * nothing more, says so once, ends once its runs do (exit 3), and every item left stays waiting.
  */
 export async function workQueue(root: string, opts: WorkOptions = {}): Promise<number> {
   const log = opts.log ?? (() => {});
@@ -149,6 +154,8 @@ export async function workQueue(root: string, opts: WorkOptions = {}): Promise<n
     let holdUntil = 0;
     let pausesInRow = 0;
     let gaveUp = false;
+    /** Today's spend reached the day cap: nothing more starts, and the items left wait for another day or a higher cap. */
+    let capped = false;
     const wsArg = workspaceArg(ws?.file);
 
     /** Keeps a run's latest outcome (a resumed run replaces its pause), says it, and holds the queue on a pause. */
@@ -266,7 +273,7 @@ export async function workQueue(root: string, opts: WorkOptions = {}): Promise<n
     let failure: unknown = null;
     try {
       while (!signal.aborted) {
-        if (gaveUp) {
+        if (gaveUp || capped) {
           // nothing more starts; the runs going carry on to their end
           if (inflight.size === 0) break;
           await waitFor(ended.next, null, signal);
@@ -284,6 +291,15 @@ export async function workQueue(root: string, opts: WorkOptions = {}): Promise<n
           // other processes' worktree runs count too; ours that haven't taken their lock yet are in inflight
           const others = (await liveWorktreeRunsIn(state)).filter((id) => !used.has(id));
           if (others.length + inflight.size < max && Date.now() >= retryAt) {
+            // at the day cap a run could make no call: it would only pay for its setup and leave the queue
+            const day = await dayCapReached(config, state);
+            if (day) {
+              capped = true;
+              log(`queue: stopped: today's spend cap is reached (${money(day.spent)} of the ${money(day.limit)} day cap); raise limits.day_usd or run the queue tomorrow`);
+              continue;
+            }
+            // a run that ended while we looked may have started a hold, or the last pause in a row
+            if (gaveUp || Date.now() < holdUntil) continue;
             // the paused runs go before any new item
             const next = paused.shift();
             if (next) {
@@ -291,6 +307,11 @@ export async function workQueue(root: string, opts: WorkOptions = {}): Promise<n
               continue;
             }
             const item = await claimQueued(place, waiting[0]!);
+            if (item && (gaveUp || Date.now() < holdUntil)) {
+              // the hold began while the item was being claimed: it waits with the rest
+              await unclaimQueued(place, item);
+              continue;
+            }
             if (item) {
               fullNoted = false;
               const runId = freshId();
@@ -315,9 +336,10 @@ export async function workQueue(root: string, opts: WorkOptions = {}): Promise<n
 
     const left = (await list().catch(() => [] as QueueItem[])).filter((i) => i.state === "waiting").length;
     const stopped = signal.aborted;
-    for (const line of recap(outcomes, left, stopped || gaveUp)) log(line);
+    for (const line of recap(outcomes, left, stopped || gaveUp || capped)) log(line);
     if (failure !== null || stopped || outcomes.some((o) => o.exitCode === 1)) return 1;
-    return outcomes.some((o) => o.exitCode === 3) ? 3 : 0;
+    // a queue the day cap stopped needs the human, like a run stopped for them
+    return capped || outcomes.some((o) => o.exitCode === 3) ? 3 : 0;
   } finally {
     // nothing is let go while one of our runs is still going
     await Promise.allSettled(inflight.values());

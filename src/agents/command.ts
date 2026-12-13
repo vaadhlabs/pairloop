@@ -273,6 +273,18 @@ export class CommandAgent implements Agent {
       const failure = cut ? null : this.preset.parseFailure?.(raw.stdout);
       // Only a failed call's own error text is read for a usage limit: a good answer may quote anything.
       const limitIn = (text: string) => (cut ? null : this.preset.parseLimit?.(text, new Date()) ?? null);
+      if (!cut && this.preset.parseBudgetStop?.(raw.stdout)) {
+        // the tool stopped at the budget it was given; the reply carries what the call cost, which still counts
+        const cost = this.preset.parseCost?.(raw.stdout);
+        const usage = this.preset.parseUsage?.(raw.stdout);
+        return {
+          ok: false, exitCode: raw.exitCode, timedOut: false, stdout: raw.stdout, stderr: raw.stderr,
+          durationMs: raw.durationMs, error: `${this.preset.bin} stopped at the spend figure it was given`,
+          ...(cost === undefined ? {} : { costUsd: cost }),
+          ...(usage ? { usage } : {}),
+          budgetStop: true,
+        };
+      }
       if (failure) {
         const cost = this.preset.parseCost?.(raw.stdout);
         const usage = this.preset.parseUsage?.(raw.stdout);

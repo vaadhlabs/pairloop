@@ -1,6 +1,6 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { costFields } from "../cost/log.js";
-import { beforeCall, logCall } from "../cost/limits.js";
+import { beforeCall, budgetStop, logCall } from "../cost/limits.js";
 import { join } from "node:path";
 import { z } from "zod";
 import type { AgentResult } from "../agents/types.js";
@@ -452,6 +452,8 @@ export async function reviewRound(ctx: StepContext, round: number, input: Review
       ...(notes.length ? { note: notes.join("; ") } : {}),
     });
     const saved = await saveOutput(ctx.runDir, `review${suffix}`, round, res);
+    const capped = await budgetStop(ctx, res);
+    if (capped) throw capped;
     if (!res.ok) throw agentFailure("reviewer", res, saved);
     return res;
   };

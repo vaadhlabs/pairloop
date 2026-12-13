@@ -29,6 +29,14 @@ function ctx(roles: Record<string, unknown>): StepContext {
 }
 
 describe("withHelper", () => {
+  it("names the run's spend folder in helper.json: the one it was given, else the project's .pairloop", async () => {
+    const c = ctx({ implementer: { agent: "claude-code", helper } });
+    await withHelper(c, "implementer", "build", async () => {});
+    expect(JSON.parse(await readFile(join(runDir, "helper.json"), "utf8")).spend_dir).toBe(join(repo.root, ".pairloop"));
+    await withHelper({ ...c, spendDir: "/elsewhere/.pairloop" }, "implementer", "build", async () => {});
+    expect(JSON.parse(await readFile(join(runDir, "helper.json"), "utf8")).spend_dir).toBe("/elsewhere/.pairloop");
+  });
+
   it("hands over the config path and rule, and removes the mcp file afterwards", async () => {
     let seen: { mcpConfigPath?: string; ruleSuffix: string } | undefined;
     let onDisk = "";

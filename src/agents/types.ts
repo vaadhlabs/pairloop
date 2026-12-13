@@ -65,6 +65,11 @@ export type AgentResult = {
    * resets, when it said. The run pauses at the step instead of ending in error. Never set with `ok`.
    */
   limit?: { message: string; resetsAt?: string };
+  /**
+   * The tool stopped the call at the spend figure it was given (claude's --max-budget-usd): the run stops at the cap
+   * rather than in error. What the call cost is still reported. Never set with `ok`.
+   */
+  budgetStop?: true;
   /** Where the step saved this result (`<step>-<n>.out.txt`); set by the step, not the agent. */
   savedTo?: string;
 };

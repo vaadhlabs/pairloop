@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadProfile } from "../../src/config/profile.js";
@@ -54,5 +54,65 @@ describe("profile", () => {
   it("profile: invalid YAML or an invalid config is refused with the source named", async () => {
     await expect(loadProfile("https://x.example/p.yaml", { fetch: serve("version: 1\nroles: {planner: [") })).rejects.toThrow(/profile https:\/\/x\.example\/p\.yaml isn't a valid config/);
     await expect(loadProfile("https://x.example/p.yaml", { fetch: serve("version: 1\nroles:\n  planner: { agent: nope }\n  implementer: { agent: claude-code }\n  reviewer: { agent: claude-code }\n") })).rejects.toThrow(/isn't a valid config: roles\.planner\.agent: unknown agent "nope"/);
+  });
+
+  it("profile: a URL is named by its origin and path only, in the source and in every message", async () => {
+    const url = "https://bob:pw@raw.example.com/team/p.yaml?token=SECRET123#frag";
+    const p = await loadProfile(url, { fetch: serve(GOOD) });
+    expect(p.source).toBe("https://raw.example.com/team/p.yaml");
+    const fails = [
+      loadProfile(url, { fetch: serve("nope", { status: 404, statusText: "Not Found" }) }),
+      loadProfile(url, { fetch: serve(`${GOOD}# ${"x".repeat(70 * 1024)}\n`) }),
+      loadProfile(url, { fetch: serve("version: 1\nroles: {}\n") }),
+      loadProfile(url, { fetch: (async (u: string) => { throw new Error(`connect failed for ${u}`); }) as unknown as typeof fetch }),
+    ];
+    for (const f of fails) {
+      const e = await f.then(() => null, (x: Error) => x);
+      expect(e?.message).toContain("https://raw.example.com/team/p.yaml");
+      expect(e?.message).not.toMatch(/SECRET123|bob|pw@|frag/);
+    }
+  });
+
+  it("profile: redirects are followed by hand, at most three, each to https", async () => {
+    const hops = (map: Record<string, string>, final = GOOD) => {
+      const asked: Array<{ url: string; redirect: string | undefined }> = [];
+      const f = (async (u: string, init?: RequestInit) => {
+        asked.push({ url: u, redirect: init?.redirect });
+        const to = map[u];
+        return to === undefined ? new Response(final) : new Response(null, { status: 302, headers: { location: to } });
+      }) as unknown as typeof fetch;
+      return { f, asked };
+    };
+    const ok = hops({ "https://a.example/p.yaml": "https://b.example/p.yaml", "https://b.example/p.yaml": "/q.yaml" });
+    expect((await loadProfile("https://a.example/p.yaml", { fetch: ok.f })).text).toBe(GOOD);
+    expect(ok.asked).toEqual([
+      { url: "https://a.example/p.yaml", redirect: "manual" },
+      { url: "https://b.example/p.yaml", redirect: "manual" },
+      { url: "https://b.example/q.yaml", redirect: "manual" },
+    ]);
+    const down = hops({ "https://a.example/p.yaml": "http://a.example/p.yaml" });
+    await expect(loadProfile("https://a.example/p.yaml", { fetch: down.f })).rejects.toThrow("profile at https://a.example/p.yaml redirected to a non-https address");
+    expect(down.asked.at(-1)!.url).toBe("https://a.example/p.yaml");
+    const chain = hops({ "https://a.example/1": "https://a.example/2", "https://a.example/2": "https://a.example/3", "https://a.example/3": "https://a.example/4", "https://a.example/4": "https://a.example/5" });
+    await expect(loadProfile("https://a.example/1", { fetch: chain.f })).rejects.toThrow("profile at https://a.example/1 redirected more than 3 times");
+    const three = hops({ "https://a.example/1": "https://a.example/2", "https://a.example/2": "https://a.example/3", "https://a.example/3": "https://a.example/4" });
+    expect((await loadProfile("https://a.example/1", { fetch: three.f })).text).toBe(GOOD);
+  });
+
+  it("profile: a file under the home folder is named with ~, and stray keys are dropped from its config", async () => {
+    // homedir() reads HOME, so a temporary folder stands in for the home folder
+    const home = await tmp();
+    vi.stubEnv("HOME", home);
+    const f = join(home, "team", "team.yaml");
+    await mkdir(join(home, "team"));
+    await writeFile(f, `${GOOD.replace("planner: { agent: claude-code }", "planner: { agent: claude-code, api_key: sk-STRAY, model: opus }")}limits: { day_usd: 5, monthly_usd: 9 }\nnot_a_section: 1\n`);
+    const p = await loadProfile(f);
+    vi.unstubAllEnvs();
+    expect(p.source).toBe("~/team/team.yaml");
+    expect(p.config).toEqual({
+      version: 1,
+      roles: { planner: { agent: "claude-code", model: "opus" }, implementer: { agent: "claude-code" }, reviewer: { agent: "claude-code" } },
+      limits: { day_usd: 5 },
+    });
   });
 });

@@ -36,7 +36,7 @@ Real-tool smoke run: `tests/e2e/smoke.test.ts` runs a whole loop against whateve
 
 ### Running on an API key
 
-Set `auth: api_key` and `api_key_env: <VARIABLE>` on a role and pairloop reads the key from that variable and passes it to the tool in the tool's own environment variable: `ANTHROPIC_API_KEY` for claude-code, `CURSOR_API_KEY` for cursor-agent. The key is never on the command line and is hidden from the logs. If the variable is empty the run stops before any agent runs and says which one.
+Set `auth: api_key` and `api_key_env: <VARIABLE>` on a role and pairloop reads the key from that variable and passes it to the tool in the tool's own environment variable: `ANTHROPIC_API_KEY` for claude-code, `CURSOR_API_KEY` for cursor-agent. The key is never on the command line and is hidden from the logs. If the variable is empty the run stops before any agent runs and says which one. Only claude-code, cursor-agent and endpoints can take a key this way. Any other tool would still run on its own sign-in, so a config that sets `auth: api_key` on one is refused.
 
 claude-code on an API key also gets `--bare`. With `--bare` claude doesn't load your plugins, hooks, MCP servers or memory, so an unattended run behaves the same on any machine. It also stops finding the project's CLAUDE.md by itself, so pairloop adds `--add-dir` naming the folder the agent runs in (the worktree, or the workspace folder), and the repo's CLAUDE.md is read from there. With `auth: login` nothing changes.
 

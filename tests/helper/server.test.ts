@@ -1,6 +1,6 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -278,5 +278,34 @@ describe("helper wiring in the built package", () => {
     const entry = JSON.parse((await readFile(join(runDir, "log.jsonl"), "utf8")).trim().split("\n")[0]!);
     expect(entry).toMatchObject({ exit: 1, priced: "table", tokens: { input: 1000, output: 100 } });
     expect(entry.cost_usd).toBeGreaterThan(0);
+  });
+
+  it("helper: cash goes to the day ledger in spend_dir, which helper.json names", async () => {
+    usage = { prompt_tokens: 1000, completion_tokens: 100 };
+    const spend = join(runDir, "project-state");
+    await connect({ endpoint: `http://0.0.0.0:${(server.address() as AddressInfo).port}/v1`, model: "glm-5.3", spend_dir: spend });
+    await client.callTool({ name: "helper_search", arguments: { question: "q" } });
+    const files = await readdir(join(spend, "spend"));
+    const day = JSON.parse(await readFile(join(spend, "spend", files.find((f) => f.endsWith(".json"))!), "utf8"));
+    expect(day.cash_usd).toBeCloseTo((1000 * 1.4) / 1e6 + (100 * 4.4) / 1e6, 8);
+  });
+
+  it("helper: a day ledger that can't be written is said in the call's log entry and on stderr", async () => {
+    usage = { prompt_tokens: 1000, completion_tokens: 100 };
+    // a file where the spend folder should be: the ledger can't be made
+    const spend = join(runDir, "blocked");
+    await writeFile(spend, "not a folder");
+    const errs: string[] = [];
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation((c) => (errs.push(String(c)), true));
+    try {
+      await connect({ endpoint: `http://0.0.0.0:${(server.address() as AddressInfo).port}/v1`, model: "glm-5.3", spend_dir: spend });
+      const r = await client.callTool({ name: "helper_search", arguments: { question: "q" } });
+      expect(r.isError).toBeFalsy();
+    } finally {
+      spy.mockRestore();
+    }
+    const entry = JSON.parse((await readFile(join(runDir, "log.jsonl"), "utf8")).trim().split("\n")[0]!);
+    expect(entry.note).toMatch(/; could not add this call to today's spend: /);
+    expect(errs.join("")).toMatch(/^pairloop-helper: could not add this call to today's spend: /);
   });
 });

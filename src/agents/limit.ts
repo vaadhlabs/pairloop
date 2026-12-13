@@ -15,9 +15,11 @@ const CLAUDE = /usage limit reached|limit reached\b|hit your (usage )?limit|out 
 // Not seen on a real limit yet. Reported cursor wordings for a plan's included usage and the fast-request pool.
 const CURSOR = /usage limit|hit your (usage )?limit|out of (fast )?requests|quota (exceeded|reached)/i;
 
-// A 429 or an overloaded API is a busy server, not a plan that ran out: the call can simply be tried again.
-// Not seen on a real limit yet either; it is here so a rate-limit error that happens to say "limit reached" never pauses.
-const NOT_A_LIMIT = /\b429\b|\brate[ _-]?limit|overloaded/i;
+// A 429 or an overloaded API is a busy server, not a plan that ran out: the call can simply be tried again. A context,
+// turn or budget limit belongs to the call, and waiting for a reset would not help ("Context limit reached").
+// Not seen on a real limit yet either; it is here so such an error that happens to say "limit reached" never pauses.
+// It is tested on the line that matched only: retry noise about a 429 earlier in stderr doesn't hide a real limit.
+const NOT_A_LIMIT = /\b429\b|\brate[ _-]?limit|overloaded|\bcontext\b|max(imum)?[ _-]?turns|\bbudget\b/i;
 
 // Not seen on a real limit yet. claude is reported to end its message with `|<unix seconds>`.
 const EPOCH = /\|(\d{10})\b/;
@@ -34,8 +36,8 @@ export function parseCursorLimit(text: string, now: Date): UsageLimit | null {
 }
 
 function parseLimit(text: string, now: Date, pattern: RegExp): UsageLimit | null {
-  if (!text || NOT_A_LIMIT.test(text)) return null;
-  const line = text.split(/\r?\n/).find((l) => pattern.test(l));
+  if (!text) return null;
+  const line = text.split(/\r?\n/).find((l) => pattern.test(l) && !NOT_A_LIMIT.test(l));
   if (line === undefined) return null;
   const message = line.replace(EPOCH, "").trim().slice(0, 300);
   const resetsAt = resetTime(text, now);

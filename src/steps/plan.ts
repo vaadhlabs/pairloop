@@ -1,6 +1,6 @@
 import { rm, readFile, writeFile } from "node:fs/promises";
 import { costFields } from "../cost/log.js";
-import { beforeCall, logCall } from "../cost/limits.js";
+import { beforeCall, budgetStop, logCall } from "../cost/limits.js";
 import { join } from "node:path";
 import type { Agent, AgentResult } from "../agents/types.js";
 import type { Config, RoleName } from "../config/schema.js";
@@ -32,6 +32,11 @@ export type StepContext = {
   /** Folders linked into the worktree from the project; left out of every snapshot and diff. */
   links?: readonly string[];
   runDir: string;
+  /**
+   * The folder whose `spend/` day ledger limits.day_usd counts against, when it isn't the run's state folder: a bench
+   * run works in a throwaway tree and counts against its project's.
+   */
+  spendDir?: string;
   config: Config;
   status: Status;
   agents: Record<RoleName, Agent | null>;
@@ -249,6 +254,8 @@ export async function runPlanner(ctx: StepContext, opts: { feedback?: string } =
       ...(error ? { note: "re-asked for a plan in the right format" } : {}),
     });
     const saved = await saveOutput(ctx.runDir, "plan", 1, res);
+    const capped = await budgetStop(ctx, res);
+    if (capped) throw capped;
     if (!res.ok) throw agentFailure("planner", res, saved);
 
     let md: string;

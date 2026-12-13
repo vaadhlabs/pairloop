@@ -1,6 +1,6 @@
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { costFields } from "../cost/log.js";
-import { beforeCall, logCall } from "../cost/limits.js";
+import { beforeCall, budgetStop, logCall } from "../cost/limits.js";
 import { join } from "node:path";
 import type { Agent, AgentResult } from "../agents/types.js";
 import { DEFAULTS, type RoleName } from "../config/schema.js";
@@ -71,6 +71,8 @@ export async function runAgent(
       ...sessionLog(res),
       ...(note ? { note } : {}),
     });
+    const capped = await budgetStop(ctx, res);
+    if (capped) throw capped;
     return { ...res, savedTo };
   };
 

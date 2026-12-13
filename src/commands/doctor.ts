@@ -7,6 +7,7 @@ import { join, relative } from "node:path";
 import { parse } from "yaml";
 import { loadConfigWithWarnings, loadWorkspaceConfigWithWarnings, memberTests, type Config, type RoleName } from "../config/load.js";
 import { payLine } from "../config/auth.js";
+import { unpricedNote } from "../cost/limits.js";
 import { ROLES } from "../config/schema.js";
 import { findOnPath, hideUserinfo, splitUserinfo } from "../detect/detect.js";
 import { helperIgnoredNote, helperUnusedNote, roleHelper } from "../helper/wire.js";
@@ -43,6 +44,9 @@ export function roleNotes(config: Config, role: RoleName): string[] {
   if (ignored) notes.push(ignored.slice(role.length + 2));
   const unused = helperUnusedNote(config, role);
   if (unused) notes.push(unused);
+  // the same words a run says at its first such call
+  const unpriced = unpricedNote(config, role);
+  if (unpriced) notes.push(unpriced);
   if (!rc.agent && rc.endpoint && rc.api_key_env && rc.api !== "anthropic" && splitUserinfo(rc.endpoint).basic) {
     notes.push(
       `the key in ${rc.api_key_env} replaces the Basic auth from the endpoint address (api: openai sends one authorization header); use api_key_env or the address, not both`,

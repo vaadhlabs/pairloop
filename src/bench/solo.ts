@@ -15,13 +15,14 @@ export const soloPrompt = (task: string): string => `You are the implementer. Ma
 /**
  * The baseline arm: the config's implementer runs once on the task, with its rules, helper and timeout as in a
  * build, and nothing else does (no planner, reviewer, tests or fix rounds). `tree` holds `.pairloop/config.yaml`;
- * the run folder is `<tree>/.pairloop/runs/solo-<run id>/`.
+ * the run folder is `<tree>/.pairloop/runs/solo-<run id>/`. `blocked` says why a spend cap or a usage limit kept
+ * the call from finishing. `spendDir` is the folder whose day ledger the call counts against (LoopOptions.spendDir).
  */
 export async function runSolo(
   tree: string,
   prompt: string,
-  opts: { signal?: AbortSignal; agents?: LoopOptions["agents"] } = {},
-): Promise<{ exitCode: 0 | 1; runDir: string; error?: string }> {
+  opts: { signal?: AbortSignal; agents?: LoopOptions["agents"]; spendDir?: string } = {},
+): Promise<{ exitCode: 0 | 1; runDir: string; error?: string; blocked?: string }> {
   const config = await loadConfig(tree);
   const unset = missingKeys(config, ["implementer"]);
   if (unset.length) throw new RunRefused(unset.join("\n"));
@@ -38,6 +39,7 @@ export async function runSolo(
     status,
     agents: { planner: null, implementer: agent, reviewer: null, escalation: null },
     ...(opts.signal ? { signal: opts.signal } : {}),
+    ...(opts.spendDir ? { spendDir: opts.spendDir } : {}),
     log: () => {},
   };
   const res = await runAgent(ctx, { role: "implementer", agent, step: "build", n: 1, promptFile: join(dir, "build-prompt.md"), prompt: soloPrompt(prompt) + "\n" }).catch((e) => {
@@ -45,7 +47,9 @@ export async function runSolo(
     if (e instanceof SpendCapReached) return e;
     throw e;
   });
-  if (res instanceof SpendCapReached) return { exitCode: 1, runDir: dir, error: res.message };
+  // a cap or a usage limit kept the arm from finishing: that says nothing about the setup, so it isn't a failure
+  if (res instanceof SpendCapReached) return { exitCode: 1, runDir: dir, error: res.message, blocked: res.message };
   if (res.ok) return { exitCode: 0, runDir: dir };
+  if (res.limit) return { exitCode: 1, runDir: dir, error: res.limit.message, blocked: `usage limit: ${res.limit.message}` };
   return { exitCode: 1, runDir: dir, error: res.error ?? `the implementer exited ${res.exitCode ?? "without a code"}` };
 }

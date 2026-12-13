@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeAgent } from "../../src/agents/fake.js";
 import type { Agent, AgentResult } from "../../src/agents/types.js";
 import { removeLiveWorktreesSync } from "../../src/git/git.js";
+import { addDaySpend } from "../../src/cost/limits.js";
 import { addQueued, claimQueued, listQueued, markRunning, removeQueued } from "../../src/queue/store.js";
 import { workQueue } from "../../src/queue/worker.js";
 import { RunRefused } from "../../src/run/refused.js";
@@ -66,6 +67,41 @@ describe("queue worker", () => {
     await expect(workQueue(root, { log, agents: agents() })).rejects.toThrow("roles.planner uses a login; unattended.require_api_key is on");
     expect((await listQueued(root)).map((i) => i.state)).toEqual(["waiting"]);
     expect(await runIds()).toHaveLength(1);
+  });
+
+  it("worker: at the day cap nothing starts and every item stays waiting", async () => {
+    await writeConfig(root, "limits: { day_usd: 1 }");
+    await addDaySpend(join(root, ".pairloop"), 1.25);
+    for (const p of ["one", "two", "three"]) await addQueued(root, p);
+    let called = 0;
+    const code = await workQueue(root, { log, agents: agents(() => void called++) });
+    expect(code).toBe(3);
+    expect(called).toBe(0);
+    expect(logs).toContain("queue: stopped: today's spend cap is reached ($1.25 of the $1.00 day cap); raise limits.day_usd or run the queue tomorrow");
+    expect(logs.filter((l) => l.startsWith("queue: stopped:"))).toHaveLength(1);
+    expect((await listQueued(root)).map((i) => [i.prompt, i.state])).toEqual([["one", "waiting"], ["two", "waiting"], ["three", "waiting"]]);
+    expect(await runIds()).toEqual([]);
+    expect(logs.join("\n")).toContain("Queue stopped before any run began; 3 items still waiting.");
+  });
+
+  it("worker: a run that reaches the day cap stops the queue there, and the items after it stay waiting", async () => {
+    process.env.PAIRLOOP_QUEUE_CAP_KEY = "sk-test";
+    try {
+      await writeConfig(root, "limits: { day_usd: 1 }\nparallel: { max: 1 }");
+      const cfg = join(root, ".pairloop", "config.yaml");
+      await writeFile(cfg, (await readFile(cfg, "utf8")).replace("planner: { agent: claude-code }", "planner: { agent: claude-code, auth: api_key, api_key_env: PAIRLOOP_QUEUE_CAP_KEY }"));
+      for (const p of ["one", "two", "three"]) await addQueued(root, p);
+      const a = agents();
+      const planner = a.planner!;
+      // each plan costs $1.10 in cash, so the first run passes the cap and stops before its build
+      a.planner = { name: "fake", run: async (t) => ({ ...(await planner.run(t)), costUsd: 1.1 }) };
+      expect(await workQueue(root, { log, agents: a })).toBe(3);
+      expect(await states()).toEqual(["stopped"]);
+      expect(logs.some((l) => l.startsWith("queue: stopped: today's spend cap is reached ($1.10 of the $1.00 day cap)"))).toBe(true);
+      expect((await listQueued(root)).map((i) => [i.prompt, i.state])).toEqual([["two", "waiting"], ["three", "waiting"]]);
+    } finally {
+      delete process.env.PAIRLOOP_QUEUE_CAP_KEY;
+    }
   });
 
   it("worker: an unset key variable stops the run before any agent runs", async () => {

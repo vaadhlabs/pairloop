@@ -294,7 +294,7 @@ async function chooseProfile(dir: string, opts: InitOptions): Promise<Profile | 
   const file = join(personalConfigDir(), "profile.yaml");
   if (!(await exists(file))) return null;
   const profile = await loadProfile(file, fetchOpt);
-  console.log(`using your profile from ${file}`);
+  console.log(`using your profile from ${profile.source}`);
   return profile;
 }
 

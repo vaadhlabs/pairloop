@@ -31,6 +31,8 @@ const HelperConfig = z.object({
   auth: z.enum(["login", "api_key"]).default("login"),
   /** the price table overrides of the run's config (`prices`), as written there */
   prices: z.record(z.string(), z.object({ input: z.number(), cache_write: z.number(), cache_read: z.number(), output: z.number() })).default(() => ({})),
+  /** the folder whose spend/ day ledger the calls count against; left out by an older pairloop, then the run folder's state folder */
+  spend_dir: z.string().min(1).optional(),
   /** the loop step the calls are logged under */
   step: z.enum(["plan", "build", "fix", "escalate", "review"]).default("build"),
 });
@@ -88,6 +90,16 @@ export async function startHelperServer(opts: {
   const server = new McpServer({ name: `${NAME}-helper`, version: VERSION });
 
   async function log(started: Date, ok: boolean, note: string, cost: Cost = {}): Promise<void> {
+    // the call has happened: it counts toward the day's cap, and the next agent call's check sees it (it can't be stopped mid-call)
+    const state = cfg.spend_dir ?? stateDirOfRun(runDir);
+    let lost = "";
+    if (state && typeof cost.cash_usd === "number" && cost.cash_usd > 0) {
+      await addDaySpend(state, cost.cash_usd).catch((e: Error) => {
+        // stdout belongs to the protocol: the run's log and stderr are where this can be said
+        lost = `could not add this call to today's spend: ${e.message}`;
+        process.stderr.write(`${NAME}-helper: ${lost}\n`);
+      });
+    }
     await appendLog(runDir, {
       role: "helper",
       agent: cfg.model,
@@ -96,11 +108,8 @@ export async function startHelperServer(opts: {
       ended: new Date().toISOString(),
       exit: ok ? 0 : 1,
       ...cost,
-      note,
+      note: lost ? `${note}; ${lost}` : note,
     }).catch(() => {});
-    // the call has happened: it counts toward the day's cap, and the next agent call's check sees it (it can't be stopped mid-call)
-    const state = stateDirOfRun(runDir);
-    if (state && typeof cost.cash_usd === "number" && cost.cash_usd > 0) await addDaySpend(state, cost.cash_usd).catch(() => {});
   }
 
   /** Sends the model one request. The key is read from its variable on every call; answers and errors are scrubbed of it. */

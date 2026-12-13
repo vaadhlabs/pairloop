@@ -34,7 +34,7 @@ const fakeBin = async (name: string, authOut: string = name === "claude" ? SIGNE
   return f;
 };
 const cfg = (planner: Record<string, unknown>): Config =>
-  ({ roles: { planner, implementer: planner, reviewer: planner, escalation: "none" }, agents: {} }) as unknown as Config;
+  ({ roles: { planner, implementer: planner, reviewer: planner, escalation: "none" }, agents: {}, limits: {}, prices: {} }) as unknown as Config;
 
 describe("doctor", () => {
   it("doctor: missing bin reported and exit 1", async () => {
@@ -188,6 +188,15 @@ describe("doctor", () => {
     expect(roleNotes(agy({ agent: "agy", model: "m" }), "reviewer")).toEqual([
       "agy has no model option; the model setting is ignored",
     ]);
+  });
+
+  it("doctor: under a cap, warns about a cash role whose calls can't be priced", () => {
+    const capped = (planner: Record<string, unknown>) => ({ ...cfg(planner), limits: { day_usd: 10 } }) as Config;
+    expect(roleNotes(capped({ agent: "cursor-agent", auth: "api_key", api_key_env: "K", model: "mystery-model" }), "planner")).toContain(
+      "planner (mystery-model) can't be priced, so its calls don't count toward limits; add it under prices:",
+    );
+    expect(roleNotes(cfg({ agent: "cursor-agent", auth: "api_key", api_key_env: "K", model: "mystery-model" }), "planner").join("\n")).not.toContain("can't be priced");
+    expect(roleNotes(capped({ agent: "claude-code", auth: "api_key", api_key_env: "K" }), "planner").join("\n")).not.toContain("can't be priced");
   });
 
   it("doctor: warns when a login claude role would pick up ANTHROPIC_API_KEY", () => {
@@ -372,6 +381,7 @@ describe("doctor", () => {
         escalation: "none",
       },
       agents: {},
+      limits: {},
     } as unknown as Config;
     expect(roleNotes(c, "implementer")).toContain("cursor-agent can't use a helper yet; it will be ignored");
     const ok = { ...c, roles: { ...c.roles, implementer: { agent: "claude-code", helper: { endpoint: "http://127.0.0.1:1/v1", model: "q" } } } } as unknown as Config;
@@ -388,6 +398,7 @@ describe("doctor", () => {
           escalation: "none",
         },
         agents: {},
+        limits: {},
         review: { mode },
       }) as unknown as Config;
     expect(roleNotes(mk("single_call"), "reviewer").join("\n")).toMatch(/single_call.*helper is unused/);

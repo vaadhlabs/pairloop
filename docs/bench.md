@@ -107,6 +107,8 @@ List price is what the tokens would cost at the published rates. Cash is what yo
 
 Failed and errored runs count in the medians, with the rounds and seconds they used, so an arm that fails early pulls its medians down.
 
+A run is blocked when a spend cap stopped it, or a tool's usage limit paused it, before it finished. Its check isn't run, because the tree is half done for a reason that says nothing about the arm. A blocked run is left out of Passed, the pass rate, the medians, cost per success and Pairs, and its reason is under Errors as `blocked: …`. What it spent stays in the totals. When any run is blocked, By arm gets a Blocked column with the count per arm. All arms count against the project's day ledger (`limits.day_usd` in each arm's config), so once the day cap is reached the remaining runs are blocked at once and cost nothing.
+
 ### Pairs
 
 The first arm is the reference. For each other arm, Pairs lists the tasks it passed that the reference failed, and the tasks the reference passed that it failed:

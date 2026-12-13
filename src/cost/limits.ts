@@ -1,7 +1,8 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import type { AgentTask } from "../agents/types.js";
-import type { Config, RoleConfig } from "../config/schema.js";
+import { PRESETS } from "../agents/presets.js";
+import type { AgentResult, AgentTask } from "../agents/types.js";
+import { ROLES, type Config, type RoleConfig, type RoleName } from "../config/schema.js";
 import { appendLog, LockError, takeLock, type LogEntry } from "../run/store.js";
 import type { StepContext } from "../steps/plan.js";
 import { isLocalEndpoint } from "../util/local.js";
@@ -9,10 +10,14 @@ import { pricesFromConfig } from "./price.js";
 import { findPrice } from "./prices.js";
 import { money, readRunLog, summarizeCost } from "./summary.js";
 
-/** A call was about to start past a cap on cash. `cap` names the cap that is the tighter one. */
+/**
+ * A call was about to start past a cap on cash, or claude stopped one at the budget it was given. `cap` names the cap
+ * that is the tighter one. `next` is what the refused call could have cost at most, when that is why it was refused.
+ */
 export class SpendCapReached extends Error {
-  constructor(public cap: "run" | "day", public spent: number, public limit: number) {
-    super(`spend cap reached: ${money(spent)} of the ${money(limit)} ${cap} cap; raise limits.${cap}_usd to continue`);
+  constructor(public cap: "run" | "day", public spent: number, public limit: number, next?: number) {
+    const could = next === undefined ? "" : `, and the next call could cost up to ${money(next)}`;
+    super(`spend cap reached: ${money(spent)} of the ${money(limit)} ${cap} cap${could}; raise limits.${cap}_usd to continue`);
     this.name = "SpendCapReached";
   }
 }
@@ -24,9 +29,14 @@ const pad = (n: number) => String(n).padStart(2, "0");
 /** The local date as YYYY-MM-DD, the name of a day's ledger. */
 const dayName = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
-/** The folder that holds `spend/`, `runs/` and the locks: the workspace's state folder, else the project's `.pairloop`. */
-export function stateDirOf(ctx: Pick<StepContext, "root" | "project" | "workspace">): string {
-  return ctx.workspace?.stateDir ?? join(ctx.project ?? ctx.root, ".pairloop");
+type SpendCtx = Pick<StepContext, "root" | "project" | "workspace" | "spendDir">;
+
+/**
+ * The folder whose `spend/` holds the day ledger: the one the run was given (a bench run counts against its project's),
+ * else the workspace's state folder, else the project's `.pairloop`.
+ */
+export function spendDirOf(ctx: SpendCtx): string {
+  return ctx.spendDir ?? ctx.workspace?.stateDir ?? join(ctx.project ?? ctx.root, ".pairloop");
 }
 
 /** The state folder a run folder sits in (`<state>/runs/<id>`), or null for a folder that isn't a run's. */
@@ -93,8 +103,16 @@ async function room(config: Config, runDir: string, stateDir: string): Promise<R
 }
 
 /** Cash left before the run cap or the day cap, whichever is nearer; null when neither is set. */
-export async function remainingCash(ctx: Pick<StepContext, "config" | "runDir" | "root" | "project" | "workspace">): Promise<number | null> {
-  return (await room(ctx.config, ctx.runDir, stateDirOf(ctx)))?.remaining ?? null;
+export async function remainingCash(ctx: Pick<StepContext, "config" | "runDir"> & SpendCtx): Promise<number | null> {
+  return (await room(ctx.config, ctx.runDir, spendDirOf(ctx)))?.remaining ?? null;
+}
+
+/** Today's spend and the day cap when the day cap is set and reached; null otherwise. */
+export async function dayCapReached(config: Config, spendDir: string): Promise<{ spent: number; limit: number } | null> {
+  const limit = config.limits.day_usd;
+  if (limit === undefined) return null;
+  const spent = await readDay(spendDir, new Date());
+  return spent >= limit ? { spent, limit } : null;
 }
 
 /** Throws SpendCapReached when a run (given by its folders, as `resume` has them before it builds a context) is at a cap. */
@@ -119,21 +137,77 @@ function worstCase(config: Config, rc: Pick<RoleConfig, "endpoint" | "model">, m
  * an API key under a cap (claude passes it on as --max-budget-usd; other tools can't be stopped mid-call).
  */
 export async function beforeCall(
-  ctx: Pick<StepContext, "config" | "runDir" | "root" | "project" | "workspace">,
+  ctx: Pick<StepContext, "config" | "runDir"> & SpendCtx,
   rc: RoleConfig | undefined,
   prompt: string,
 ): Promise<Pick<AgentTask, "budgetUsd">> {
-  const r = await room(ctx.config, ctx.runDir, stateDirOf(ctx));
+  const r = await room(ctx.config, ctx.runDir, spendDirOf(ctx));
   if (!r) return {};
   if (r.remaining <= 0) throw new SpendCapReached(r.cap, r.spent, r.limit);
+  // the estimate counts the prompt and a full answer, not the files an edit-mode endpoint adds: it is a lower bound there
   const est = rc ? worstCase(ctx.config, rc, rc.model, prompt.length) : null;
-  if (est !== null && est > r.remaining) throw new SpendCapReached(r.cap, r.spent, r.limit);
+  if (est !== null && est > r.remaining) throw new SpendCapReached(r.cap, r.spent, r.limit, est);
   return rc?.auth === "api_key" ? { budgetUsd: r.remaining } : {};
 }
 
-/** Writes a call's log entry, then adds its cash to today's ledger. A ledger that can't be written is said, never fatal. */
-export async function logCall(ctx: Pick<StepContext, "root" | "project" | "workspace" | "runDir" | "log">, entry: LogEntry): Promise<void> {
+/**
+ * After a call: when claude stopped it at the --max-budget-usd figure it was given (its reply says
+ * `error_max_budget_usd`), the run stops at the cap like a refused call, with the cap's figures as they now stand
+ * (the call's cost is already logged). Null for any other result, or when no cap is set any more.
+ */
+export async function budgetStop(ctx: Pick<StepContext, "config" | "runDir"> & SpendCtx, res: Pick<AgentResult, "budgetStop">): Promise<SpendCapReached | null> {
+  if (!res.budgetStop) return null;
+  const r = await room(ctx.config, ctx.runDir, spendDirOf(ctx));
+  return r ? new SpendCapReached(r.cap, r.spent, r.limit) : null;
+}
+
+/** Is the role paid in cash: on an API key, or through an endpoint that isn't on this machine? */
+function paysCash(rc: Pick<RoleConfig, "auth" | "endpoint">): boolean {
+  return rc.auth === "api_key" || (!!rc.endpoint && !isLocalEndpoint(rc.endpoint));
+}
+
+/**
+ * Under a cap, the words for a cash role whose calls can't be priced (so they count $0 toward the caps), as doctor
+ * and a run's first such call say them; null when no cap is set, the role pays no cash, or its calls can be priced.
+ * claude reports what a call cost; any other tool or endpoint needs its model in the price table.
+ */
+export function unpricedNote(config: Config, role: RoleName): string | null {
+  const { run_usd, day_usd } = config.limits;
+  if (run_usd === undefined && day_usd === undefined) return null;
+  const rc = config.roles[role];
+  if (rc === "none" || !paysCash(rc)) return null;
+  if (rc.agent && !config.agents[rc.agent] && PRESETS[rc.agent]?.parseCost) return null;
+  if (rc.model && findPrice(rc.model, pricesFromConfig(config.prices))) return null;
+  return unpricedLine(role, rc.model, rc.agent);
+}
+
+const unpricedLine = (role: string, model: string | undefined, agent: string | undefined): string =>
+  model
+    ? `${role} (${model}) can't be priced, so its calls don't count toward limits; add it under prices:`
+    : `${role} (${agent ?? "endpoint"}) can't be priced, so its calls don't count toward limits; set its model and add that under prices:`;
+
+/** Runs (by run folder) and roles already told that a call couldn't be priced. */
+const toldUnpriced = new Map<string, Set<string>>();
+
+/**
+ * Writes a call's log entry, then adds its cash to today's ledger. A ledger that can't be written is said, never fatal.
+ * Under a cap, the first cash call of a role that comes back unpriced is said once per run: it counts $0 toward the caps.
+ */
+export async function logCall(ctx: Pick<StepContext, "config" | "runDir" | "log"> & SpendCtx, entry: LogEntry): Promise<void> {
   await appendLog(ctx.runDir, entry);
+  if (entry.priced === "unpriced") warnUnpriced(ctx, entry);
   if (typeof entry.cash_usd !== "number" || !(entry.cash_usd > 0)) return;
-  await addDaySpend(stateDirOf(ctx), entry.cash_usd).catch((e: Error) => ctx.log(`could not add this call to today's spend: ${e.message}`));
+  await addDaySpend(spendDirOf(ctx), entry.cash_usd).catch((e: Error) => ctx.log(`could not add this call to today's spend: ${e.message}`));
+}
+
+function warnUnpriced(ctx: Pick<StepContext, "config" | "runDir" | "log">, entry: LogEntry): void {
+  const { run_usd, day_usd } = ctx.config.limits;
+  if (run_usd === undefined && day_usd === undefined) return;
+  const rc = (ROLES as readonly string[]).includes(entry.role) ? ctx.config.roles[entry.role as RoleName] : "none";
+  if (rc === "none" || !paysCash(rc)) return;
+  const told = toldUnpriced.get(ctx.runDir) ?? new Set<string>();
+  toldUnpriced.set(ctx.runDir, told);
+  if (told.has(entry.role)) return;
+  told.add(entry.role);
+  ctx.log(`warning: ${unpricedLine(entry.role, entry.model ?? rc.model, rc.agent)}`);
 }
