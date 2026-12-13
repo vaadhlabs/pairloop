@@ -165,6 +165,7 @@ describe("finishResult", () => {
     expect(raw).toMatchObject({ exitCode: null, missing: "pairloop-no-such-tool", stderr: "pairloop-no-such-tool: not found" });
     const r = await finishResult({ role: "implementer", mode: "edit", cwd: tmpdir(), runDir: tmpdir(), promptFile: "p", systemText: "", timeoutMs: 5000 } as AgentTask, raw);
     expect(r.error).toBe("pairloop-no-such-tool was not found; is it installed and on PATH?");
+    expect(r.setup).toBe(true);
   });
 
   it("reports timeout, exit code and abort", async () => {

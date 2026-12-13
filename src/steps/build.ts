@@ -149,22 +149,35 @@ async function latestRound(runDir: string): Promise<string | undefined> {
 }
 
 /**
- * The escalation step. `handedOver` is why the implementer's last step came here instead of finishing (its edits
- * couldn't be applied); the prompt and the log entry say so.
+ * What the escalation agent is told about who came before it. The first entry may be told why the implementer's last
+ * step came here instead of finishing (`handedOver`: its edits couldn't be applied). A later entry is told which
+ * escalation agent tried before it and, when that one failed, why; it is never told about the implementer's edits.
  */
-export async function runEscalation(ctx: StepContext, plan: Plan, review: Review | null, diff: string, handedOver?: string): Promise<AgentResult> {
+export type EscalationContext = { handedOver?: string } | { before: string; failed?: string };
+
+/** The escalation step; the prompt and the log entry say what `earlier` holds. */
+export async function runEscalation(ctx: StepContext, plan: Plan, review: Review | null, diff: string, earlier: EscalationContext = {}): Promise<AgentResult> {
   const agent = ctx.agents.escalation;
   if (!agent) {
     return { ok: false, exitCode: null, timedOut: false, stdout: "", stderr: "", durationMs: 0, error: "no escalation agent" };
   }
   // the notes are the person's, never an implementer's; renderRound puts them last
   const round = review ? ((await latestRound(ctx.runDir)) ?? renderRound(review, 1)).split(`\n\n${NOTES_HEADING}\n`)[0]! : "There is no review yet.";
+  const handedOver = "handedOver" in earlier ? earlier.handedOver : undefined;
+  const before = "before" in earlier ? earlier : undefined;
   const prompt = [
     "You are the escalation agent. The implementer could not finish this task.",
     `## User prompt\n\n${ctx.status.prompt}`,
     `## Plan\n\n${plan.raw}`,
     `## Latest review\n\n${round.trimEnd()}`,
     ...(handedOver ? [`## Why the implementer stopped\n\nIts edits couldn't be applied, so nothing it wrote in its last step was kept:\n\n${handedOver.trim()}`] : []),
+    ...(before
+      ? [
+          before.failed
+            ? `## Who tried before you\n\nEscalation agent ${before.before} tried before you and failed, so what it wrote was set aside and the tree is as it was before it ran:\n\n${before.failed.trim()}`
+            : `## Who tried before you\n\nEscalation agent ${before.before} tried before you; the review above is of its change.`,
+        ]
+      : []),
     `## Diff so far\n\n\`\`\`diff\n${capDiff(diff)}\n\`\`\``,
     "Finish the task; the implementer could not.",
     NO_GIT,
@@ -178,7 +191,7 @@ export async function runEscalation(ctx: StepContext, plan: Plan, review: Review
     n,
     promptFile: join(ctx.runDir, n === 1 ? "escalate-prompt.md" : `escalate-${n}-prompt.md`),
     prompt,
-    ...(handedOver ? { note: "the implementer's edits couldn't be applied" } : {}),
+    ...(handedOver ? { note: "the implementer's edits couldn't be applied" } : before?.failed ? { note: `escalation agent ${before.before} failed before this one` } : {}),
     allowedPaths: [...new Set([...plan.files, ...(review?.findings ?? []).map((f) => findingPath(f.where)).filter((p): p is string => !!p)])],
   });
 }

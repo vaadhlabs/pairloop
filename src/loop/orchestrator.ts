@@ -653,18 +653,54 @@ async function fixStep(run: Run): Promise<Step> {
 
 async function escalateStep(run: Run): Promise<Step> {
   const { status } = run;
-  // the entry the run is on: the first, until a final review moves the run up the list
+  // the entry the run is on: the first, until a final review or a failed entry moves the run up the list
   const index = (status.escalation_index ??= 0);
   run.agents.escalation = run.escalationAgent(index);
   const review = status.last_review_round ? await readReview(run.dir, status.last_review_round) : null;
   const diff = await diffAt(run, "start");
   run.log(`[escalate] ${agentName(run, "escalation")}`);
-  const res = await runEscalation(run.ctx, await loadPlan(run.dir), review, diff, status.handed_over);
+  // only the first entry hears about the implementer; a later one hears about the entry before it
+  const earlier = index === 0 ? (status.handed_over ? { handedOver: status.handed_over } : {}) : { before: entryName(run, index - 1), ...(status.escalation_failed ? { failed: status.escalation_failed } : {}) };
+  const res = await runEscalation(run.ctx, await loadPlan(run.dir), review, diff, earlier);
   await warnStrays(run);
+  if (await moveOn(run, index, res)) return "escalate";
   await checkAgent(run, "escalation", res);
+  delete status.handed_over;
+  delete status.escalation_failed;
   await newRound(run, escalationLabel(index));
   current(run).agent = agentName(run, "escalation");
   return "test";
+}
+
+/**
+ * An escalation entry whose agent failed hands the step to the next entry, when the list has one: a ladder is there to
+ * try another agent. What the failed one left in the tree is kept as a snapshot and set aside, so the next entry starts
+ * from the tree the failed one was given, with the same review. A usage limit (the run pauses), a spend cap (thrown
+ * before this), an abort, a moved HEAD and a setup mistake (an unset key, a missing program) still end the run here.
+ */
+async function moveOn(run: Run, index: number, res: AgentResult): Promise<boolean> {
+  if (res.ok || res.limit || res.setup || index + 1 >= run.config.escalations.length) return false;
+  if (run.signal?.aborted) throw new Aborted();
+  await assertMembersUnmoved(run.members, heads(run), "escalation", treeOpts(run));
+  const { status } = run;
+  const from = status.label ?? "start";
+  const kept = await keepTree(run, `${escalationLabel(index)}-failed`);
+  if (kept !== from) await restoreMembers(run.members, refs(run, from));
+  const cause = failureCause(res);
+  const next = run.escalationAgent(index + 1);
+  run.log(`[escalate] ${agentName(run, "escalation")} failed: ${cause.split("\n")[0]}; trying the next escalation agent: ${next?.name ?? "none"}`);
+  if (kept !== from) run.log(`[escalate] what it left is kept: ${NAME} restore ${status.id} ${kept}${workspaceArg(status.workspace)}`);
+  delete status.handed_over;
+  status.escalation_failed = cause;
+  status.escalation_index = index + 1;
+  run.agents.escalation = next;
+  return true;
+}
+
+/** An escalation entry as the next entry's prompt names it: its model for a direct endpoint call, else its tool. */
+function entryName(run: Run, index: number): string {
+  const a = run.escalationAgent(index);
+  return a?.label ?? a?.name ?? "none";
 }
 
 async function testStep(run: Run): Promise<Step> {
@@ -762,8 +798,9 @@ async function decide(run: Run, review: Review): Promise<Step> {
       // verification can leave nothing to fix even when the reviewer asked for a fix
       if (!hasMustFix(review)) return "done";
       let signals = await stuck(run, review);
-      // with nobody to escalate to, the same tests failing is only said; the fix rounds carry on as before
-      if (!run.agents.escalation && signals.includes(SAME_TESTS_FAILING)) {
+      // with nobody to escalate to, or with loop.stuck_on_same_failures off, the same tests failing is only said; the
+      // fix rounds carry on as before
+      if ((!run.agents.escalation || !run.config.loop.stuck_on_same_failures) && signals.includes(SAME_TESTS_FAILING)) {
         run.log(`[test] the same tests failed again: ${failingNames(current(run).tests ?? {}).join(", ")}`);
         signals = signals.filter((s) => s !== SAME_TESTS_FAILING);
       }

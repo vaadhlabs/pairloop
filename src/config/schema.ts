@@ -9,7 +9,7 @@ export const ROLES: readonly RoleName[] = Object.freeze(["planner", "implementer
 const freeze = <T extends object>(o: T): Readonly<T> => Object.freeze(o);
 
 export const DEFAULTS = freeze({
-  loop: freeze({ max_fix_rounds: 2, difficulty_gate: true, max_must_fix: 5, verify_findings: true }),
+  loop: freeze({ max_fix_rounds: 2, difficulty_gate: true, max_must_fix: 5, verify_findings: true, stuck_on_same_failures: true }),
   tests: freeze({ command: null as string | null, timeout_s: 900, baseline: true }),
   verify: freeze({ allow: freeze(["npm test", "npx vitest", "pytest", "go test", "cargo test"]) }),
   git: freeze({ require_clean: true }),
@@ -95,7 +95,9 @@ const configSchema = z
       implementer: roleSchema,
       reviewer: roleSchema,
       // one role, or a ladder of up to four tried in order, each when the one before it still didn't settle the run
-      escalation: z.union([z.literal("none"), roleSchema, z.array(roleSchema).min(1).max(MAX_ESCALATIONS)]).default("none"),
+      escalation: z
+        .union([z.literal("none"), roleSchema, z.array(roleSchema).min(1, "an escalation list needs at least one entry").max(MAX_ESCALATIONS, `at most ${MAX_ESCALATIONS} escalation entries`)])
+        .default("none"),
     }),
     loop: z
       .object({
@@ -103,6 +105,8 @@ const configSchema = z
         difficulty_gate: z.boolean().default(DEFAULTS.loop.difficulty_gate),
         max_must_fix: z.number().int().min(1).default(DEFAULTS.loop.max_must_fix),
         verify_findings: z.boolean().default(DEFAULTS.loop.verify_findings),
+        // a fix round leaving the same tests failing goes to escalation early; false keeps using the fix rounds
+        stuck_on_same_failures: z.boolean().default(DEFAULTS.loop.stuck_on_same_failures),
       })
       .default(() => ({ ...DEFAULTS.loop })),
     tests: z
@@ -220,4 +224,36 @@ export function roleEntries(config: Config, only: readonly RoleName[] = ROLES): 
     const rc = roleConfig(c, role);
     return rc === "none" ? [] : [{ role, label, rc }];
   });
+}
+
+/**
+ * A config's problems as every message prints them: one per issue, with escalation entries named the way doctor and the
+ * log name them (`roles.escalation[1]`, counted from 1). A value that fits none of a union's shapes is reported as the
+ * one shape it was written in: a list's problems, not zod's "Invalid input".
+ */
+export function configIssues(error: z.ZodError): Array<{ path: string; message: string }> {
+  return flatIssues(error.issues, []).map((i) => ({ path: issuePath(i.path), message: i.message }));
+}
+
+type Issue = { code: string; path: PropertyKey[]; message: string; errors?: Issue[][] };
+
+function flatIssues(issues: readonly Issue[], prefix: PropertyKey[]): Array<{ path: PropertyKey[]; message: string }> {
+  return issues.flatMap((i) => {
+    const path = [...prefix, ...i.path];
+    if (i.code === "invalid_union" && i.errors) {
+      // the shapes the value wasn't written in fail at their root on its type; the one left is the one meant
+      const meant = i.errors.filter((b) => !b.some((x) => x.path.length === 0 && (x.code === "invalid_type" || x.code === "invalid_value")));
+      if (meant.length === 1) return flatIssues(meant[0]!, path);
+    }
+    return [{ path, message: i.message }];
+  });
+}
+
+function issuePath(path: readonly PropertyKey[]): string {
+  let out = "";
+  path.forEach((seg, n) => {
+    const entry = typeof seg === "number" && n === 2 && path[0] === "roles" && path[1] === "escalation";
+    out += entry ? `[${seg + 1}]` : `${out ? "." : ""}${String(seg)}`;
+  });
+  return out;
 }

@@ -134,7 +134,9 @@ Some hosted providers differ from the plain OpenAI-style API, and pairloop picks
 
 When a stream reports usage more than once, the last report wins, and a later chunk with no usage keeps the one before it. A token count a provider never reports stays unknown rather than becoming zero.
 
-A 429 that carries a `Retry-After` header (in seconds or as an HTTP date) is waited out and asked once more, as long as the wait fits in the time the call has left under the role's timeout. The wait and every retry share that one timeout. A 429 with no usable `Retry-After`, a wait that doesn't fit, or a second 429 ends the call with `<host> refused the request (429): <the provider's message>`.
+A 429 that carries a `Retry-After` header (in seconds or as an HTTP date) is waited out and asked once more, as long as the wait fits in the time the call has left under the role's timeout. The wait and every retry share that one timeout. A 429 with no usable `Retry-After`, or a second 429 that asks for a wait that fits, ends the call with `<host> refused the request (429): <the provider's message>`.
+
+When the wait a 429 asks for is as long as the time the call has left, or longer (a free tier's daily cap, say), pairloop treats it as a usage limit rather than a failure. The run ends `paused`, the reset time is now plus the `Retry-After`, and `pairloop resume` and the queue's wait work as they do for a claude-code or cursor-agent limit. The paused line names the agent as `endpoint`.
 
 Known differences not handled:
 

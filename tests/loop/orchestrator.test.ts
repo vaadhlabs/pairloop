@@ -522,7 +522,9 @@ describe("loop", () => {
       });
       expect(asked()).toBe(2); // the answer and its one retry
       expect(r.exitCode).toBe(0);
-      expect(r.status).toMatchObject({ state: "accepted", round: 1, verdicts: ["accept"], handed_over: "no FILE or EDIT blocks in the reply" });
+      expect(r.status).toMatchObject({ state: "accepted", round: 1, verdicts: ["accept"] });
+      // the note went to the escalation prompt and goes once that entry has made its round
+      expect(r.status.handed_over).toBeUndefined();
       expect(r.status.rounds?.map((x) => x.label)).toEqual(["escalate"]);
       expect(logs).toContain("[build] the implementer's edits couldn't be applied; handing this to fake");
       const es = await entries(r.runId);

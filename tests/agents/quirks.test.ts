@@ -5,7 +5,7 @@ import { retryAfter } from "../../src/agents/endpoint.js";
 describe("quirksFor", () => {
   it("an unknown host, a local one and a non-URL get the defaults", () => {
     for (const e of ["https://api.example.com/v1", "http://127.0.0.1:1234/v1", "not a url"]) {
-      expect(quirksFor(e)).toEqual({ reasoningFields: ["reasoning_content", "reasoning"], usageInFinalChunkOnly: false });
+      expect(quirksFor(e)).toEqual({ reasoningFields: ["reasoning_content", "reasoning"] });
     }
   });
 

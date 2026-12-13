@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { configSchema } from "../../src/config/schema.js";
+import { configIssues, configSchema } from "../../src/config/schema.js";
 
 const roles = {
   planner: { agent: "claude-code" },
@@ -79,16 +79,36 @@ describe("schema: escalation list", () => {
     expect(withEscalation(Array(4).fill({ agent: "codex" })).success).toBe(true);
   });
 
-  it("a list of five entries is refused, and so is an empty one", () => {
-    expect(withEscalation(Array(5).fill({ agent: "codex" })).success).toBe(false);
-    expect(withEscalation([]).success).toBe(false);
+  it("a list of five entries is refused, and so is an empty one, each in plain words", () => {
+    const five = withEscalation(Array(5).fill({ agent: "codex" }));
+    expect(five.success).toBe(false);
+    expect(configIssues(five.error!)).toEqual([{ path: "roles.escalation", message: "at most 4 escalation entries" }]);
+    const empty = withEscalation([]);
+    expect(empty.success).toBe(false);
+    expect(configIssues(empty.error!)).toEqual([{ path: "roles.escalation", message: "an escalation list needs at least one entry" }]);
+  });
+
+  it("a mistake inside an entry is named by the entry's place, counted from 1", () => {
+    const r = withEscalation([{ agent: "codex" }, { agent: "codex", timeout_s: "soon" }]);
+    expect(configIssues(r.error!)).toEqual([{ path: "roles.escalation[2].timeout_s", message: expect.stringMatching(/expected number/) }]);
+    // a single role keeps its plain path
+    expect(configIssues(withEscalation({ agent: "codex", timeout_s: "soon" }).error!)[0]!.path).toBe("roles.escalation.timeout_s");
   });
 
   it("each entry gets the checks a single escalation gets", () => {
     const r = withEscalation([{ agent: "codex" }, { agent: "claude-code", session: "chain" }, { agent: "codex", auth: "api_key", api_key_env: "K" }, { agent: "nope" }]);
-    const issues = r.error!.issues.map((i) => [i.path.join("."), i.message]);
-    expect(issues).toContainEqual(["roles.escalation.1.session", "escalation always starts a new session; remove session: chain"]);
-    expect(issues).toContainEqual(["roles.escalation.2.auth", "auth api_key works with claude-code, cursor-agent and endpoints"]);
-    expect(issues.find(([p]) => p === "roles.escalation.3.agent")?.[1]).toMatch(/unknown agent "nope"/);
+    const issues = configIssues(r.error!).map((i) => [i.path, i.message]);
+    expect(issues).toContainEqual(["roles.escalation[2].session", "escalation always starts a new session; remove session: chain"]);
+    expect(issues).toContainEqual(["roles.escalation[3].auth", "auth api_key works with claude-code, cursor-agent and endpoints"]);
+    expect(issues.find(([p]) => p === "roles.escalation[4].agent")?.[1]).toMatch(/unknown agent "nope"/);
+  });
+});
+
+describe("schema: loop.stuck_on_same_failures", () => {
+  it("defaults to true and takes false", () => {
+    expect(configSchema.parse({ version: 1, roles }).loop.stuck_on_same_failures).toBe(true);
+    expect(configSchema.parse({ version: 1, roles, loop: { max_fix_rounds: 2 } }).loop.stuck_on_same_failures).toBe(true);
+    expect(configSchema.parse({ version: 1, roles, loop: { stuck_on_same_failures: false } }).loop.stuck_on_same_failures).toBe(false);
+    expect(configSchema.safeParse({ version: 1, roles, loop: { stuck_on_same_failures: "no" } }).success).toBe(false);
   });
 });

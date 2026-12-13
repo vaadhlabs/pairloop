@@ -218,7 +218,10 @@ export function authHeaders(api: "openai" | "anthropic" | undefined, key: string
 
 export type ChatResult =
   | { ok: true; text: string; truncated?: true; usage?: Usage }
-  | { ok: false; error: string; stderr?: string; timedOut?: boolean; usage?: Usage };
+  | { ok: false; error: string; stderr?: string; timedOut?: boolean; usage?: Usage; limit?: { message: string; resetsAt: string } };
+
+/** The time a call reads and the wait it makes for a 429; tests pass their own so no test waits on a real clock. */
+export type Clock = { now: () => number; sleep: (ms: number, signal: AbortSignal) => Promise<void> };
 
 /** The first non-empty line of a text, capped, for a one-line error. */
 function firstLine(text: string, cap = 300): string {
@@ -415,7 +418,7 @@ export function retryAfter(value: string | string[] | undefined, now = Date.now(
 }
 
 /** Waits `ms`, ending early (by throwing the signal's reason) if the signal aborts. */
-function pause(ms: number, signal: AbortSignal): Promise<void> {
+export function pause(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(signal.reason);
     const t = setTimeout(() => {
@@ -471,7 +474,7 @@ export async function chat(
   model: string,
   system: string | undefined,
   user: string,
-  opts: { timeoutMs: number; signal?: AbortSignal; onTokens?: (tokens: number, approx: boolean) => void; maxTokens?: number; quirks?: Quirks },
+  opts: { timeoutMs: number; signal?: AbortSignal; onTokens?: (tokens: number, approx: boolean) => void; maxTokens?: number; quirks?: Quirks; clock?: Clock },
 ): Promise<ChatResult> {
   // user:pass@host sends Basic auth; the userinfo is cut from the URL so it is never fetched, logged or echoed
   const { clean, basic, secrets, fragments, names } = splitUserinfo(rc.endpoint);
@@ -490,18 +493,20 @@ export async function chat(
   const timeout = AbortSignal.timeout(opts.timeoutMs);
   const signal = opts.signal ? AbortSignal.any([timeout, opts.signal]) : timeout;
   let answered = false;
-  const started = Date.now();
+  const clock = opts.clock ?? { now: Date.now, sleep: pause };
+  const started = clock.now();
+  const left = () => opts.timeoutMs - (clock.now() - started);
   let waited = false;
   // every request of this call goes through here: a 429 that says when to come back, and fits in the time the call
   // has left, is waited out and asked once more (once per call, whatever else was retried); it shares the call's one timeout
   const send = async (b: object): Promise<IncomingMessage> => {
     const res = await post(url, headers, JSON.stringify(b), signal);
     if (res.statusCode !== 429 || waited) return res;
+    const wait = retryAfter(res.headers["retry-after"], clock.now());
+    if (wait === null || wait >= left()) return res;
     waited = true;
-    const wait = retryAfter(res.headers["retry-after"]);
-    if (wait === null || wait >= opts.timeoutMs - (Date.now() - started)) return res;
     await readAll(res);
-    await pause(wait, signal);
+    await clock.sleep(wait, signal);
     return post(url, headers, JSON.stringify(b), signal);
   };
   try {
@@ -530,7 +535,15 @@ export async function chat(
     }
     if (status === 429) {
       const shown = hide(errorBody ?? (await readAll(res)));
-      return { ok: false, error: `${new URL(base).host} refused the request (429): ${providerMessage(shown)}`, stderr: shown };
+      const refused = `${new URL(base).host} refused the request (429): ${providerMessage(shown)}`;
+      // a wait longer than the call has left is a limit, not a failure: the run pauses until then, as for a tool's usage limit
+      const wait = retryAfter(res.headers["retry-after"], clock.now());
+      if (wait !== null && wait >= left()) {
+        const resetsAt = new Date(clock.now() + wait).toISOString();
+        const message = `${refused} (it asks to wait ${seconds(wait)} s, longer than the call has left)`;
+        return { ok: false, error: message, stderr: shown, limit: { message, resetsAt } };
+      }
+      return { ok: false, error: refused, stderr: shown };
     }
     if (status < 200 || status >= 300) {
       // an error body can echo the key back; it never leaves here
@@ -601,7 +614,7 @@ export class EndpointAgent implements Agent {
     let key = "";
     if (rc.api_key_env) {
       key = process.env[rc.api_key_env] ?? "";
-      if (!key) return fail(`environment variable ${rc.api_key_env} is not set`);
+      if (!key) return fail(`environment variable ${rc.api_key_env} is not set`, { setup: true });
     }
 
     let prompt = await readFile(task.promptFile, "utf8");
@@ -622,7 +635,7 @@ export class EndpointAgent implements Agent {
     const onTokens = task.onTokens ? (n: number, approx: boolean) => task.onTokens!(before + (last = n), approx) : undefined;
     const tokenOpt = onTokens ? { onTokens } : {};
     const sent = await chat(rc, key, task.model ?? rc.model, task.systemText, prompt, { timeoutMs: task.timeoutMs, signal: task.signal, ...tokenOpt });
-    if (!sent.ok) return fail(sent.error, { ...(sent.stderr ? { stderr: sent.stderr } : {}), ...(sent.timedOut ? { timedOut: true } : {}) });
+    if (!sent.ok) return fail(sent.error, { ...(sent.stderr ? { stderr: sent.stderr } : {}), ...(sent.timedOut ? { timedOut: true } : {}), ...(sent.limit ? { limit: sent.limit } : {}) });
     const text = sent.text;
     const model = task.model ?? rc.model;
     let usage = sent.usage;
@@ -674,7 +687,7 @@ export class EndpointAgent implements Agent {
       }
       if (!again.ok) {
         if (again.timedOut) return fail(`timed out after ${seconds(task.timeoutMs)} s`, { stdout: log, timedOut: true });
-        return fail(again.error, { stdout: log, ...(again.stderr ? { stderr: again.stderr } : {}) });
+        return fail(again.error, { stdout: log, ...(again.stderr ? { stderr: again.stderr } : {}), ...(again.limit ? { limit: again.limit } : {}) });
       }
       if (again.truncated) return fail("the model stopped at its output limit before finishing", { stdout: log });
       const firstTry = applied;

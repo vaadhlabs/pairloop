@@ -59,6 +59,11 @@ export type Status = {
    * first escalates; each final review that doesn't settle the run moves it to the next entry, when there is one.
    */
   escalation_index?: number;
+  /**
+   * Why the escalation entry before the current one failed, when the run moved past it to this one. The escalation
+   * prompt says so; it goes once the current entry has made its round.
+   */
+  escalation_failed?: string;
   /** What the reviews left for the person rather than the implementer, by title; printed at the end of the run. */
   notes?: Array<{ title: string; detail: string }>;
   /** A new run that hasn't checked its tests on the unchanged tree yet; its next step does that first. */

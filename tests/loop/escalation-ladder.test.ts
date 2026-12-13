@@ -31,7 +31,7 @@ let root: string;
 let logs: string[];
 const git = async (...args: string[]) => (await execa("git", args, { cwd: root })).stdout.trim();
 
-async function config(escalation: string): Promise<void> {
+async function config(escalation: string, extra: string[] = []): Promise<void> {
   await mkdir(join(root, ".pairloop"), { recursive: true });
   await writeFile(
     join(root, ".pairloop", "config.yaml"),
@@ -44,6 +44,7 @@ async function config(escalation: string): Promise<void> {
       `  escalation: ${escalation}`,
       "tests: { command: \"node check.mjs\", timeout_s: 30, baseline: false }",
       'verify: { allow: ["node check.mjs"] }',
+      ...extra,
       "",
     ].join("\n"),
   );
@@ -138,6 +139,78 @@ describe("escalation ladder", () => {
   });
 });
 
+describe("escalation ladder: a failed entry", () => {
+  const runDir = (id: string) => join(root, ".pairloop", "runs", id);
+
+  it("an editor entry whose answer has no usable edits hands over to the second entry", async () => {
+    await config("[{ endpoint: \"http://127.0.0.1:9/v1\", model: big-editor }, { agent: codex }]");
+    const first = named("endpoint", [{ exitCode: 1, unusable: true, stderr: "no FILE or EDIT blocks in the reply" }]);
+    const second = named("codex", [score(3, 0)]);
+    const r = await runLoop(root, "make the tests pass", opts([review("accept")], [first, second]));
+    expect(first.calls).toBe(1);
+    expect(second.calls).toBe(1);
+    expect(r.exitCode).toBe(0);
+    expect(r.status).toMatchObject({ state: "accepted", escalation_index: 1 });
+    expect(r.status.escalation_failed).toBeUndefined();
+    expect(r.status.rounds?.map((x) => x.label)).toEqual(["escalate-2"]);
+    expect(logs).toContain("[escalate] endpoint failed: exited with code 1; trying the next escalation agent: codex");
+    const prompt = await readFile(join(runDir(r.runId), "escalate-2-prompt.md"), "utf8");
+    expect(prompt).toContain("Escalation agent endpoint tried before you and failed");
+    expect(prompt).toContain("no FILE or EDIT blocks in the reply");
+    const es = (await entries(r.runId)).filter((e) => e.role === "escalation");
+    expect(es.map((e) => [e.agent, e.note])).toEqual([["endpoint", undefined], ["codex", "escalation agent endpoint failed before this one"]]);
+  });
+
+  it("what a failed entry left is kept as a snapshot and set aside before the next entry runs", async () => {
+    await config("[{ agent: claude-code }, { agent: codex }]");
+    const first = named("claude-code", [{ write: { "half.txt": "half done\n" }, exitCode: 1, stderr: "timed out" }]);
+    const r = await runLoop(root, "make the tests pass", opts([review("accept")], [first, named("codex", [score(3, 0)])]));
+    expect(r.status.state).toBe("accepted");
+    expect(Object.keys(r.status.snapshots)).toContain("escalate-failed");
+    expect(logs).toContain(`[escalate] what it left is kept: pairloop restore ${r.runId} escalate-failed`);
+    await expect(readFile(join(root, "half.txt"), "utf8")).rejects.toThrow();
+  });
+
+  it("a usage limit on the first entry pauses the run instead of moving on", async () => {
+    await config("[{ agent: claude-code }, { agent: codex }]");
+    const second = named("codex", [score(3, 0)]);
+    const limit = { message: "You've hit your usage limit", resetsAt: "2026-12-13T00:00:00.000Z" };
+    const r = await runLoop(root, "make the tests pass", opts([], [named("claude-code", [{ exitCode: 1, limit }]), second]));
+    expect(second.calls).toBe(0);
+    expect(r.exitCode).toBe(3);
+    expect(r.status).toMatchObject({ state: "paused", step: "escalate", paused: { role: "escalation", resetsAt: limit.resetsAt } });
+    expect(r.status.escalation_index ?? 0).toBe(0);
+    expect(logs.some((l) => l.includes("trying the next escalation agent"))).toBe(false);
+  });
+
+  it("a setup mistake (an unset key, a missing program) ends the run instead of moving on", async () => {
+    await config("[{ agent: claude-code }, { agent: codex }]");
+    const second = named("codex", [score(3, 0)]);
+    const r = await runLoop(root, "make the tests pass", opts([], [named("claude-code", [{ exitCode: 1, setup: true, stderr: "claude: not found" }]), second]));
+    expect(second.calls).toBe(0);
+    expect(r.status).toMatchObject({ state: "error", step: "escalate" });
+    expect(r.status.escalation_index ?? 0).toBe(0);
+  });
+
+  it("the implementer's hand-over note reaches only the first entry", async () => {
+    await config("[{ agent: claude-code }, { agent: codex }]");
+    const implementer = named("aider", [{ exitCode: 1, unusable: true, stderr: "the edits could not be applied" }]);
+    const r = await runLoop(root, "make the tests pass", {
+      agents: { planner: new FakeAgent([{ output: PLAN.replace("hard", "easy") }]), implementer, reviewer: new FakeAgent([review("fix", [must]), review("accept")]) },
+      escalations: [named("claude-code", [score(1, 1)]), named("codex", [score(3, 0)])],
+      log: (m) => logs.push(m),
+    });
+    expect(r.status).toMatchObject({ state: "accepted", escalation_index: 1 });
+    expect(r.status.handed_over).toBeUndefined();
+    expect(await readFile(join(runDir(r.runId), "escalate-prompt.md"), "utf8")).toContain("## Why the implementer stopped");
+    const second = await readFile(join(runDir(r.runId), "escalate-2-prompt.md"), "utf8");
+    expect(second).not.toContain("Why the implementer stopped");
+    expect(second).toContain("Escalation agent claude-code tried before you; the review above is of its change.");
+    const es = (await entries(r.runId)).filter((e) => e.role === "escalation");
+    expect(es.map((e) => e.note)).toEqual(["the implementer's edits couldn't be applied", undefined]);
+  });
+});
+
 describe("same tests failing", () => {
   // check.mjs that also prints a vitest-style FAIL line for each name in fail.txt
   const NAMED = `import { readFileSync } from "node:fs";
@@ -172,6 +245,22 @@ process.exit(f > 0 ? 1 : 0);
     expect(r.status).toMatchObject({ state: "accepted", escalation_index: 0 });
     const saved = JSON.parse(await readFile(join(root, ".pairloop", "runs", r.runId, "status.json"), "utf8")) as { rounds: Array<{ label: string; tests: { failing?: string[] } }> };
     expect(saved.rounds.slice(0, 2).map((x) => [x.label, x.tests.failing])).toEqual([["build", ["a > b"]], ["fix-1", ["a > b"]]]);
+  });
+
+  it("with loop.stuck_on_same_failures off, an escalation agent waits for the fix rounds as before", async () => {
+    await config("{ agent: codex }", ["loop: { stuck_on_same_failures: false }"]);
+    const implementer = named("codex", [failing("one.txt"), failing("two.txt"), { write: { "score.txt": "3 0\n", "fail.txt": "" } }]);
+    const escalation = named("aider", []);
+    const r = await runLoop(root, "make the tests pass", {
+      agents: { planner: new FakeAgent([{ output: PLAN.replace("hard", "easy") }]), implementer, reviewer: new FakeAgent([...reviews, review("accept")]) },
+      escalations: [escalation],
+      log: (m) => logs.push(m),
+    });
+    expect(logs).toContain("[test] the same tests failed again: a > b");
+    expect(logs).not.toContain("[escalate] stuck: same tests failing");
+    expect(implementer.calls).toBe(3);
+    expect(escalation.calls).toBe(0);
+    expect(r.status.state).toBe("accepted");
   });
 
   it("with escalation none, the same tests failing is logged and the fix rounds carry on", async () => {

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { ConfigError } from "../config/load.js";
-import { roleConfig, type Config, type RoleConfig, type RoleName } from "../config/schema.js";
+import { escalationList, roleConfig, type Config, type RoleConfig, type RoleName } from "../config/schema.js";
 import { FakeAgent, type FakeStep } from "./fake.js";
 import { CommandAgent, templateAgent } from "./command.js";
 import { EndpointAgent } from "./endpoint.js";
@@ -27,7 +27,8 @@ function scriptedAgent(key: string): Agent | null {
 export function resolveAgent(config: Config, role: RoleName, index = 0): Agent | null {
   const rc: RoleConfig | "none" = roleConfig(config, role, index);
   if (rc === "none") return null;
-  const where = index ? `roles.escalation[${index + 1}]` : `roles.${role}`;
+  // named as doctor names it: every entry of a list of several by its place, counted from 1
+  const where = role === "escalation" && escalationList(config.roles.escalation).length > 1 ? `roles.escalation[${index + 1}]` : `roles.${role}`;
   const scripted = scriptedAgent(index ? `escalation[${index + 1}]` : role);
   if (scripted) return scripted;
 

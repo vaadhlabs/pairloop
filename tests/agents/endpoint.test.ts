@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chat, EndpointAgent, outputLimit } from "../../src/agents/endpoint.js";
 import type { AgentTask } from "../../src/agents/types.js";
+import { agentFailure } from "../../src/steps/output.js";
 
 type Seen = { url: string; headers: IncomingMessage["headers"]; body: any };
 const servers: Server[] = [];
@@ -103,6 +104,7 @@ describe("endpoint agent", () => {
     const r3 = await new EndpointAgent({ endpoint: s.base, model: "m", api_key_env: "PAIRLOOP_TEST_KEY" }).run(await task());
     expect(r3.ok).toBe(false);
     expect(r3.error).toBe("environment variable PAIRLOOP_TEST_KEY is not set");
+    expect(r3.setup).toBe(true);
   });
 
   it("endpoint: edit mode writes nothing when a block is rejected, retries once with the reason, and applies the second answer", async () => {
@@ -1072,7 +1074,7 @@ describe("endpoint provider quirks", () => {
       res.writeHead(200, sse);
       res.end(`data: ${JSON.stringify({ choices: [{ delta: { reasoning: "hidden", content: "shown" } }] })}\n\ndata: [DONE]\n\n`);
     });
-    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { ...opts, quirks: { reasoningFields: ["reasoning_content"], usageInFinalChunkOnly: false } });
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { ...opts, quirks: { reasoningFields: ["reasoning_content"] } });
     expect(r.ok && r.text).toBe("shown");
   });
 
@@ -1120,21 +1122,32 @@ describe("endpoint provider quirks", () => {
     expect(r.ok && r.usage).toEqual({ input: 7, cacheWrite: null, cacheRead: null, output: 2 });
   });
 
+  /** A clock that moves only when the call waits or a test moves it, so no 429 test waits on real time. */
+  const START = Date.parse("2026-12-12T10:00:00.000Z");
+  function fakeClock() {
+    const c = { t: START, waits: [] as number[], now: () => c.t, sleep: async (ms: number) => void (c.waits.push(ms), (c.t += ms)) };
+    return c;
+  }
+  const busy = (retryAfter: string | null, text = "busy") => (_req: IncomingMessage, res: import("node:http").ServerResponse) => {
+    res.writeHead(429, retryAfter === null ? {} : { "retry-after": retryAfter });
+    res.end(text);
+  };
+
   it("a 429 with Retry-After waits and retries once", async () => {
     let n = 0;
     const s = await raw(async (_req, res) => {
       if (++n === 1) {
-        res.writeHead(429, { "content-type": "application/json", "retry-after": "1" });
+        res.writeHead(429, { "content-type": "application/json", "retry-after": "30" });
         return res.end(await fixture("rate-limit-429.json"));
       }
       res.writeHead(200, sse);
       res.end(`${oaChunk("fine")}data: [DONE]\n\n`);
     });
-    const t0 = Date.now();
-    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", opts);
+    const clock = fakeClock();
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 60_000, clock });
     expect(r.ok && r.text).toBe("fine");
     expect(s.bodies).toHaveLength(2);
-    expect(Date.now() - t0).toBeGreaterThanOrEqual(900);
+    expect(clock.waits).toEqual([30_000]);
   });
 
   it("a second 429 fails with the provider's message", async () => {
@@ -1142,43 +1155,89 @@ describe("endpoint provider quirks", () => {
       res.writeHead(429, { "content-type": "application/json", "retry-after": "0" });
       res.end(await fixture("rate-limit-429.json"));
     });
-    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", opts);
+    const clock = fakeClock();
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { ...opts, clock });
     expect(s.bodies).toHaveLength(2);
+    expect(clock.waits).toEqual([0]);
     expect(r).toMatchObject({ ok: false, error: `127.0.0.1:${new URL(s.base).port} refused the request (429): Rate limit exceeded: free-models-per-min. Try again shortly.` });
+    expect(!r.ok && r.limit).toBeUndefined();
   });
 
-  it("a 429 whose wait doesn't fit in the timeout fails without waiting", async () => {
-    const s = await raw((_req, res) => {
-      res.writeHead(429, { "retry-after": "120" });
-      res.end("slow down");
-    });
-    const t0 = Date.now();
-    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", opts);
+  it("a 429 whose wait is longer than the call has left is a limit until then, not a retry", async () => {
+    const s = await raw(busy("120", "slow down"));
+    const clock = fakeClock();
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 60_000, clock });
     expect(s.bodies).toHaveLength(1);
-    expect(r).toMatchObject({ ok: false });
-    expect(!r.ok && r.error).toContain("refused the request (429): slow down");
-    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(clock.waits).toEqual([]);
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.error).toContain("refused the request (429): slow down");
+    expect(r.error).toContain("it asks to wait 120 s, longer than the call has left");
+    expect(r.limit).toEqual({ message: r.error, resetsAt: "2026-12-12T10:02:00.000Z" });
+  });
+
+  it("a Retry-After as an HTTP date is read against the call's clock", async () => {
+    const s = await raw(busy(new Date(START + 90_000).toUTCString()));
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 60_000, clock: fakeClock() });
+    expect(s.bodies).toHaveLength(1);
+    expect(!r.ok && r.limit?.resetsAt).toBe("2026-12-12T10:01:30.000Z");
+  });
+
+  it("a wait exactly as long as the time left is not taken; one that fits with time to spare is", async () => {
+    const tight = await raw(busy("60"));
+    const none = await chat({ endpoint: tight.base }, "", "m", undefined, "hi", { timeoutMs: 60_000, clock: fakeClock() });
+    expect(tight.bodies).toHaveLength(1);
+    expect(!none.ok && none.limit?.resetsAt).toBe("2026-12-12T10:01:00.000Z");
+
+    let n = 0;
+    const roomy = await raw((_req, res) => {
+      if (++n === 1) return busy("60")(_req, res);
+      res.writeHead(200, sse);
+      res.end(`${oaChunk("fine")}data: [DONE]\n\n`);
+    });
+    const clock = fakeClock();
+    const one = await chat({ endpoint: roomy.base }, "", "m", undefined, "hi", { timeoutMs: 90_000, clock });
+    expect(roomy.bodies).toHaveLength(2);
+    expect(clock.waits).toEqual([60_000]);
+    expect(one.ok && one.text).toBe("fine");
+  });
+
+  it("a 429 after the wait whose next wait doesn't fit is a limit too", async () => {
+    const s = await raw(busy("40"));
+    const clock = fakeClock();
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 60_000, clock });
+    // one wait of 40 s, then 20 s left and another 40 s asked for
+    expect(s.bodies).toHaveLength(2);
+    expect(clock.waits).toEqual([40_000]);
+    expect(!r.ok && r.limit?.resetsAt).toBe("2026-12-12T10:01:20.000Z");
+  });
+
+  it("time a stream_options retry used counts against the 429 wait", async () => {
+    const clock = fakeClock();
+    let n = 0;
+    const s = await raw((_req, res) => {
+      if (++n === 1) {
+        // the first answer took 40 s of the call's 60
+        clock.t += 40_000;
+        res.writeHead(400);
+        return res.end("unknown field stream_options");
+      }
+      busy("30")(_req, res);
+    });
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 60_000, clock });
+    expect(s.bodies).toHaveLength(2);
+    expect(clock.waits).toEqual([]);
+    expect(!r.ok && r.limit?.resetsAt).toBe("2026-12-12T10:01:10.000Z");
   });
 
   it("a 429 without Retry-After fails at once", async () => {
-    const s = await raw((_req, res) => {
-      res.writeHead(429);
-      res.end("");
-    });
-    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", opts);
+    const s = await raw(busy(null, ""));
+    const clock = fakeClock();
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { ...opts, clock });
     expect(s.bodies).toHaveLength(1);
+    expect(clock.waits).toEqual([]);
     expect(!r.ok && r.error).toContain("refused the request (429): no message");
-  });
-
-  it("the wait counts against the call's timeout", async () => {
-    const s = await raw((_req, res) => {
-      res.writeHead(429, { "retry-after": "1" });
-      res.end("busy");
-    });
-    // the 1 s wait fits in the 1.2 s the call has, so there is one retry; it is refused again and the call ends
-    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 1200 });
-    expect(r.ok).toBe(false);
-    expect(s.bodies).toHaveLength(2);
+    expect(!r.ok && r.limit).toBeUndefined();
   });
 
   it("a 429 retry and a stream_options retry are separate", async () => {
@@ -1196,8 +1255,21 @@ describe("endpoint provider quirks", () => {
       res.writeHead(200, sse);
       res.end(`${oaChunk("ok")}data: [DONE]\n\n`);
     });
-    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", opts);
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { ...opts, clock: fakeClock() });
     expect(r.ok && r.text).toBe("ok");
     expect(s.bodies).toHaveLength(3);
+  });
+
+  it("the endpoint agent hands the limit on, so the run pauses until the time the provider gave", async () => {
+    const s = await raw(busy("3600", "daily cap reached"));
+    const before = Date.now();
+    const r = await new EndpointAgent({ endpoint: s.base, model: "m" }).run(await task({ timeoutMs: 10_000 }));
+    const after = Date.now();
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain("refused the request (429): daily cap reached");
+    const at = Date.parse(r.limit?.resetsAt ?? "");
+    expect(at).toBeGreaterThanOrEqual(before + 3_600_000);
+    expect(at).toBeLessThanOrEqual(after + 3_600_000);
+    expect(agentFailure("reviewer", r).limit).toMatchObject({ role: "reviewer", resetsAt: r.limit!.resetsAt });
   });
 });

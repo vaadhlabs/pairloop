@@ -6,7 +6,7 @@ import { MAX_RULE_FILE_BYTES } from "../rules/load.js";
 import { writeAtomic } from "../util/fs.js";
 import { workspaceArg } from "../util/shell.js";
 import type { Workspace } from "../workspace/file.js";
-import { configSchema, type Config } from "./schema.js";
+import { configIssues, configSchema, type Config } from "./schema.js";
 
 export { DEFAULTS } from "./schema.js";
 export type { Config, RoleConfig, RoleName } from "./schema.js";
@@ -55,7 +55,7 @@ function parseConfigText(file: string, text: string, label: string): { config: C
   }
   const result = configSchema.safeParse(raw ?? {});
   if (!result.success) {
-    const lines = result.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`);
+    const lines = configIssues(result.error).map((i) => `${i.path || "(root)"}: ${i.message}`);
     throw new ConfigError(`invalid config ${file}:\n${lines.join("\n")}`);
   }
   const warnings = unknownKeys(raw ?? {}, result.data).map((k) => `${label}: unknown key ${k.path} is ignored`);
@@ -219,7 +219,7 @@ async function saveConfigIn(dir: string, next: unknown): Promise<{ ok: true } | 
   merge(doc, [], next, baseline);
   const result = configSchema.safeParse(doc.toJS());
   if (!result.success) {
-    return { ok: false, errors: result.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })) };
+    return { ok: false, errors: configIssues(result.error) };
   }
   if (text !== "" && same(was, doc.toJS())) return { ok: true }; // nothing changed: leave the file byte for byte
   await mkdir(dir, { recursive: true });

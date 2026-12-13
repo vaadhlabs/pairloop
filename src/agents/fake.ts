@@ -16,6 +16,10 @@ export type FakeStep = {
   model?: string;
   /** the session the scripted call reports, when it isn't simply the one it was given */
   session?: AgentResult["session"];
+  /** a failed call's markers, as a real agent sets them */
+  unusable?: true;
+  limit?: AgentResult["limit"];
+  setup?: true;
 };
 
 /** Scripted agent for tests: each run consumes the next step. */
@@ -67,6 +71,9 @@ export class FakeAgent implements Agent {
       ...(step.model ? { model: step.model } : {}),
       ...(step.session ? { session: step.session } : this.sessions && task.session ? { session: { id: task.session.id, resumed: task.session.resume } } : {}),
       ...(exitCode === 0 ? {} : { error: `exited with code ${exitCode}` }),
+      ...(exitCode !== 0 && step.unusable ? { unusable: true as const } : {}),
+      ...(exitCode !== 0 && step.limit ? { limit: step.limit } : {}),
+      ...(exitCode !== 0 && step.setup ? { setup: true as const } : {}),
     };
   }
 }

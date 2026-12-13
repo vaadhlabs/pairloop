@@ -7,7 +7,7 @@ import { badName, runOne, type BenchResult } from "../bench/runner.js";
 import { loadTasks, resolveTaskRefs } from "../bench/tasks.js";
 import { missingKeys, unattendedLoginLines } from "../config/auth.js";
 import { ConfigError } from "../config/load.js";
-import { configSchema, type Config } from "../config/schema.js";
+import { configIssues, configSchema, type Config } from "../config/schema.js";
 import { DIR } from "../constants.js";
 import { ensureExcludes, headCommit, listChanges, sweepBenchWorktrees, uncommittedChanges } from "../git/git.js";
 import type { LoopOptions } from "../loop/orchestrator.js";
@@ -35,7 +35,7 @@ async function readArm(file: string): Promise<Config> {
   }
   const parsed = configSchema.safeParse(raw ?? {});
   if (!parsed.success) {
-    throw new ConfigError(`invalid config ${file}:\n${parsed.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("\n")}`);
+    throw new ConfigError(`invalid config ${file}:\n${configIssues(parsed.error).map((i) => `${i.path || "(root)"}: ${i.message}`).join("\n")}`);
   }
   return parsed.data;
 }

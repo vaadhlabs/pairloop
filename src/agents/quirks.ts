@@ -2,13 +2,11 @@
 export type Quirks = {
   /** Fields of a streamed `delta` that carry the model's reasoning: never part of the answer, but counted as written. */
   reasoningFields: string[];
-  /** The provider sends usage only in the final chunk. */
-  usageInFinalChunkOnly: boolean;
   /** Extra request fields the provider needs before it reports usage or cost. */
   usageRequest?: Record<string, unknown>;
 };
 
-const DEFAULT: Quirks = { reasoningFields: ["reasoning_content", "reasoning"], usageInFinalChunkOnly: false };
+const DEFAULT: Quirks = { reasoningFields: ["reasoning_content", "reasoning"] };
 
 const BY_HOST: Record<string, Partial<Quirks>> = {
   "openrouter.ai": { usageRequest: { usage: { include: true } } },

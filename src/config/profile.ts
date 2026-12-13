@@ -4,7 +4,7 @@ import { isAbsolute, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import type { z } from "zod";
-import { configSchema } from "./schema.js";
+import { configIssues, configSchema } from "./schema.js";
 
 /** One fetch of a profile, redirects and body included, must finish in this time and size. */
 const TIMEOUT_MS = 10_000;
@@ -173,7 +173,7 @@ export async function loadProfile(spec: string, opts: { fetch?: typeof fetch } =
   }
   const result = configSchema.safeParse(raw ?? {});
   if (!result.success) {
-    const issues = result.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; ");
+    const issues = configIssues(result.error).map((i) => `${i.path || "(root)"}: ${i.message}`).join("; ");
     throw new Error(`profile ${source} isn't a valid config: ${issues}`);
   }
   return { source, text, config: onlyKnown(raw ?? {}, configSchema) };

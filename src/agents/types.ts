@@ -70,6 +70,11 @@ export type AgentResult = {
    * rather than in error. What the call cost is still reported. Never set with `ok`.
    */
   budgetStop?: true;
+  /**
+   * The call never reached a model because the setup is wrong: the key's variable isn't set, or the program isn't
+   * installed. The person fixes that; an escalation list doesn't move past it to the next entry. Never set with `ok`.
+   */
+  setup?: true;
   /** Where the step saved this result (`<step>-<n>.out.txt`); set by the step, not the agent. */
   savedTo?: string;
 };

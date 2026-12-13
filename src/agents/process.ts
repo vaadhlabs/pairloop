@@ -165,7 +165,7 @@ export async function finishResult(task: AgentTask, raw: RawResult): Promise<Age
   };
   if (raw.timedOut) return { ...base, ok: false, error: `timed out after ${seconds(task.timeoutMs)} s` };
   if (task.signal?.aborted) return { ...base, ok: false, error: "aborted" };
-  if (raw.missing) return { ...base, ok: false, error: `${raw.missing} was not found; is it installed and on PATH?` };
+  if (raw.missing) return { ...base, ok: false, error: `${raw.missing} was not found; is it installed and on PATH?`, setup: true };
   if (raw.exitCode !== 0) return { ...base, ok: false, error: `exited with code ${raw.exitCode}` };
   if (task.outputFile) {
     let output = "";
