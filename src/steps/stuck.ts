@@ -1,5 +1,5 @@
 import type { Review } from "./review.js";
-import { failingNames, type TestResult } from "./tests.js";
+import { failingNames, MAX_FAILING_NAMES, type TestResult } from "./tests.js";
 
 type Round = { diff: string; tests: TestResult; review: Review };
 
@@ -21,9 +21,24 @@ export function stuckSignals(prev: Round | null, cur: Round): string[] {
   const a = prev.tests.passed;
   const b = cur.tests.passed;
   if (a !== null && b !== null && b < a) out.push("tests worse");
-  else if (sameSet(failingNames(prev.tests), failingNames(cur.tests))) out.push("same tests failing");
+  else if (sameFailures(prev.tests, cur.tests)) out.push(SAME_TESTS_FAILING);
   return out;
 }
+
+/** The signal for the same tests failing again; with no escalation agent it is only said, see the orchestrator. */
+export const SAME_TESTS_FAILING = "same tests failing";
+
+/**
+ * The same tests fail in both rounds: as many failed, and the same names in any order. A list cut at the cap may have
+ * left different names out, so a capped list (in any member) never counts.
+ */
+function sameFailures(a: TestResult, b: TestResult): boolean {
+  if (a.failed === null || a.failed !== b.failed) return false;
+  if (capped(a) || capped(b)) return false;
+  return sameSet(failingNames(a), failingNames(b));
+}
+
+const capped = (t: TestResult): boolean => (t.members ? t.members.some((m) => (m.failing?.length ?? 0) >= MAX_FAILING_NAMES) : (t.failing?.length ?? 0) >= MAX_FAILING_NAMES);
 
 /** Both non-empty and holding the same names, in any order. */
 function sameSet(a: string[], b: string[]): boolean {

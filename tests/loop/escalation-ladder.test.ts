@@ -137,3 +137,53 @@ describe("escalation ladder", () => {
     expect(again.status.escalation_index).toBe(1);
   });
 });
+
+describe("same tests failing", () => {
+  // check.mjs that also prints a vitest-style FAIL line for each name in fail.txt
+  const NAMED = `import { readFileSync } from "node:fs";
+let p = 0, f = 1, names = [];
+try { [p, f] = readFileSync("score.txt", "utf8").trim().split(/\\s+/).map(Number); } catch {}
+try { names = readFileSync("fail.txt", "utf8").split("\\n").filter(Boolean); } catch {}
+for (const n of names) console.log(\` FAIL  \${n}\`);
+console.log(\`Tests: \${p} passed, \${f} failed\`);
+process.exit(f > 0 ? 1 : 0);
+`;
+  const checked = (id: string, title: string, where: string) => ({ ...must, id, title, where, check: "node check.mjs" });
+  // a build and a fix that both leave a > b failing, with different findings and a changed diff each time
+  const failing = (extra: string): FakeStep => ({ write: { "score.txt": "1 1\n", "fail.txt": "a > b\n", [extra]: "x\n" } });
+  const reviews = [review("fix", [checked("R1.1", "first thing", "one.txt:1")]), review("fix", [checked("R2.1", "second thing", "two.txt:2")])];
+
+  beforeEach(async () => {
+    await writeFile(join(root, "check.mjs"), NAMED);
+    await git("add", "-A");
+    await git("commit", "-q", "-m", "named check");
+  });
+
+  it("two real rounds failing the same tests escalate, judged from the results kept in status.json", async () => {
+    await config("{ agent: codex }");
+    const implementer = named("codex", [failing("one.txt"), failing("two.txt")]);
+    const r = await runLoop(root, "make the tests pass", {
+      agents: { planner: new FakeAgent([{ output: PLAN.replace("hard", "easy") }]), implementer, reviewer: new FakeAgent([...reviews, review("accept")]) },
+      escalations: [named("aider", [{ write: { "score.txt": "3 0\n", "fail.txt": "" } }])],
+      log: (m) => logs.push(m),
+    });
+    expect(implementer.calls).toBe(2);
+    expect(logs).toContain("[escalate] stuck: same tests failing");
+    expect(r.status).toMatchObject({ state: "accepted", escalation_index: 0 });
+    const saved = JSON.parse(await readFile(join(root, ".pairloop", "runs", r.runId, "status.json"), "utf8")) as { rounds: Array<{ label: string; tests: { failing?: string[] } }> };
+    expect(saved.rounds.slice(0, 2).map((x) => [x.label, x.tests.failing])).toEqual([["build", ["a > b"]], ["fix-1", ["a > b"]]]);
+  });
+
+  it("with escalation none, the same tests failing is logged and the fix rounds carry on", async () => {
+    await config("none");
+    const implementer = named("codex", [failing("one.txt"), failing("two.txt"), { write: { "score.txt": "3 0\n", "fail.txt": "" } }]);
+    const r = await runLoop(root, "make the tests pass", {
+      agents: { planner: new FakeAgent([{ output: PLAN.replace("hard", "easy") }]), implementer, reviewer: new FakeAgent([...reviews, review("accept")]), escalation: null },
+      log: (m) => logs.push(m),
+    });
+    expect(logs).toContain("[test] the same tests failed again: a > b");
+    expect(implementer.calls).toBe(3);
+    expect(r.status.state).toBe("accepted");
+  });
+});
+

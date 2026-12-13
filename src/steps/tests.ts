@@ -106,7 +106,8 @@ export function boundedTail(text: string): string {
   return joined.length > MAX_TAIL_CHARS ? `[tail cut]\n${joined.slice(-MAX_TAIL_CHARS)}` : joined;
 }
 
-const MAX_FAILING_NAMES = 30;
+/** The most failing test names kept from one run; a list this long may have left some out. */
+export const MAX_FAILING_NAMES = 30;
 
 /** Names of the failing tests in a run's output: vitest/jest, pytest, go and cargo lines; at most 30, each once. */
 export function failingTestNames(output: string): string[] {
@@ -175,7 +176,7 @@ export function groupedTail(members: ReadonlyArray<{ name: string; outputTail: s
 }
 
 /** The failing tests' names, each a workspace member's as `member: name`; empty when none were found. */
-export function failingNames(t: Pick<TestResult, "failing" | "members">): string[] {
+export function failingNames(t: { failing?: string[] | undefined; members?: Array<{ name: string; failing?: string[] | undefined }> | undefined }): string[] {
   return t.members ? t.members.flatMap((m) => (m.failing ?? []).map((n) => `${m.name}: ${n}`)) : (t.failing ?? []);
 }
 

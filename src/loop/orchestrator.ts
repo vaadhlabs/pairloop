@@ -21,8 +21,8 @@ import { runBuild, runEscalation, runFix } from "../steps/build.js";
 import { PlanError, runPlanner, type Plan, type StepContext } from "../steps/plan.js";
 import { noteText, ReviewError, reviewRound, type Review } from "../steps/review.js";
 import { AgentFailure, agentFailure, failureCause } from "../steps/output.js";
-import { stuckSignals } from "../steps/stuck.js";
-import { combineTests, runTests, type TestResult } from "../steps/tests.js";
+import { SAME_TESTS_FAILING, stuckSignals } from "../steps/stuck.js";
+import { combineTests, failingNames, runTests, type TestResult } from "../steps/tests.js";
 import { baselineFailure, baselineTimedOut, environmentFailure, runBaseline, stillUntestable, testCounts, testOutcome, testsFailedBeforeNotes } from "../steps/baseline.js";
 import { loadPlan, readReview, readReviewIfAny, testResult } from "./files.js";
 import { assertWithinCaps, dayCapReached, SpendCapReached } from "../cost/limits.js";
@@ -761,7 +761,12 @@ async function decide(run: Run, review: Review): Promise<Step> {
     case "fix": {
       // verification can leave nothing to fix even when the reviewer asked for a fix
       if (!hasMustFix(review)) return "done";
-      const signals = await stuck(run, review);
+      let signals = await stuck(run, review);
+      // with nobody to escalate to, the same tests failing is only said; the fix rounds carry on as before
+      if (!run.agents.escalation && signals.includes(SAME_TESTS_FAILING)) {
+        run.log(`[test] the same tests failed again: ${failingNames(current(run).tests ?? {}).join(", ")}`);
+        signals = signals.filter((s) => s !== SAME_TESTS_FAILING);
+      }
       if (signals.length) return escalate(run, `stuck: ${signals.join(", ")}`, "test");
       if (fixesUsed(run) < run.config.loop.max_fix_rounds) return "fix";
       return escalate(run, "no fix rounds left", "test");

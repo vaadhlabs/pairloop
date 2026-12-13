@@ -97,7 +97,7 @@ A role entry is `{ agent, model?, endpoint?, api_key_env?, timeout_s?, extra_arg
 
 **Commits.** pairloop records HEAD and the checked-out branch when a run starts or resumes. After every agent step it compares them; if either moved, the run stops (exit 3) with the commit's short sha and subject and the `git reset --soft` command that undoes it. Nothing is undone automatically.
 
-**Stuck signals** (any one escalates early): the implementer left the diff unchanged; a must-fix finding's title or location repeats from the previous round; fewer tests pass than in the previous round; or, unless fewer tests pass, the same tests fail as in the previous round (compared by name, in any order, and only when names were found in both rounds' output).
+**Stuck signals** (any one escalates early): the implementer left the diff unchanged; a must-fix finding's title or location repeats from the previous round; fewer tests pass than in the previous round; or, unless fewer tests pass, the same tests fail as in the previous round (as many failures, the same names in any order, found in both rounds' output and neither list cut at its 30-name cap). With no escalation agent that last one is only logged, and the fix rounds carry on.
 
 **Best round.** Every build and fix is snapshotted. If the final state is worse than an earlier round (more failing tests), pairloop says so and `pairloop restore <run> <round>` puts that round back.
 

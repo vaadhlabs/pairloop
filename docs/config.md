@@ -72,6 +72,8 @@ Every entry gets the same checks as a single escalation agent: it can't use `ses
 | `max_must_fix` | 5 | At most this many findings stay must-fix. Once that many are kept, the remaining must-fix findings are lowered to should-fix with the note "over the must-fix cap", and their checks don't run. |
 | `verify_findings` | true | Run each must-fix finding's check. A finding whose check passes on the current code is lowered to should-fix, since the check shows it is wrong. One whose check errors, times out, is missing or is not allowed is lowered to should-fix and tagged unverified; the run can still be accepted, and the summary and `status.json` list the findings that could not be verified. |
 
+A fix round whose tests fail the same way as the round before (as many failures, and the same test names) is stuck, so the run goes to escalation early; with `escalation: none` the log says `[test] the same tests failed again: <names>` and the fix rounds carry on.
+
 ## tests
 
 | Key | Default | Meaning |

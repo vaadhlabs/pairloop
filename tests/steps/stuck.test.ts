@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Finding, Review } from "../../src/steps/review.js";
 import { stuckSignals } from "../../src/steps/stuck.js";
-import type { TestResult } from "../../src/steps/tests.js";
+import { MAX_FAILING_NAMES, type TestResult } from "../../src/steps/tests.js";
 
 const f = (id: string, title: string, where = "a.ts:1", severity: Finding["severity"] = "must_fix"): Finding => ({ id, severity, title, where, problem: "p", why: "w", fix: "x" });
 const rev = (...findings: Finding[]): Review => ({ verdict: "fix", summary: "", prompt_issues: [], plan_issues: [], findings, previous: [] });
@@ -57,5 +57,19 @@ describe("stuck", () => {
     const ws = (diff: string, ...members: ReturnType<typeof member>[]) => ({ diff, tests: { ...tests(2), members }, review: rev() });
     expect(stuckSignals(ws("a", member("api", ["x"]), member("web", ["y"])), ws("b", member("web", ["y"]), member("api", ["x"])))).toEqual(["same tests failing"]);
     expect(stuckSignals(ws("a", member("api", ["x"])), ws("b", member("web", ["x"])))).toEqual([]);
+  });
+
+  it("stuck: the same names with a different number failing, or a list at the cap, is not the same tests failing", () => {
+    let n = 0;
+    const r = (names: string[], failed: number | null, passed = 5) => ({ diff: String(++n), tests: { ...tests(passed), failed, failing: names }, review: rev() });
+    expect(stuckSignals(r(["a"], 3), r(["a"], 2))).toEqual([]);
+    expect(stuckSignals(r(["a"], null), r(["a"], null))).toEqual([]);
+    // 30 names may stand for different sets of 40 and 45 failures, even with more passing
+    const thirty = Array.from({ length: MAX_FAILING_NAMES }, (_, i) => `t${i}`);
+    expect(stuckSignals(r(thirty, 40, 5), r(thirty, 40, 9))).toEqual([]);
+    expect(stuckSignals(r(thirty.slice(1), 29), r(thirty.slice(1), 29))).toEqual(["same tests failing"]);
+    const member = (failing: string[]) => ({ name: "api", command: "t", exitCode: 1, passed: 1, failed: 40, timedOut: false, outputTail: "", failing });
+    const ws = () => ({ diff: String(++n), tests: { ...tests(2), failed: 40, members: [member(thirty)] }, review: rev() });
+    expect(stuckSignals(ws(), ws())).toEqual([]);
   });
 });
