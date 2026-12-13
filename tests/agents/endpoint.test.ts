@@ -1035,3 +1035,169 @@ describe("endpoint usage", () => {
     expect(r.usage).toEqual({ input: 90 + 190, cacheWrite: null, cacheRead: 20, output: 10 });
   });
 });
+
+describe("endpoint provider quirks", () => {
+  const fixture = (name: string) => readFile(new URL(`../fixtures/endpoint/quirks/${name}`, import.meta.url), "utf8");
+  const opts = { timeoutMs: 10_000 };
+  const usageChunk = (u: object) => `data: ${JSON.stringify({ choices: [], usage: u })}\n\n`;
+
+  it("reasoning text in a separate field is not part of the answer", async () => {
+    const s = await raw(async (_req, res) => {
+      res.writeHead(200, sse);
+      res.end(await fixture("deepseek-reasoning-stream.sse"));
+    });
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", opts);
+    expect(r.ok && r.text).toBe("=== FILE: a.txt ===\nhi\n=== END FILE ===");
+    if (r.ok) expect(r.text).not.toContain("thinking");
+    expect(r.ok && r.usage).toEqual({ input: 40, cacheWrite: null, cacheRead: null, output: 35 });
+  });
+
+  it("reasoning text still counts toward the live estimate", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.end(
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "x".repeat(400) } }] })}\n\n` +
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning: "y".repeat(400) } }] })}\n\n` +
+        `${oaChunk("ok")}data: [DONE]\n\n`,
+      );
+    });
+    const seen: Array<[number, boolean]> = [];
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { ...opts, onTokens: (n, approx) => seen.push([n, approx]) });
+    expect(r.ok && r.text).toBe("ok");
+    expect(seen.at(-1)).toEqual([Math.ceil(802 / 4), true]);
+  });
+
+  it("only the fields a provider names are reasoning, and a reasoning field is never in the text", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: { reasoning: "hidden", content: "shown" } }] })}\n\ndata: [DONE]\n\n`);
+    });
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { ...opts, quirks: { reasoningFields: ["reasoning_content"], usageInFinalChunkOnly: false } });
+    expect(r.ok && r.text).toBe("shown");
+  });
+
+  it("openrouter requests ask for usage", async () => {
+    const s = await raw(async (_req, res) => {
+      res.writeHead(200, sse);
+      res.end(await fixture("openrouter-usage-stream.sse"));
+    });
+    // the stub listens on 127.0.0.1, so the openrouter quirks are handed in; quirksFor's host match is tested in quirks.test.ts
+    const { quirksFor } = await import("../../src/agents/quirks.js");
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { ...opts, quirks: quirksFor("https://openrouter.ai/api/v1") });
+    expect(s.bodies[0].body.usage).toEqual({ include: true });
+    expect(s.bodies[0].body.stream_options).toEqual({ include_usage: true });
+    expect(r.ok && r.usage).toEqual({ input: 194, cacheWrite: null, cacheRead: 0, output: 24 });
+  });
+
+  it("other hosts send no usage field", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.end(`${oaChunk("hi")}data: [DONE]\n\n`);
+    });
+    await chat({ endpoint: s.base }, "", "m", undefined, "hi", opts);
+    expect(s.bodies[0].body).not.toHaveProperty("usage");
+  });
+
+  it("running usage totals end on the last one", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.end(
+        `${oaChunk("a")}${usageChunk({ prompt_tokens: 100, completion_tokens: 3 })}` +
+        `${oaChunk("b")}${usageChunk({ prompt_tokens: 100, completion_tokens: 9 })}` +
+        `${oaChunk("c")}${usageChunk({ prompt_tokens: 100, completion_tokens: 20 })}data: [DONE]\n\n`,
+      );
+    });
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", opts);
+    expect(r.ok && r.usage).toEqual({ input: 100, cacheWrite: null, cacheRead: null, output: 20 });
+  });
+
+  it("a later chunk without usage keeps the last one", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(200, sse);
+      res.end(`${oaChunk("a")}${usageChunk({ prompt_tokens: 7, completion_tokens: 2 })}${oaChunk("b")}data: ${JSON.stringify({ choices: [{ delta: {} }], usage: null })}\n\ndata: [DONE]\n\n`);
+    });
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", opts);
+    expect(r.ok && r.usage).toEqual({ input: 7, cacheWrite: null, cacheRead: null, output: 2 });
+  });
+
+  it("a 429 with Retry-After waits and retries once", async () => {
+    let n = 0;
+    const s = await raw(async (_req, res) => {
+      if (++n === 1) {
+        res.writeHead(429, { "content-type": "application/json", "retry-after": "1" });
+        return res.end(await fixture("rate-limit-429.json"));
+      }
+      res.writeHead(200, sse);
+      res.end(`${oaChunk("fine")}data: [DONE]\n\n`);
+    });
+    const t0 = Date.now();
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", opts);
+    expect(r.ok && r.text).toBe("fine");
+    expect(s.bodies).toHaveLength(2);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(900);
+  });
+
+  it("a second 429 fails with the provider's message", async () => {
+    const s = await raw(async (_req, res) => {
+      res.writeHead(429, { "content-type": "application/json", "retry-after": "0" });
+      res.end(await fixture("rate-limit-429.json"));
+    });
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", opts);
+    expect(s.bodies).toHaveLength(2);
+    expect(r).toMatchObject({ ok: false, error: `127.0.0.1:${new URL(s.base).port} refused the request (429): Rate limit exceeded: free-models-per-min. Try again shortly.` });
+  });
+
+  it("a 429 whose wait doesn't fit in the timeout fails without waiting", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(429, { "retry-after": "120" });
+      res.end("slow down");
+    });
+    const t0 = Date.now();
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", opts);
+    expect(s.bodies).toHaveLength(1);
+    expect(r).toMatchObject({ ok: false });
+    expect(!r.ok && r.error).toContain("refused the request (429): slow down");
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+
+  it("a 429 without Retry-After fails at once", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(429);
+      res.end("");
+    });
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", opts);
+    expect(s.bodies).toHaveLength(1);
+    expect(!r.ok && r.error).toContain("refused the request (429): no message");
+  });
+
+  it("the wait counts against the call's timeout", async () => {
+    const s = await raw((_req, res) => {
+      res.writeHead(429, { "retry-after": "1" });
+      res.end("busy");
+    });
+    // the 1 s wait fits in the 1.2 s the call has, so there is one retry; it is refused again and the call ends
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", { timeoutMs: 1200 });
+    expect(r.ok).toBe(false);
+    expect(s.bodies).toHaveLength(2);
+  });
+
+  it("a 429 retry and a stream_options retry are separate", async () => {
+    let n = 0;
+    const s = await raw((_req, res, body) => {
+      n++;
+      if (n === 1) {
+        res.writeHead(429, { "retry-after": "0" });
+        return res.end("busy");
+      }
+      if (body.stream_options) {
+        res.writeHead(400);
+        return res.end("unknown field stream_options");
+      }
+      res.writeHead(200, sse);
+      res.end(`${oaChunk("ok")}data: [DONE]\n\n`);
+    });
+    const r = await chat({ endpoint: s.base }, "", "m", undefined, "hi", opts);
+    expect(r.ok && r.text).toBe("ok");
+    expect(s.bodies).toHaveLength(3);
+  });
+});

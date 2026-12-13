@@ -1,0 +1,8 @@
+data: {"id":"gen-1","provider":"Example","model":"example/model","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"=== FILE: a.txt ===\nhi\n=== END FILE ==="},"finish_reason":null}]}
+
+data: {"id":"gen-1","provider":"Example","model":"example/model","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]}
+
+data: {"id":"gen-1","provider":"Example","model":"example/model","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":194,"completion_tokens":24,"total_tokens":218,"cost":0.00123,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}
+
+data: [DONE]
+

@@ -128,6 +128,24 @@ An endpoint cannot run the tests or the shell, so for hard work pick a tool that
 
 To use a local endpoint through an agent, `aider` accepts `endpoint` next to `agent: aider` and passes it as its API base.
 
+### Provider differences
+
+Some hosted providers differ from the plain OpenAI-style API, and pairloop picks up the difference from the host in the address. Text a model streams in a separate reasoning field (`reasoning_content` or `reasoning`, and only `reasoning_content` on `api.deepseek.com`) is never part of the answer pairloop reads, but it counts toward the token figure shown while the answer streams. Requests to `openrouter.ai` also send `usage: { include: true }`, so it reports usage.
+
+When a stream reports usage more than once, the last report wins, and a later chunk with no usage keeps the one before it. A token count a provider never reports stays unknown rather than becoming zero.
+
+A 429 that carries a `Retry-After` header (in seconds or as an HTTP date) is waited out and asked once more, as long as the wait fits in the time the call has left under the role's timeout. The wait and every retry share that one timeout. A 429 with no usable `Retry-After`, a wait that doesn't fit, or a second 429 ends the call with `<host> refused the request (429): <the provider's message>`.
+
+Known differences not handled:
+
+- Providers that want a per-user cache key to reuse cached prompts (`user` on Fireworks and Together). pairloop sends none, so those providers may not cache.
+- Providers that reject `json_schema` response formats.
+- Different effort values for reasoning models from one provider to the next.
+- DeepSeek's peak-hour prices, which change what a call costs by time of day.
+- Kimi's need to be sent its earlier thinking back on the next turn.
+
+The recorded responses behind the tests are in `tests/fixtures/endpoint/quirks/`. Each has a comment file saying where its shape comes from. None was captured from a live provider; they are built from the providers' documentation.
+
 ### Basic auth
 
 An endpoint behind a proxy that wants a user name and password can carry them in the address: `http://alice:pa55word@llm.internal:8080/v1`. pairloop cuts them out of the address and sends them as a Basic `authorization` header, and `doctor`, the settings page and error messages show the address as `http://***@llm.internal:8080/v1`. A password may hold a raw `@`; the host is what follows the last `@` before the path.

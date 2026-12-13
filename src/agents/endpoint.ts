@@ -9,6 +9,7 @@ import { splitUserinfo } from "../detect/detect.js";
 import { seconds } from "../util/time.js";
 import { addUsage, type Usage } from "../cost/usage.js";
 import { applyBlocks, isEdit, parseBlocks, type Block, type Rejected } from "./editor.js";
+import { quirksFor, type Quirks } from "./quirks.js";
 import { splitMemberPath } from "../run/members.js";
 import { FILE_CAP, NOT_A_MEMBER, readMemberFiles, readVisibleFiles, TOTAL_CAP } from "./visible.js";
 
@@ -296,7 +297,7 @@ class EventReader {
   /** Every token kind the stream has said so far; a kind it never said stays null. */
   readonly counted: Usage = { input: null, cacheWrite: null, cacheRead: null, output: null };
 
-  constructor(private onTokens?: (tokens: number, approx: boolean) => void) {}
+  constructor(private onTokens?: (tokens: number, approx: boolean) => void, private reasoningFields: string[] = quirksFor("").reasoningFields) {}
 
   /** Tells onTokens the count so far when it has moved: the server's own when it sent one, else characters / 4. */
   private report(): void {
@@ -360,7 +361,7 @@ class EventReader {
     }
     const choice = json?.choices?.[0];
     if (typeof choice?.delta?.content === "string") a.text += choice.delta.content;
-    for (const k of ["content", "reasoning_content", "reasoning"]) if (typeof choice?.delta?.[k] === "string") this.chars += choice.delta[k].length;
+    for (const k of ["content", ...this.reasoningFields]) if (typeof choice?.delta?.[k] === "string") this.chars += choice.delta[k].length;
     if (choice?.finish_reason) {
       a.finished = true;
       if (choice.finish_reason === "length") a.truncated = true;
@@ -369,8 +370,8 @@ class EventReader {
   }
 }
 
-async function readEvents(res: IncomingMessage, onTokens?: (tokens: number, approx: boolean) => void): Promise<Answer> {
-  const reader = new EventReader(onTokens);
+async function readEvents(res: IncomingMessage, onTokens: ((tokens: number, approx: boolean) => void) | undefined, reasoningFields: string[]): Promise<Answer> {
+  const reader = new EventReader(onTokens, reasoningFields);
   res.setEncoding("utf8");
   for await (const chunk of res as AsyncIterable<string>) if (reader.feed(chunk)) return withUsage(reader);
   reader.end();
@@ -404,6 +405,43 @@ function post(address: string, headers: Record<string, string>, body: string, si
   });
 }
 
+/** Milliseconds a `Retry-After` header asks for (seconds, or an HTTP date); null when it is missing or unreadable. */
+export function retryAfter(value: string | string[] | undefined, now = Date.now()): number | null {
+  const v = (Array.isArray(value) ? value[0] : value)?.trim();
+  if (!v) return null;
+  if (/^\d+(\.\d+)?$/.test(v)) return Math.round(Number(v) * 1000);
+  const at = Date.parse(v);
+  return Number.isNaN(at) ? null : Math.max(0, at - now);
+}
+
+/** Waits `ms`, ending early (by throwing the signal's reason) if the signal aborts. */
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason);
+    const t = setTimeout(() => {
+      signal.removeEventListener("abort", stop);
+      resolve();
+    }, ms);
+    const stop = () => {
+      clearTimeout(t);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", stop, { once: true });
+  });
+}
+
+/** What a provider said about a refusal: the `message` of its JSON error, else the body's first line. */
+function providerMessage(body: string): string {
+  try {
+    const j = JSON.parse(body);
+    const m = j?.error?.message ?? j?.message ?? (typeof j?.error === "string" ? j.error : undefined);
+    if (typeof m === "string" && m.trim()) return firstLine(m);
+  } catch {
+    // not JSON: the text itself
+  }
+  return firstLine(body) || "no message";
+}
+
 /**
  * The output limit as an OpenAI-style server takes it. Hosted OpenAI (api.openai.com) gets `max_completion_tokens`:
  * its newer models refuse `max_tokens`. Every other server gets `max_tokens`, which local servers and proxies
@@ -433,26 +471,41 @@ export async function chat(
   model: string,
   system: string | undefined,
   user: string,
-  opts: { timeoutMs: number; signal?: AbortSignal; onTokens?: (tokens: number, approx: boolean) => void; maxTokens?: number },
+  opts: { timeoutMs: number; signal?: AbortSignal; onTokens?: (tokens: number, approx: boolean) => void; maxTokens?: number; quirks?: Quirks },
 ): Promise<ChatResult> {
   // user:pass@host sends Basic auth; the userinfo is cut from the URL so it is never fetched, logged or echoed
   const { clean, basic, secrets, fragments, names } = splitUserinfo(rc.endpoint);
   const base = clean.replace(/\/+$/, "");
   const anthropic = rc.api === "anthropic";
+  const quirks = opts.quirks ?? quirksFor(base);
   const url = anthropic ? `${base}/messages` : `${base}/chat/completions`;
   const headers: Record<string, string> = { "content-type": "application/json", ...authHeaders(rc.api, key, basic) };
   const body = anthropic
     ? { model, max_tokens: opts.maxTokens ?? 16000, stream: true, ...(system ? { system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }] } : {}), messages: [{ role: "user", content: user }] }
     : {
-        model, stream: true, stream_options: { include_usage: true }, ...(opts.maxTokens ? outputLimit(base, opts.maxTokens) : {}),
+        model, stream: true, stream_options: { include_usage: true }, ...quirks.usageRequest, ...(opts.maxTokens ? outputLimit(base, opts.maxTokens) : {}),
         messages: [...(system ? [{ role: "system", content: system }] : []), { role: "user", content: user }],
       };
   const hide = (text: string) => scrub(text, [key, ...secrets], [...fragments, ...names]);
   const timeout = AbortSignal.timeout(opts.timeoutMs);
   const signal = opts.signal ? AbortSignal.any([timeout, opts.signal]) : timeout;
   let answered = false;
+  const started = Date.now();
+  let waited = false;
+  // every request of this call goes through here: a 429 that says when to come back, and fits in the time the call
+  // has left, is waited out and asked once more (once per call, whatever else was retried); it shares the call's one timeout
+  const send = async (b: object): Promise<IncomingMessage> => {
+    const res = await post(url, headers, JSON.stringify(b), signal);
+    if (res.statusCode !== 429 || waited) return res;
+    waited = true;
+    const wait = retryAfter(res.headers["retry-after"]);
+    if (wait === null || wait >= opts.timeoutMs - (Date.now() - started)) return res;
+    await readAll(res);
+    await pause(wait, signal);
+    return post(url, headers, JSON.stringify(b), signal);
+  };
   try {
-    let res = await post(url, headers, JSON.stringify(body), signal);
+    let res = await send(body);
     answered = true;
     let status = res.statusCode ?? 0;
     let errorBody: string | undefined;
@@ -461,7 +514,7 @@ export async function chat(
       errorBody = await readAll(res);
       if (/stream_options|include_usage/i.test(errorBody)) {
         const { stream_options: _unused, ...plain } = body as typeof body & { stream_options?: unknown };
-        res = await post(url, headers, JSON.stringify(plain), signal);
+        res = await send(plain);
         status = res.statusCode ?? 0;
         errorBody = undefined;
       }
@@ -470,10 +523,14 @@ export async function chat(
       // it is asked once more with the plain string, and its answers are then never cached
       errorBody = await readAll(res);
       if (/cache_control|system/i.test(errorBody)) {
-        res = await post(url, headers, JSON.stringify({ ...body, system }), signal);
+        res = await send({ ...body, system });
         status = res.statusCode ?? 0;
         errorBody = undefined;
       }
+    }
+    if (status === 429) {
+      const shown = hide(errorBody ?? (await readAll(res)));
+      return { ok: false, error: `${new URL(base).host} refused the request (429): ${providerMessage(shown)}`, stderr: shown };
     }
     if (status < 200 || status >= 300) {
       // an error body can echo the key back; it never leaves here
@@ -483,12 +540,12 @@ export async function chat(
       return { ok: false, error: `HTTP ${status}${line ? `: ${line}` : ""}${location}`, stderr: shown };
     }
     let answer: Answer;
-    if (/^text\/event-stream\b/i.test(res.headers["content-type"] ?? "")) answer = await readEvents(res, opts.onTokens);
+    if (/^text\/event-stream\b/i.test(res.headers["content-type"] ?? "")) answer = await readEvents(res, opts.onTokens, quirks.reasoningFields);
     else {
       const raw = await readAll(res);
       if (/^\s*data:/.test(raw)) {
         // an event stream sent under another content type
-        const reader = new EventReader(opts.onTokens);
+        const reader = new EventReader(opts.onTokens, quirks.reasoningFields);
         reader.feed(raw);
         reader.end();
         answer = withUsage(reader);
