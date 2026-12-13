@@ -1,6 +1,6 @@
 {
   "name": "@tensorcost/pairloop",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Plan, build, test, review and fix loop across AI coding tools",
   "type": "module",
   "bin": {
