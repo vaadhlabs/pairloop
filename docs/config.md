@@ -15,6 +15,14 @@ tests:
   command: "npm test"
 ```
 
+## Team setup
+
+`pairloop init --profile <name-or-url>` starts a repo from a shared setup instead of what init finds on your machine. The value is a shipped profile (`claude-only`, `cursor-and-claude`, `api-keys`, `local-editor`; the files are in `profiles/`), a path to a file, or an https URL (plain http is refused). A profile is a config file with `version` and the roles; it is fetched with a 10-second timeout, may be at most 64 KB, and is refused with the first problem named when it isn't a valid config. None of the shipped profiles turns on `sessions: chain` or `review.mode: single_call`.
+
+`init` writes `.pairloop/config.yaml` with the profile's `roles` and any `sessions`, `review`, `limits`, `unattended` and `prices` sections, and `# from profile <source>` as its first line. The test command, `verify.allow`, worktree settings, rules and `.pairloop/.gitignore` are still detected and written as without a profile, and an existing config is never overwritten. A team keeps its profile in a repo or on an https URL and tells everyone to run `init` with it.
+
+With no `--profile`, `init` uses `profile.yaml` in your personal config folder when there is one and says `using your profile from <path>`. That folder is where personal rules are: `~/.config/pairloop/`, `$XDG_CONFIG_HOME/pairloop/`, `%APPDATA%\pairloop\`, or the folder `PAIRLOOP_CONFIG_DIR` names.
+
 ## version
 
 Always `1`.

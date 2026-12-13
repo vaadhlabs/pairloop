@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm, symlink, rename } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
@@ -384,4 +384,99 @@ describe("init", () => {
     }
   });
 
+
+  describe("profiles", () => {
+    const profileFile = async (text: string) => {
+      const dir = await mkdtemp(join(tmpdir(), "pairloop-init-profile-"));
+      cleanups.push(() => rm(dir, { recursive: true, force: true }));
+      const f = join(dir, "team.yaml");
+      await writeFile(f, text);
+      return { dir, f };
+    };
+
+    it("init: --profile writes the profile's roles and keeps the detected test command", async () => {
+      const root = await repo();
+      await writeFile(join(root, "package.json"), JSON.stringify({ scripts: { test: "vitest" } }));
+      quiet();
+      await initCommand(root, { detectors: none, profile: "api-keys" });
+      const text = await readFile(join(root, ".pairloop", "config.yaml"), "utf8");
+      expect(text.startsWith("# from profile api-keys")).toBe(true);
+      const cfg = await loadConfig(root);
+      expect(cfg.tests.command).toBe("npm test");
+      expect(cfg.roles.implementer).toMatchObject({ agent: "claude-code", model: "sonnet", auth: "api_key", api_key_env: "ANTHROPIC_API_KEY" });
+      expect(cfg.limits).toEqual({ run_usd: 5, day_usd: 50 });
+      expect(cfg.unattended.require_api_key).toBe(true);
+      expect(cfg.sessions).toBe("fresh");
+      expect(existsSync(join(root, ".pairloop", ".gitignore"))).toBe(true);
+      for (const n of RULE_NAMES) expect(existsSync(join(root, ".pairloop", "rules", `${n}.md`))).toBe(true);
+    });
+
+    it("init: --profile carries sessions, review and prices, and a file profile is named by its path", async () => {
+      const root = await repo();
+      const { f } = await profileFile(
+        "version: 1\nroles:\n  planner: { agent: claude-code }\n  implementer: { agent: claude-code }\n  reviewer: { agent: claude-code }\nsessions: chain\nreview: { fresh_final: true }\nprices:\n  my-model: { input: 1, output: 2 }\nloop: { max_fix_rounds: 5 }\n",
+      );
+      quiet();
+      await initCommand(root, { detectors: none, profile: f });
+      const cfg = await loadConfig(root);
+      expect(cfg.sessions).toBe("chain");
+      expect(cfg.review.fresh_final).toBe(true);
+      expect(cfg.prices["my-model"]).toMatchObject({ input: 1, output: 2 });
+      // sections outside the list are not carried
+      expect(cfg.loop.max_fix_rounds).toBe(2);
+      expect((await readFile(join(root, ".pairloop", "config.yaml"), "utf8")).split("\n")[0]).toBe(`# from profile ${f}`);
+    });
+
+    it("init: --profile fetches an https profile through the injected fetch", async () => {
+      const root = await repo();
+      const text = "version: 1\nroles:\n  planner: { agent: claude-code }\n  implementer: { agent: claude-code }\n  reviewer: { agent: claude-code }\n";
+      quiet();
+      await initCommand(root, { detectors: none, profile: "https://team.example/p.yaml", fetch: (async () => new Response(text)) as unknown as typeof fetch });
+      expect((await loadConfig(root)).roles.planner.agent).toBe("claude-code");
+    });
+
+    it("init: an invalid profile is refused and init writes nothing", async () => {
+      const root = await repo();
+      const { f } = await profileFile("version: 1\nroles: {}\n");
+      quiet();
+      await expect(initCommand(root, { detectors: none, profile: f })).rejects.toThrow(/isn't a valid config/);
+      expect(existsSync(join(root, ".pairloop"))).toBe(false);
+    });
+
+    it("init: --profile still never overwrites an existing config", async () => {
+      const root = await repo();
+      await mkdir(join(root, ".pairloop"), { recursive: true });
+      await writeFile(join(root, ".pairloop", "config.yaml"), "version: 1\n# mine\n");
+      const log = quiet();
+      await initCommand(root, { detectors: none, profile: "claude-only" });
+      expect(await readFile(join(root, ".pairloop", "config.yaml"), "utf8")).toBe("version: 1\n# mine\n");
+      expect(log.mock.calls.map((c) => String(c[0]))).toContain("kept .pairloop/config.yaml (exists)");
+    });
+
+    it("init: uses the personal profile.yaml when there is no --profile", async () => {
+      const root = await repo();
+      const { dir } = await profileFile(
+        "version: 1\nroles:\n  planner: { agent: claude-code, model: opus }\n  implementer: { agent: claude-code, model: haiku }\n  reviewer: { agent: claude-code }\n",
+      );
+      await rename(join(dir, "team.yaml"), join(dir, "profile.yaml"));
+      vi.stubEnv("PAIRLOOP_CONFIG_DIR", dir);
+      const log = quiet();
+      await initCommand(root, { detectors: none });
+      vi.unstubAllEnvs();
+      expect(log.mock.calls.map((c) => String(c[0]))).toContain(`using your profile from ${join(dir, "profile.yaml")}`);
+      expect((await loadConfig(root)).roles.implementer.model).toBe("haiku");
+    });
+
+    it("init: without a profile anywhere it writes the detected starter, as before", async () => {
+      const root = await repo();
+      const dir = await mkdtemp(join(tmpdir(), "pairloop-empty-config-"));
+      cleanups.push(() => rm(dir, { recursive: true, force: true }));
+      vi.stubEnv("PAIRLOOP_CONFIG_DIR", dir);
+      const log = quiet();
+      await initCommand(root, { detectors: none });
+      vi.unstubAllEnvs();
+      expect(log.mock.calls.map((c) => String(c[0])).some((l) => l.startsWith("using your profile"))).toBe(false);
+      expect((await readFile(join(root, ".pairloop", "config.yaml"), "utf8")).startsWith("# from profile")).toBe(false);
+    });
+  });
 });

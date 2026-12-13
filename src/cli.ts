@@ -123,11 +123,13 @@ program
   .command("init")
   .description("detect tools and write a starter config, rules and git excludes")
   .option("--endpoint <url>", "a local model server to use, e.g. http://127.0.0.1:47823/v1 (found on any port without it)")
-  .action((o: { endpoint?: string }) => {
+  .option("--profile <name-or-url>", "start from a team setup: a shipped profile (claude-only, cursor-and-claude, api-keys, local-editor), a file, or an https URL")
+  .action((o: { endpoint?: string; profile?: string }) => {
     const file = workspaceFlag();
-    if (file === undefined) return exec((root) => initCommand(root, o.endpoint !== undefined ? { endpoint: o.endpoint } : {}));
+    const opts = { ...(o.endpoint !== undefined ? { endpoint: o.endpoint } : {}), ...(o.profile !== undefined ? { profile: o.profile } : {}) };
+    if (file === undefined) return exec((root) => initCommand(root, opts));
     return guard(async () => {
-      await initWorkspaceCommand(await readWorkspace(file), o.endpoint !== undefined ? { endpoint: o.endpoint } : {});
+      await initWorkspaceCommand(await readWorkspace(file), opts);
       return 0;
     }).then((code) => {
       process.exitCode = code;

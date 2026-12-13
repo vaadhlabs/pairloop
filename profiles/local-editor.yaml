@@ -1,0 +1,10 @@
+# Suits a team that wants the code written by a model on its own machine, with Claude Code to plan and review.
+# claude-code plans and reviews on the user's login. The implementer is a model server at 127.0.0.1:8080
+# (no key, no cash); change the endpoint and replace the model with the name your server lists.
+# claude-code takes over as escalation, on the login.
+version: 1
+roles:
+  planner: { agent: claude-code, model: opus }
+  implementer: { endpoint: "http://127.0.0.1:8080/v1", model: your-model-name, api_key_env: null }
+  reviewer: { agent: claude-code, model: opus }
+  escalation: { agent: claude-code, model: opus }

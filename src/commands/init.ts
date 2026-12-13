@@ -11,6 +11,8 @@ import { ensureExcludes, ignoredAmong, ignoreSource, isRepo, assertTopLevel, rea
 import type { Workspace } from "../workspace/file.js";
 import { STARTER_RULES, RULE_NAMES } from "../rules/templates.js";
 import { workspaceArg } from "../util/shell.js";
+import { loadProfile, type Profile } from "../config/profile.js";
+import { personalConfigDir } from "../rules/personal.js";
 
 const exists = (p: string) => readFile(p).then(() => true, () => false);
 
@@ -213,13 +215,17 @@ export function testPrefix(command: string): string {
   return command.trim().split(/\s+/).join(" ");
 }
 
-async function configText(root: string | null, d: Detectors): Promise<string> {
+/** The profile sections `init --profile` carries into the config, besides the roles. */
+const PROFILE_SECTIONS = ["sessions", "review", "limits", "unattended", "prices"] as const;
+
+async function configText(root: string | null, d: Detectors, profile: Profile | null = null): Promise<string> {
   const s = suggest(await (d.agents ?? detectAgents)(), await (d.endpoints ?? detectEndpoints)());
   // a workspace has no test command of its own: each member's repo brings its own
   const detected = root === null ? null : await (d.testCommand ?? detectTestCommand)(root);
   // a workspace run always works in worktrees, and links per member, so only a single repo gets this section
   const plan = root === null ? null : await worktreePlan(root, detected);
   const testCmd = plan?.tests ?? detected;
+  const profileRaw = (profile?.config ?? {}) as Record<string, unknown>;
   const roles = s.config.roles;
   const prefix = testCmd ? testPrefix(testCmd) : "";
   // a reviewer's check that reruns the tests must be allowed to run
@@ -228,12 +234,15 @@ async function configText(root: string | null, d: Detectors): Promise<string> {
   const allow = prefix && isAllowedCheck(prefix, [prefix]) && !isAllowedCheck(prefix, defaults) ? [...defaults, prefix] : null;
   const doc = new Document({
     version: 1,
-    roles: {
-      planner: strip(roles.planner),
-      implementer: strip(roles.implementer),
-      reviewer: strip(roles.reviewer),
-      escalation: roles.escalation === "none" ? "none" : strip(roles.escalation),
-    },
+    roles: profile
+      ? profileRaw.roles
+      : {
+          planner: strip(roles.planner),
+          implementer: strip(roles.implementer),
+          reviewer: strip(roles.reviewer),
+          escalation: roles.escalation === "none" ? "none" : strip(roles.escalation),
+        },
+    ...Object.fromEntries(PROFILE_SECTIONS.filter((k) => profileRaw[k] !== undefined).map((k) => [k, profileRaw[k]])),
     tests: { command: testCmd },
     ...(allow ? { verify: { allow } } : {}),
     ...(plan === null
@@ -241,7 +250,8 @@ async function configText(root: string | null, d: Detectors): Promise<string> {
       : { worktree: { default: true, ...(plan.link.length ? { link: plan.link } : {}), ...(plan.setup ? { setup: plan.setup } : {}) } }),
   });
   const rolesNode = doc.get("roles", true);
-  if (isMap(rolesNode)) {
+  if (profile) doc.commentBefore = ` from profile ${profile.source}`;
+  if (!profile && isMap(rolesNode)) {
     for (const pair of rolesNode.items) {
       const key = String((pair.key as { value?: unknown }).value ?? pair.key) as keyof typeof s.notes;
       (pair.key as { commentBefore?: string }).commentBefore = ` ${s.notes[key]}`;
@@ -271,14 +281,35 @@ async function configText(root: string | null, d: Detectors): Promise<string> {
   return String(doc);
 }
 
+export type InitOptions = { detectors?: Detectors; endpoint?: string; profile?: string; fetch?: typeof fetch };
+
+/**
+ * The profile init starts from: the one named by --profile, else `profile.yaml` in the personal config folder when
+ * there is no config yet. Null for neither.
+ */
+async function chooseProfile(dir: string, opts: InitOptions): Promise<Profile | null> {
+  const fetchOpt = opts.fetch ? { fetch: opts.fetch } : {};
+  if (opts.profile !== undefined) return loadProfile(opts.profile, fetchOpt);
+  if (await exists(join(dir, "config.yaml"))) return null;
+  const file = join(personalConfigDir(), "profile.yaml");
+  if (!(await exists(file))) return null;
+  const profile = await loadProfile(file, fetchOpt);
+  console.log(`using your profile from ${file}`);
+  return profile;
+}
+
 /**
  * Writes the starter config and rules into `dir` (shown as `label` in messages), keeping what is there.
  * `testRoot` is where a test command is detected; null for a workspace.
  */
-async function writeStarter(dir: string, label: string, testRoot: string | null, opts: { detectors?: Detectors; endpoint?: string }): Promise<void> {
+async function writeStarter(dir: string, label: string, testRoot: string | null, opts: InitOptions): Promise<void> {
+  // a profile that can't be read or isn't a valid config stops init before anything is written
+  const profile = await chooseProfile(dir, opts);
   let detectors = opts.detectors ?? {};
   if (opts.endpoint !== undefined) {
-    if (await exists(join(dir, "config.yaml"))) {
+    if (profile) {
+      console.log(`--endpoint wasn't used: ${label}/config.yaml comes from the profile; set the roles' endpoint and model by hand`);
+    } else if (await exists(join(dir, "config.yaml"))) {
       console.log(`${label}/config.yaml exists, so --endpoint wasn't used; remove it to write a new one, or set the roles' endpoint and model by hand`);
     } else {
       const base = endpointBase(opts.endpoint);
@@ -301,11 +332,11 @@ async function writeStarter(dir: string, label: string, testRoot: string | null,
     console.log(`wrote ${label}/${rel}`);
   };
 
-  await write("config.yaml", () => configText(testRoot, detectors));
+  await write("config.yaml", () => configText(testRoot, detectors, profile));
   for (const name of RULE_NAMES) await write(`rules/${name}.md`, () => STARTER_RULES[name]);
 }
 
-export async function initCommand(root: string, opts: { detectors?: Detectors; endpoint?: string } = {}): Promise<void> {
+export async function initCommand(root: string, opts: InitOptions = {}): Promise<void> {
   if (!(await isRepo(root))) throw new Error(`${root} is not a git repository; run git init first`);
   await assertTopLevel(root);
   await refuseOldDir(root);
@@ -327,7 +358,7 @@ export function nextLine(workspace?: string): string {
  * `.pairloop/.gitignore` beside the workspace file ignores the state folder's run state, so when the workspace
  * folder is in a git repo its config and rules can be committed there.
  */
-export async function initWorkspaceCommand(ws: Pick<Workspace, "folder" | "stem" | "stateDir"> & { file?: string }, opts: { detectors?: Detectors; endpoint?: string } = {}): Promise<void> {
+export async function initWorkspaceCommand(ws: Pick<Workspace, "folder" | "stem" | "stateDir"> & { file?: string }, opts: InitOptions = {}): Promise<void> {
   await refuseOldDir(ws.folder, `ws-${ws.stem}`);
   const label = `${DIR}/ws-${ws.stem}`;
   await writeStarter(ws.stateDir, label, null, opts);

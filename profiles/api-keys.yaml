@@ -1,0 +1,11 @@
+# Suits queues, bench runs and overnight work that nobody watches, where a login could expire mid-run.
+# Every role runs claude-code billed to the key in ANTHROPIC_API_KEY, so each call costs cash.
+# A run may spend $5 and all runs in a day $50; unattended runs refuse to start on a login.
+version: 1
+roles:
+  planner: { agent: claude-code, model: opus, auth: api_key, api_key_env: ANTHROPIC_API_KEY }
+  implementer: { agent: claude-code, model: sonnet, auth: api_key, api_key_env: ANTHROPIC_API_KEY }
+  reviewer: { agent: claude-code, model: opus, auth: api_key, api_key_env: ANTHROPIC_API_KEY }
+  escalation: { agent: claude-code, model: opus, auth: api_key, api_key_env: ANTHROPIC_API_KEY }
+limits: { run_usd: 5, day_usd: 50 }
+unattended: { require_api_key: true }

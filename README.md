@@ -116,6 +116,17 @@ Three starting points are in [examples/](examples/):
 
 Copy one to `.pairloop/config.yaml` and change the tool names and the test command.
 
+## Team setup
+
+Pick a setup once and start every repo from it: `pairloop init --profile claude-only`. The shipped profiles are in [profiles/](profiles/):
+
+- `claude-only`: Claude Code in every role, on each person's login.
+- `cursor-and-claude`: Cursor plans and builds, Claude Code reviews, both on logins.
+- `api-keys`: Claude Code on an API key in every role, with spend caps, for queues, bench and overnight runs.
+- `local-editor`: Claude Code plans and reviews, a model server on your machine writes the code.
+
+A team can keep its own profile in a repo and point `init` at it, as a file (`--profile ../team/pairloop.yaml`) or an https URL (`--profile https://example.com/pairloop.yaml`). A profile is an ordinary config file, up to 64 KB, and must pass the same checks. `init` takes its roles and its `sessions`, `review`, `limits`, `unattended` and `prices` sections, and still detects your test command and writes the rules. If you keep a `profile.yaml` in your personal config folder (the one that holds your personal rules), `init` uses it when you don't pass `--profile`.
+
 ## Helper model
 
 Any role can name a `helper:`, a cheap model endpoint (Haiku, or a local model) that reads and searches project files for the main agent while a stronger model does the main work. The planner, implementer, reviewer and escalation roles each take their own:

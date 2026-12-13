@@ -1,0 +1,8 @@
+# Suits a team where everyone has Claude Code signed in and nobody wants another tool.
+# Every role runs claude-code on the user's own login, so a call costs no cash, only the seat's limits.
+version: 1
+roles:
+  planner: { agent: claude-code, model: opus }
+  implementer: { agent: claude-code, model: sonnet }
+  reviewer: { agent: claude-code, model: opus }
+  escalation: { agent: claude-code, model: opus }

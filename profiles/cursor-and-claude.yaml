@@ -1,0 +1,9 @@
+# Suits a team with Cursor and Claude Code seats: Cursor plans and builds, Claude reviews.
+# cursor-agent plans, implements and takes over when the build can't finish, all on the user's Cursor login.
+# claude-code reviews with sonnet on the user's Claude login. No role is paid by a key.
+version: 1
+roles:
+  planner: { agent: cursor-agent }
+  implementer: { agent: cursor-agent }
+  reviewer: { agent: claude-code, model: sonnet }
+  escalation: { agent: cursor-agent }
