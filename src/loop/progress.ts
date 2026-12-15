@@ -44,6 +44,8 @@ type Current = {
   approx: boolean;
   /** When the first token arrived; the rate is measured from here, so reading the prompt doesn't count. */
   firstAt: number | null;
+  /** What a streaming tool last said it is doing, e.g. "reading lib/table.ts". */
+  activity: string | null;
   timer: ReturnType<typeof setInterval>;
 };
 
@@ -84,6 +86,7 @@ export class Progress {
         if (writing > 0) parts.push(`${(c.tokens / writing).toFixed(1)}/s`);
       }
     }
+    if (c.activity) parts.push(c.activity);
     return parts.join(" · ");
   }
 
@@ -92,11 +95,16 @@ export class Progress {
     const tty = "tty" in this.sink;
     const timer = setInterval(() => (tty ? this.draw() : this.plain()), tty ? REDRAW_MS : PLAIN_EVERY_MS);
     timer.unref?.();
-    this.cur = { step, note, who, counts, started: this.now(), tokens: 0, approx: false, firstAt: null, timer };
+    this.cur = { step, note, who, counts, started: this.now(), tokens: 0, approx: false, firstAt: null, activity: null, timer };
     if (tty) {
       live.add(this.around);
       this.draw();
     }
+  }
+
+  /** What the agent says it is doing now; shown after the time until it says something else. */
+  activity(what: string): void {
+    if (this.cur) this.cur.activity = what;
   }
 
   /** The tokens written so far in this step. */
@@ -138,7 +146,7 @@ export class Progress {
         this.start(step(), counts ? (task.model ?? who) : who, counts, task.progressNote);
         let ok = false;
         try {
-          const res = await agent.run({ ...task, onTokens: (n, approx) => this.tokens(n, approx) });
+          const res = await agent.run({ ...task, onTokens: (n, approx) => this.tokens(n, approx), onActivity: (what) => this.activity(what) });
           ok = res.ok;
           return res;
         } finally {

@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative } from "node:path";
 import { DIR } from "../constants.js";
 import type { RoleConfig } from "../config/schema.js";
@@ -260,12 +260,24 @@ export class CommandAgent implements Agent {
           durationMs: Date.now() - start, error: tooLong,
         };
       }
+      const stream = this.preset.streamLine;
+      // the tool names files by their real path; the tree may be reached through a link (macOS's /var, /tmp)
+      const streamCwd = stream ? await realpath(t.cwd).catch(() => t.cwd) : t.cwd;
       const raw = await runProcess(argv, {
         cwd: t.cwd,
         timeoutMs: t.timeoutMs,
         signal: t.signal,
         env: this.preset.env?.(this.rc),
         input: this.preset.promptVia === "stdin" ? promptText : undefined,
+        ...(stream
+          ? {
+              stdoutLine: (line: string) => {
+                const r = stream(line, streamCwd);
+                if (r.activity) t.onActivity?.(r.activity);
+                return r.keep;
+              },
+            }
+          : {}),
       });
 
       // The tool says it failed in its own JSON: that text beats "exited with code 1".

@@ -37,6 +37,8 @@ export type AgentTask = {
   noTools?: true;
   /** Called as an endpoint's answer streams in: the tokens it has written so far, and whether that is an estimate. */
   onTokens?: (tokens: number, approx: boolean) => void;
+  /** Called when a tool that streams its session says what it is doing, e.g. "reading lib/table.ts". */
+  onActivity?: (what: string) => void;
 };
 
 export type AgentResult = {

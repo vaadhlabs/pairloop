@@ -28,6 +28,11 @@ export type RunOpts = {
   shell?: boolean;
   /** Also capture stdout and stderr interleaved. */
   all?: boolean;
+  /**
+   * Sees each stdout line as it arrives; only the lines it returns true for are kept in `stdout`. Dropped lines
+   * don't count toward the capture cap, so a tool that streams its whole session keeps only what is read later.
+   */
+  stdoutLine?: (line: string) => boolean;
 };
 
 const KILL_GRACE_MS = 5000;
@@ -63,6 +68,20 @@ function killTree(pid: number | undefined): () => void {
   };
 }
 
+/** An execa line transform that keeps the lines `keep` returns true for; a throwing `keep` keeps the line. */
+function lineFilter(keep: (line: string) => boolean) {
+  return function* (line: unknown) {
+    const text = typeof line === "string" ? line : String(line);
+    let kept = true;
+    try {
+      kept = keep(text);
+    } catch {
+      /* a reader that fails must not lose the tool's output */
+    }
+    if (kept) yield text;
+  };
+}
+
 export async function runProcess(argv: string[], opts: RunOpts): Promise<RawResult> {
   const start = Date.now();
   const done = (r: Omit<RawResult, "durationMs">): RawResult => ({ ...r, durationMs: Date.now() - start });
@@ -94,6 +113,7 @@ export async function runProcess(argv: string[], opts: RunOpts): Promise<RawResu
       detached: !isWin,
       maxBuffer: opts.maxBuffer ?? MAX_BUFFER,
       windowsHide: true,
+      ...(opts.stdoutLine ? { stdout: { transform: lineFilter(opts.stdoutLine) } } : {}),
     });
     pid = child.pid;
     if (pid !== undefined) trackGroup(pid);

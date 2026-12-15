@@ -1,3 +1,4 @@
+import { cursorStreamLine, type StreamLine } from "./cursor-stream.js";
 import { join } from "node:path";
 import type { RoleConfig } from "../config/schema.js";
 import { stripUserinfo } from "../util/userinfo.js";
@@ -33,6 +34,11 @@ export type Preset = {
   parseLimit?(text: string, now: Date): UsageLimit | null;
   /** True when the output says the tool stopped the call at the spend figure it was given (a budget flag). */
   parseBudgetStop?(stdout: string): boolean;
+  /**
+   * For a tool that streams its session on stdout: reads each line as it arrives, says what the agent is doing (for
+   * the progress line), and whether the line is kept for the parsers above. Lines it drops never reach them.
+   */
+  streamLine?(line: string, cwd: string): StreamLine;
   /**
    * The variable the tool reads its API key from. Only a preset that has one can take `auth: api_key` without an
    * endpoint: pairloop copies the key from api_key_env into it.
@@ -254,12 +260,14 @@ export function parseDashList(stdout: string): ModelEntry[] {
 }
 
 // cursor-agent 2026.04.17-787b533: -p, --output-format, --force, --model, --mode and --trust
-// appear in `cursor-agent --help`. Its help says -p has write and shell access, so read-only
+// appear in `cursor-agent --help` (and in 2026.12.14-b001b4d, which adds stream-json to --output-format). Its help says -p has write and shell access, so read-only
 // runs use --mode ask, which its help also calls read-only. Not --mode plan: there the agent
 // writes its plan with its own plan tool, and with -p the JSON result holds only the line it
 // said before that (a planner's 15k-token plan came back as 600 characters of narration, and
 // a small "answer with ## Goal, ## Steps" prompt as 91), so no plan or findings ever arrived.
-// --trust skips the workspace prompt in headless mode.
+// --trust skips the workspace prompt in headless mode. Output is stream-json, so the progress line can say what the
+// agent is doing (reading a file, running a command) during a long call; only its last line, the same result object
+// `--output-format json` prints, is kept for the parsers (see cursor-stream.ts).
 const cursorAgent: Preset = {
   bin: "cursor-agent",
   verified: true,
@@ -268,7 +276,7 @@ const cursorAgent: Preset = {
   rulesVia: "prompt",
   argv: (task, rc, prompt) => [
     "-p",
-    "--output-format", "json",
+    "--output-format", "stream-json",
     "--trust",
     ...(task.mode === "read_only" ? ["--mode", "ask"] : ["--force"]),
     ...model(task, rc),
@@ -281,6 +289,7 @@ const cursorAgent: Preset = {
   },
   parseFailure: errorResult,
   parseLimit: parseCursorLimit,
+  streamLine: cursorStreamLine,
   keyVar: "CURSOR_API_KEY",
   env: (rc) => keyEnv(rc, "CURSOR_API_KEY"),
   // Checked on a machine (Dec 12): the JSON reply carries `usage` with inputTokens, outputTokens, cacheReadTokens and

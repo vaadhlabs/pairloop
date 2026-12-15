@@ -68,6 +68,23 @@ describe("progress reporter", () => {
     expect(logged).toEqual(["[fix] done in 2m05s · 900 ~tokens"]);
   });
 
+  it("a streaming tool's latest activity follows the time in the live line", async () => {
+    const lines: string[] = [];
+    const p = new Progress({ line: (m) => lines.push(m) }, () => {});
+    const agent = p.wrap({
+      name: "cursor-agent",
+      async run(t) {
+        t.onActivity?.("reading lib/table.ts");
+        await vi.advanceTimersByTimeAsync(60_000);
+        t.onActivity?.("running aws ce get-cost-and-usage");
+        await vi.advanceTimersByTimeAsync(60_000);
+        return result();
+      },
+    }, () => "escalate");
+    await agent.run(task());
+    expect(lines).toEqual(["[escalate] cursor-agent · 1m00s · reading lib/table.ts", "[escalate] cursor-agent · 2m00s · running aws ce get-cost-and-usage"]);
+  });
+
   it("a call that re-asks says so after the step's name, in the live line and in its ending line", async () => {
     const lines: string[] = [];
     const logged: string[] = [];

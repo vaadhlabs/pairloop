@@ -11,7 +11,7 @@ These names work in `agent:` with no further setup.
 | Name | Program | Read-only | Flags checked on this machine | Version checked |
 |---|---|---|---|---|
 | `claude-code` | `claude` | yes | yes | 2.1.148 |
-| `cursor-agent` | `cursor-agent` | yes, with `--mode ask` | yes | 2026.04.17-787b533 |
+| `cursor-agent` | `cursor-agent` | yes, with `--mode ask` | yes | 2026.12.14-b001b4d |
 | `codex` | `codex` | yes, with `--sandbox read-only` | no | not checked |
 | `grok` | `grok` | no | no | not checked |
 | `gemini` | `gemini` | no | no | not checked |
