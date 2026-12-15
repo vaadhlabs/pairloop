@@ -107,6 +107,18 @@ describe("workspace scope", () => {
     expect(notes).toEqual([]);
   });
 
+  it("scope: cursor-agent's read-only roles run in ask mode, whose answer carries the plan or findings, and edits run with --force", () => {
+    const t = (mode: AgentTask["mode"]): AgentTask => ({ role: "planner", mode, cwd: "/w", runDir: "/r", promptFile: "/r/p.md", systemText: "", timeoutMs: 1000 });
+    const cursor = PRESETS["cursor-agent"]!;
+    const ro = cursor.argv(t("read_only"), rc(), "P");
+    expect(ro.slice(ro.indexOf("--mode"), ro.indexOf("--mode") + 2)).toEqual(["--mode", "ask"]);
+    expect(ro).not.toContain("plan");
+    expect(ro).not.toContain("--force");
+    const ed = cursor.argv(t("edit"), rc(), "P");
+    expect(ed).toContain("--force");
+    expect(ed).not.toContain("--mode");
+  });
+
   it("scope: codex gets --skip-git-repo-check in a workspace run only; its single-repo argv is unchanged", () => {
     const t = (mode: AgentTask["mode"], members?: AgentTask["members"]): AgentTask => ({
       role: "implementer", mode, cwd: "/w", runDir: "/r", promptFile: "/r/p.md", systemText: "", timeoutMs: 1000, ...(members ? { members } : {}),

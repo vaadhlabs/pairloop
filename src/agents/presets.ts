@@ -255,7 +255,11 @@ export function parseDashList(stdout: string): ModelEntry[] {
 
 // cursor-agent 2026.04.17-787b533: -p, --output-format, --force, --model, --mode and --trust
 // appear in `cursor-agent --help`. Its help says -p has write and shell access, so read-only
-// runs use --mode plan (read-only/planning). --trust skips the workspace prompt in headless mode.
+// runs use --mode ask, which its help also calls read-only. Not --mode plan: there the agent
+// writes its plan with its own plan tool, and with -p the JSON result holds only the line it
+// said before that (a planner's 15k-token plan came back as 600 characters of narration, and
+// a small "answer with ## Goal, ## Steps" prompt as 91), so no plan or findings ever arrived.
+// --trust skips the workspace prompt in headless mode.
 const cursorAgent: Preset = {
   bin: "cursor-agent",
   verified: true,
@@ -266,7 +270,7 @@ const cursorAgent: Preset = {
     "-p",
     "--output-format", "json",
     "--trust",
-    ...(task.mode === "read_only" ? ["--mode", "plan"] : ["--force"]),
+    ...(task.mode === "read_only" ? ["--mode", "ask"] : ["--force"]),
     ...model(task, rc),
     prompt,
   ],
