@@ -421,6 +421,12 @@ export async function ignoredAmong(root: string, paths: string[]): Promise<{ ign
   return { ignored, unreachable };
 }
 
+/** The folders git ignores, with forward slashes and no closing one. What is inside an ignored folder isn't listed. */
+export async function ignoredFolders(root: string): Promise<string[]> {
+  const r = await execa("git", ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], { cwd: root, stripFinalNewline: false });
+  return r.stdout.split("\0").filter((p) => p.endsWith("/")).map((p) => p.slice(0, -1));
+}
+
 /** Absolute path of the project's top-level directory for a working directory, or null outside a repo. */
 export async function repoTopLevel(cwd: string): Promise<string | null> {
   try {

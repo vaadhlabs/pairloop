@@ -1,5 +1,5 @@
 import { isAllowedCheck } from "../steps/verify.js";
-import { mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Document, isMap } from "yaml";
@@ -9,6 +9,7 @@ import { refuseOldDir } from "./common.js";
 import { detectAgents, detectEndpoints, endpointBase, probeEndpoint, suggest, type Endpoint } from "../detect/detect.js";
 import { ensureExcludes, ignoredAmong, ignoreSource, isRepo, assertTopLevel, realish, repoTopLevel } from "../git/git.js";
 import type { Workspace } from "../workspace/file.js";
+import { jsWorkspace, nestedModules, real, within } from "../worktree/deps.js";
 import { STARTER_RULES, RULE_NAMES } from "../rules/templates.js";
 import { workspaceArg } from "../util/shell.js";
 import { loadProfile, type Profile } from "../config/profile.js";
@@ -45,51 +46,6 @@ async function ignoredDepFolders(root: string): Promise<string[]> {
   if (!present.length) return [];
   const { ignored } = await ignoredAmong(root, present);
   return present.filter((d) => ignored.has(d));
-}
-
-/** True when `p` is `base` or lies below it. */
-const within = (base: string, p: string) => {
-  const rel = relative(base, p);
-  return !rel.startsWith("..") && !isAbsolute(rel);
-};
-
-/** `root`'s real path, so paths read from links and install records compare with it. */
-const real = (p: string) => realpath(p).catch(() => p);
-
-/**
- * True when `root` is a JS workspace: its node_modules then holds links back to the project's own packages, and a
- * worktree that linked it would run the project's original code. Known by package.json `workspaces`,
- * pnpm-workspace.yaml or lerna.json `packages`, or by a package in node_modules that is a link into the project.
- */
-async function jsWorkspace(root: string): Promise<boolean> {
-  try {
-    const pkg = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as { workspaces?: unknown };
-    const w = pkg.workspaces;
-    if ((Array.isArray(w) && w.length) || (w && typeof w === "object" && Array.isArray((w as { packages?: unknown }).packages))) return true;
-  } catch {
-    // no usable package.json
-  }
-  if (await exists(join(root, "pnpm-workspace.yaml"))) return true;
-  try {
-    const lerna = JSON.parse(await readFile(join(root, "lerna.json"), "utf8")) as { packages?: unknown; useWorkspaces?: unknown };
-    if (Array.isArray(lerna.packages) || lerna.useWorkspaces === true) return true;
-  } catch {
-    // no usable lerna.json
-  }
-  const top = await real(root);
-  const modules = join(top, "node_modules");
-  const linksInside = async (dir: string, depth: number): Promise<boolean> => {
-    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-    for (const e of entries) {
-      const p = join(dir, e.name);
-      if (e.isSymbolicLink()) {
-        const to = await realpath(p).catch(() => null);
-        if (to && within(top, to) && !within(modules, to)) return true;
-      } else if (depth === 0 && e.isDirectory() && e.name.startsWith("@") && (await linksInside(p, 1))) return true;
-    }
-    return false;
-  };
-  return linksInside(modules, 0);
 }
 
 /** The install a JS workspace's worktree runs, from the lockfile there; without one, the workspace's own tool. */
@@ -152,10 +108,11 @@ async function editableVenv(root: string, venv: string): Promise<boolean> {
  * What a worktree needs for its tests. `link`: the ignored dependency folders it can share with the project.
  * `setup`: an install every worktree must run, for a folder that can't be shared (a JS workspace's node_modules,
  * a virtual environment with an editable install of the project), with `why` saying so for the config's comment.
+ * `linksBack`: nested node_modules left out because they link back into the project.
  * `suggest`: an install to offer in a comment when everything can be linked. `tests`: the test command to use
  * instead of the detected one, so tests run in the worktree's own environment.
  */
-type WorktreePlan = { link: string[]; setup: string | null; why: string[]; suggest: string | null; tests: string | null };
+type WorktreePlan = { link: string[]; setup: string | null; why: string[]; linksBack: string[]; suggest: string | null; tests: string | null };
 
 /** Install commands by lockfile, in the order they are looked for, suggested when linking is enough. */
 const SETUPS: ReadonlyArray<[string, string]> = [
@@ -188,7 +145,10 @@ async function worktreePlan(root: string, testCmd: string | null): Promise<Workt
       if (m) tests = `${uv ? "uv run pytest" : `${d}/bin/python -m pytest`}${m[1] ? ` ${m[1]}` : ""}`;
     } else link.push(d);
   }
-  if (installs.length) return { link, setup: installs.join(" && "), why, suggest: null, tests };
+  const nested = await nestedModules(root);
+  link.push(...nested.link);
+  const linksBack = nested.linksBack;
+  if (installs.length) return { link, setup: installs.join(" && "), why, linksBack, suggest: null, tests };
   let suggest: string | null = null;
   for (const [file, cmd] of SETUPS) {
     if (await exists(join(root, file))) {
@@ -196,7 +156,7 @@ async function worktreePlan(root: string, testCmd: string | null): Promise<Workt
       break;
     }
   }
-  return { link, setup: null, why, suggest, tests };
+  return { link, setup: null, why, linksBack, suggest, tests };
 }
 
 const strip = (r: Record<string, unknown>) => {
@@ -274,7 +234,8 @@ async function configText(root: string | null, d: Detectors, profile: Profile | 
       if (pair) (pair.key as { commentBefore?: string }).commentBefore = text;
     };
     note("default", ` runs work in a worktree, so your own files stay free; ${NAME} run --here works in place for one run`);
-    if (plan.link.length) note("link", " ignored folders the tests need, linked into each worktree");
+    const left = plan.linksBack.length ? ` not linked, because they link back to the project's own code: ${plan.linksBack.join(", ")}` : "";
+    if (plan.link.length) note("link", [" ignored folders the tests need, linked into each worktree", ...(left ? [left] : [])].join("\n"));
     if (plan.setup) note("setup", `${plan.why.map((w) => ` ${w}`).join("\n")}\n so each worktree installs its own`);
     if (plan.suggest) worktreeNode.comment = ` linking is usually enough; to install in each new worktree instead (slower), uncomment:\n setup: ${plan.suggest}`;
   }

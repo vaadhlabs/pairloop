@@ -89,6 +89,20 @@ describe("tree", () => {
     expect(await exists(join(root, ".pairloop/worktrees/r2"))).toBe(false);
   });
 
+  it("tree: says which nested node_modules aren't linked, unless setup installs them or they are linked", async () => {
+    const root = await project();
+    for (const d of ["a", "b"]) await mkdir(join(root, "parts", d, "node_modules", "moment"), { recursive: true });
+    const said = async (id: string, c: Partial<Config["worktree"]>) => (await createRunTree(root, id, cfg(c), O)).notes.filter((n) => n.startsWith("not linked"));
+    expect(await said("r1", { link: ["parts/a/node_modules"] })).toEqual([
+      "not linked: parts/b/node_modules. Tests that need it can't run here; add it to worktree.link",
+    ]);
+    expect(await said("r2", {})).toEqual([
+      "not linked: parts/a/node_modules, parts/b/node_modules. Tests that need them can't run here; add them to worktree.link",
+    ]);
+    expect(await said("r3", { link: ["parts/a/node_modules/", "parts/b/node_modules"] })).toEqual([]);
+    expect(await said("r4", { setup: "true" })).toEqual([]);
+  });
+
   it("tree: untracked symlinks are kept only when they point inside the project", async () => {
     const root = await project();
     await symlink("src/a.ts", join(root, "inner"));

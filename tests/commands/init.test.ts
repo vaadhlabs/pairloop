@@ -209,6 +209,30 @@ describe("init", () => {
     expect(text).toMatch(/^\s*# setup: npm ci$/m);
   });
 
+  it("init: a project whose parts each have their own node_modules links those too, but not ones in build output or ones that link back", async () => {
+    const { cfg, text } = await initWith(async (root) => {
+      await writeFile(join(root, ".gitignore"), "node_modules/\ncdk.out/\n");
+      await writeFile(join(root, "package.json"), JSON.stringify({ name: "app" }));
+      await mkdir(join(root, "shared"));
+      for (const d of ["node_modules/jest", "parts/b/node_modules/moment", "parts/a/node_modules/moment", "parts/a/node_modules/moment/node_modules/x", "cdk.out/asset/node_modules/moment", "parts/c/node_modules"]) {
+        await mkdir(join(root, d), { recursive: true });
+      }
+      await symlink("../../../shared", join(root, "parts", "c", "node_modules", "shared"));
+    });
+    expect(cfg.worktree).toMatchObject({ link: ["node_modules", "parts/a/node_modules", "parts/b/node_modules"], setup: null });
+    expect(text).toMatch(/^\s*# not linked, because they link back to the project's own code: parts\/c\/node_modules$/m);
+  });
+
+  it("init: a JS workspace's nested node_modules aren't linked either", async () => {
+    const { cfg } = await initWith(async (root) => {
+      await writeFile(join(root, ".gitignore"), "node_modules\n");
+      await writeFile(join(root, "pnpm-workspace.yaml"), "packages:\n  - packages/*\n");
+      await mkdir(join(root, "node_modules"));
+      await mkdir(join(root, "packages", "a", "node_modules", "x"), { recursive: true });
+    });
+    expect(cfg.worktree).toMatchObject({ link: [], setup: "pnpm install" });
+  });
+
   it("init: a .venv with an editable install of the project isn't linked; a plain one is", async () => {
     const site = (root: string) => join(root, ".venv", "lib", "python3.12", "site-packages");
     const python = async (root: string, extra: (root: string) => Promise<void>) => {

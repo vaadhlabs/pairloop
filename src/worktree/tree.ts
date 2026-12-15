@@ -7,6 +7,7 @@ import { RunRefused } from "../run/refused.js";
 import { RUN_ID } from "../run/store.js";
 import { workspaceArg } from "../util/shell.js";
 import { boundedTail, runShell } from "../steps/tests.js";
+import { nestedModules } from "./deps.js";
 
 const treePath = (root: string, runId: string) => join(root, DIR, "worktrees", runId);
 
@@ -68,6 +69,7 @@ export async function createRunTree(
     await carryChanges(root, path, notes);
     stopIf(opts.signal);
     const links = await linkIgnored(root, path, wanted, notes);
+    if (!cfg.setup) await unlinkedNote(root, wanted, notes);
     stopIf(opts.signal);
     if (cfg.setup) {
       const before = await trackedTree(path);
@@ -159,6 +161,14 @@ async function linkIgnored(root: string, path: string, links: string[], notes: s
     notes.push(`linked ${l}`);
   }
   return made;
+}
+
+/** Names the project's nested node_modules that `links` leaves out: tests that need one fail in the worktree as if it weren't installed. */
+async function unlinkedNote(root: string, links: string[], notes: string[]): Promise<void> {
+  const left = (await nestedModules(root)).link.filter((d) => !links.includes(d));
+  if (!left.length) return;
+  const [it, names] = [left.length === 1 ? "it" : "them", left.length > 5 ? `${left.slice(0, 5).join(", ")} and ${left.length - 5} more` : left.join(", ")];
+  notes.push(`not linked: ${names}. Tests that need ${it} can't run here; add ${it} to worktree.link`);
 }
 
 /** The run's folder and status.json exist: its worktree (`at` for a workspace member) is the run's result now, and a hard exit keeps it. */
