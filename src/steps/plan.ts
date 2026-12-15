@@ -12,7 +12,7 @@ import { personalRulesDir } from "../rules/personal.js";
 import { splitMemberPath, type RunMember } from "../run/members.js";
 import { noteSession, sessionFor, sessionLog } from "../run/sessions.js";
 import { type Status } from "../run/store.js";
-import { agentFailure, saveOutput } from "./output.js";
+import { agentFailure, keepRejected, saveOutput } from "./output.js";
 
 export type StepContext = {
   /**
@@ -139,7 +139,14 @@ export function workspaceText(ctx: StepContext): string {
   );
 }
 
-export function parsePlan(md: string): Plan {
+/**
+ * A heading stuck to the end of a sentence (`Reading the tests first.## Goal`) is put on its own line: cursor-agent's
+ * answer is its messages joined with nothing between them. With a space before it, it is a heading someone mentions.
+ */
+const GLUED_HEADING = new RegExp(`([^\\s#])(##[ \\t]+(?:${HEADINGS.join("|")})[ \\t]*)$`, "gim");
+
+export function parsePlan(text: string): Plan {
+  const md = text.replace(/\r\n/g, "\n").replace(GLUED_HEADING, "$1\n\n$2");
   const s = sections(md);
   const problems: string[] = [];
   const need = (h: (typeof HEADINGS)[number]): string => {
@@ -269,6 +276,7 @@ export async function runPlanner(ctx: StepContext, opts: { feedback?: string } =
     } catch (e) {
       if (!(e instanceof PlanError) || attempt === 1) throw e;
       error = e.message;
+      await keepRejected(ctx.runDir, "plan", 1, md, e.message);
     }
   }
   throw new PlanError("unreachable");

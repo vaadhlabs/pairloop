@@ -108,6 +108,20 @@ describe("review", () => {
     expect(await readFile(join(runDir, "review-prompt-1.md"), "utf8")).toContain("rejected");
   });
 
+  it("review: the prompt names every verdict and what it does, so an approving reviewer doesn't have to guess the word", async () => {
+    const agent = new FakeAgent([{ output: JSON.stringify(review({ verdict: "accept", findings: [] })) }]);
+    await runReviewer(ctx(agent), 1, { plan, diff: "d", tests });
+    const prompt = await readFile(join(runDir, "review-prompt-1.md"), "utf8");
+    for (const v of ["accept", "fix", "escalate", "replan", "ask_human"]) expect(prompt).toMatch(new RegExp(`^- \`${v}\`: \\S`, "m"));
+    expect(prompt).toContain("`verdict` is exactly one of these words:");
+  });
+
+  it("review: a rejected answer is kept next to the one that replaced it", async () => {
+    const agent = new FakeAgent([{ output: "{ first try" }, { output: JSON.stringify(review({ verdict: "accept", findings: [] })) }]);
+    expect((await runReviewer(ctx(agent), 1, { plan, diff: "d", tests })).verdict).toBe("accept");
+    expect(await readFile(join(runDir, "review-1-rejected.txt"), "utf8")).toBe("## rejected\n\nthe reviewer output is not valid JSON\n\n## answer\n\n{ first try\n");
+  });
+
   it("review: the log entry carries tokens, list price, cash and where the price came from", async () => {
     const agent = new FakeAgent([{ output: JSON.stringify(review()), costUsd: 0.25, usage: { input: 10, cacheWrite: 0, cacheRead: 100, output: 5 } }]);
     await runReviewer(ctx(agent), 1, { plan, diff: "d", tests });

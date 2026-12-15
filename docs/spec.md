@@ -38,6 +38,7 @@ Everything lives under `.pairloop/` in the project:
     findings-<n>.json  review as data
     tests-<n>.txt    test output after each build or fix
     <step>-<n>.out.txt  what each agent printed (stdout, stderr), per step and round
+    <step>-<n>-rejected.txt  a plan or review that wasn't in the right format, and why, kept when it is asked for again
     log.jsonl        one line per step: role, agent, start, end, exit, cost
     status.json      run state, round, verdict history, snapshot refs
   lock             present while a run is active

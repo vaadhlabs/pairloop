@@ -13,7 +13,7 @@ import { loadRules } from "../rules/load.js";
 import { strayEntries } from "../run/members.js";
 import { chains, dropSessions, noteSession, plannerFork, recordSession, sessionFor, sessionLog } from "../run/sessions.js";
 import { checkRulesText } from "./verify.js";
-import { agentFailure, saveOutput } from "./output.js";
+import { agentFailure, keepRejected, saveOutput } from "./output.js";
 import { prepareOutput, ruleSources, workspaceText, type Plan, type StepContext } from "./plan.js";
 import { failingNames, groupedTail, TAIL_LINES, type TestResult } from "./tests.js";
 
@@ -33,8 +33,19 @@ export type Finding = {
 /** Something for the person rather than the implementer: it was there before the change, or needs what the implementer can't do. */
 export type Note = { title: string; detail: string };
 
+/** Every verdict and what it does, as the review prompt says it; the answer is checked against the same words. */
+const VERDICTS = {
+  accept: "the change does what the prompt asked and nothing must be fixed. Findings that are only should_fix or optional can go with it.",
+  fix: "at least one finding is must_fix, and the implementer can fix it. Leave `prompt_issues` and `plan_issues` empty: anything in them turns this into `replan`.",
+  escalate: "the plan is right but the work is too hard for this implementer, so another fix round won't get there. The escalation agent takes over.",
+  replan: "the plan itself is wrong. Say how in `plan_issues` or `prompt_issues`; the work starts over from a new plan.",
+  ask_human: "only a person can settle it, such as a prompt that contradicts itself or a decision that isn't yours. The run stops; put the question in `summary`.",
+} as const;
+export type Verdict = keyof typeof VERDICTS;
+const VERDICT_WORDS = Object.keys(VERDICTS) as [Verdict, ...Verdict[]];
+
 export type Review = {
-  verdict: "accept" | "fix" | "escalate" | "replan" | "ask_human";
+  verdict: Verdict;
   summary: string;
   prompt_issues: string[];
   plan_issues: string[];
@@ -65,7 +76,7 @@ const findingSchema = z.object({
 });
 
 const reviewSchema = z.object({
-  verdict: z.enum(["accept", "fix", "escalate", "replan", "ask_human"]),
+  verdict: z.enum(VERDICT_WORDS),
   summary: z.string(),
   prompt_issues: z.array(z.string()).default([]),
   plan_issues: z.array(z.string()).default([]),
@@ -290,7 +301,7 @@ export type ReviewOutcome = { review: Review; carried: boolean };
 /**
  * The part of a review prompt that is the same every round of a run (and for the full and the resumed prompt), so
  * a provider's prompt cache can reuse it: the role line, the workspace note, the one-call note, the output example
- * (with `R<round>` placeholders, the round's number is in `roundHead`) and the rules for `check`.
+ * (with `R<round>` placeholders, the round's number is in `roundHead`), the verdicts and the rules for `check`.
  */
 function stablePart(ctx: StepContext, single: boolean): string[] {
   const ws = workspaceText(ctx);
@@ -300,7 +311,8 @@ function stablePart(ctx: StepContext, single: boolean): string[] {
       ? [`${ws} A finding's \`where\` starts with the repo's folder name too, and its \`check\` runs in that repo: write the check without a \`<repo>: \` prefix. Only ${NAME}'s own "Tests fail" finding writes its check with that prefix, one line per failing repo, the way acceptance checks are written.`]
       : []),
     ...(single ? [singleCallSection(ctx)] : []),
-    `## Output\n\nExample shape:\n\n\`\`\`json\n${JSON.stringify(SCHEMA_EXAMPLE, null, 2)}\n\`\`\``,
+    `## Output\n\nExample shape:\n\n\`\`\`json\n${JSON.stringify(SCHEMA_EXAMPLE, null, 2)}\n\`\`\`\n\n` +
+      `\`verdict\` is exactly one of these words:\n\n${VERDICT_WORDS.map((v) => `- \`${v}\`: ${VERDICTS[v]}`).join("\n")}`,
     checkRulesText(ctx.config.verify.allow),
   ];
 }
@@ -506,6 +518,7 @@ export async function reviewRound(ctx: StepContext, round: number, input: Review
       if (!(e instanceof ReviewError)) throw e;
       error = e.message;
       attempt++;
+      if (attempt < 2) await keepRejected(ctx.runDir, `review${suffix}`, round, out, e.message);
     }
   }
 

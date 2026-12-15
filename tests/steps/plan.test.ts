@@ -159,6 +159,24 @@ Notes with \`stray.ts\` outside a list.
     expect(await readFile(join(runDir, "plan-prompt.md"), "utf8")).toContain("missing ## Difficulty");
   });
 
+  it("plan: a heading run onto the end of the agent's opening remark still counts", () => {
+    // cursor-agent joins its messages with nothing between them
+    const p = parsePlan(`I'll read the tests first so the plan fits.${GOOD.trimStart()}`);
+    expect(p.goal).toBe(parsePlan(GOOD).goal);
+    expect(p.difficulty).toBe("medium");
+    expect(p.raw).toContain("so the plan fits.\n\n## Goal\n");
+    // a heading that is only mentioned in a sentence is not one
+    expect(() => parsePlan(NO_DIFF + "\nThis leaves out ## Difficulty\neasy\n")).toThrow(/missing ## Difficulty/);
+  });
+
+  it("plan: a rejected plan is kept next to the one that replaced it", async () => {
+    const agent = new FakeAgent([{ output: `FIRST-TRY\n${NO_DIFF}` }, { output: GOOD }]);
+    await runPlanner(ctx(agent));
+    const kept = await readFile(join(runDir, "plan-1-rejected.txt"), "utf8");
+    expect(kept).toContain("missing ## Difficulty");
+    expect(kept).toContain("## answer\n\nFIRST-TRY");
+  });
+
   it("plan: two bad plans throw PlanError", async () => {
     const agent = new FakeAgent([{ output: NO_DIFF }, { output: NO_DIFF }]);
     await expect(runPlanner(ctx(agent))).rejects.toBeInstanceOf(PlanError);

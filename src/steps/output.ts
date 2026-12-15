@@ -39,6 +39,11 @@ export function failureCause(res: AgentResult): string {
   return tail.length ? `${head}\n${tail.join("\n")}` : head;
 }
 
+/** Saves an answer that is about to be asked for again, and why, to `<step>-<n>-rejected.txt`: the next answer overwrites the step's own files. */
+export async function keepRejected(runDir: string, step: string, n: number, answer: string, why: string): Promise<void> {
+  await writeFile(join(runDir, `${step}-${n}-rejected.txt`), `## rejected\n\n${why}\n\n## answer\n\n${answer}\n`);
+}
+
 /** Saves what an agent printed to `<step>-<n>.out.txt` in the run folder, and says where. */
 export async function saveOutput(runDir: string, step: string, n: number, res: AgentResult): Promise<string> {
   const parts = [`## stdout\n\n${res.stdout}`, `## stderr\n\n${res.stderr}`];
