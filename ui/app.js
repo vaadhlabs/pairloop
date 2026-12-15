@@ -20,6 +20,7 @@ let drafts = {}; // rules file (in a workspace "<level>/<file>") -> unsaved text
 let openRun = null; // { id, status, files } while one run is open
 let queue = { items: [], worker: false, skipped: [] }; // last GET /api/queue
 let queueTimer;
+let runsTimer;
 let dirty = false;
 let uid = 0;
 let toastTimer;
@@ -752,12 +753,22 @@ export function formatCost(usd) {
   return typeof usd === "number" && Number.isFinite(usd) ? `$${usd === 0 || usd >= 0.01 ? usd.toFixed(2) : usd.toFixed(4)}` : "—";
 }
 
+/** What a running run is doing, by the step its status names. */
+const STEP_WORDS = { plan: "planning", gate: "checking the plan", build: "building", test: "testing", review: "reviewing", fix: "fixing", escalate: "escalated", final_review: "final review" };
+
+/** The state cell's words: a running run says its step and how long that step has taken, a paused one when its limit resets. */
+function stateWords(r) {
+  if (r.state === "paused" && r.resets_at) return `paused until ${new Date(r.resets_at).toLocaleString()}`;
+  if (r.state === "running" && r.current) return `running: ${STEP_WORDS[r.current.step] ?? r.current.step}, ${formatDuration(r.current.seconds)}`;
+  return r.state;
+}
+
 /** One run as the strings its table row shows. Start time, and when a paused run's limit resets, are in the viewer's local time. */
 export function runRow(r) {
   const at = new Date(r.started_at);
   return {
     id: r.id,
-    state: r.state === "paused" && r.resets_at ? `paused until ${new Date(r.resets_at).toLocaleString()}` : r.state,
+    state: stateWords(r),
     verdict: r.verdict ?? "—",
     started: Number.isNaN(at.getTime()) ? "—" : at.toLocaleString(),
     duration: formatDuration(r.duration_s),
@@ -766,8 +777,21 @@ export function runRow(r) {
   };
 }
 
+/** While the runs list is on screen, it is read again every few seconds so a running run's step and time stay current. */
+function watchRuns() {
+  clearInterval(runsTimer);
+  runsTimer = setInterval(async () => {
+    if (section !== "runs" || openRun) return clearInterval(runsTimer);
+    const r = await api("GET", "/api/runs");
+    if (r.status !== 200 || section !== "runs" || openRun) return;
+    state.runs = r.json.runs;
+    render();
+  }, 4000);
+}
+
 function runsSection() {
   if (openRun) return runDetail();
+  watchRuns();
   const rows = state.runs.map((r) => {
     const x = runRow(r);
     return h(
@@ -861,6 +885,7 @@ const focusables = (root) => [...root.querySelectorAll("button, input, select, t
 /** Redraws the page. Focus returns to the same control, or to the heading when the view itself changed. */
 function render(newView = false) {
   if (section !== "queue") clearInterval(queueTimer);
+  if (section !== "runs" || openRun) clearInterval(runsTimer);
   const nav = $("nav");
   const active = document.activeElement;
   const region = [nav, $("content")].find((r) => r.contains(active));

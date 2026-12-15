@@ -189,6 +189,8 @@ type RunSummary = {
   members?: string[];
   /** A paused run: when its tool said the usage limit resets (ISO), when it said. */
   resets_at?: string;
+  /** A running run: the step it is on and how many seconds that step has been going. */
+  current?: { step: string; seconds: number };
 };
 
 const LOG_TAIL = 1024 * 1024;
@@ -213,8 +215,12 @@ async function readLogTail(file: string): Promise<string> {
   }
 }
 
-/** Seconds from the run's start to its last finished step (or its last update when nothing was logged); cost is the one the run recorded when it ended, else what its log adds up to. */
-async function runTiming(dir: string, startedAt: string, updatedAt: string, recorded?: RunCost): Promise<{ duration_s: number | null; cost_usd: number | null; cash_usd: number | null }> {
+/**
+ * Seconds from the run's start to its last finished step (or its last update when nothing was logged); for a
+ * running run, to now, with the seconds since its last finished step (when the step in progress began). Cost is
+ * the one the run recorded when it ended, else what its log adds up to.
+ */
+async function runTiming(dir: string, startedAt: string, updatedAt: string, recorded?: RunCost, runningAt?: number): Promise<{ duration_s: number | null; cost_usd: number | null; cash_usd: number | null; step_s?: number }> {
   let lastEnd: number | null = null;
   const entries: LogEntry[] = [];
   let text = "";
@@ -236,13 +242,16 @@ async function runTiming(dir: string, startedAt: string, updatedAt: string, reco
     }
   }
   const start = Date.parse(startedAt);
-  const end = lastEnd ?? Date.parse(updatedAt);
-  const duration_s = Number.isNaN(start) || Number.isNaN(end) ? null : Math.max(0, Math.round((end - start) / 1000));
   const c = recorded ?? summarizeCost(entries);
-  return { duration_s, cost_usd: c.listUsd, cash_usd: c.cashUsd };
+  const secs = (from: number, to: number) => (Number.isNaN(from) || Number.isNaN(to) ? null : Math.max(0, Math.round((to - from) / 1000)));
+  if (runningAt !== undefined) {
+    const stepS = secs(lastEnd ?? start, runningAt);
+    return { duration_s: secs(start, runningAt), cost_usd: c.listUsd, cash_usd: c.cashUsd, ...(stepS === null ? {} : { step_s: stepS }) };
+  }
+  return { duration_s: secs(start, lastEnd ?? Date.parse(updatedAt)), cost_usd: c.listUsd, cash_usd: c.cashUsd };
 }
 
-async function runList(state: string): Promise<RunSummary[]> {
+async function runList(state: string, now: () => number = Date.now): Promise<RunSummary[]> {
   let names: string[];
   try {
     names = await readdir(join(state, "runs"));
@@ -255,9 +264,12 @@ async function runList(state: string): Promise<RunSummary[]> {
     try {
       const dir = join(state, "runs", id);
       const s = await readStatus(dir);
+      const running = s.state === "running";
+      const { step_s, ...timing } = await runTiming(dir, s.started_at, s.updated_at, recordedCost(s), running ? now() : undefined);
       out.push({
         id, state: s.state, round: s.round, verdict: s.verdicts.at(-1) ?? null, started_at: s.started_at, worktree: s.worktree ?? null,
-        ...(s.members ? { members: s.members.map((m) => m.name) } : {}), ...(await runTiming(dir, s.started_at, s.updated_at, recordedCost(s))),
+        ...(s.members ? { members: s.members.map((m) => m.name) } : {}), ...timing,
+        ...(running && step_s !== undefined ? { current: { step: s.step, seconds: step_s } } : {}),
         ...(s.state === "paused" && s.paused?.resetsAt ? { resets_at: s.paused.resetsAt } : {}),
       });
     } catch {
@@ -576,6 +588,8 @@ export async function handleApi(root: string, method: string, pathname: string, 
       }
       case "POST /detect":
         return ok({ agents: await detectAgents(), endpoints: await detectEndpoints() });
+      case "GET /runs":
+        return ok({ runs: await runList(stateDir(root, deps)) });
       case "GET /queue":
         return await queueState(root, deps);
       case "POST /queue":

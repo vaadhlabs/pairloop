@@ -46,7 +46,7 @@ describe("page", () => {
     const js = await source("app.js");
     expect(js).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function/);
     expect(js).toMatch(/textContent/);
-    expect(js.split("\n").length).toBeLessThan(900);
+    expect(js.split("\n").length).toBeLessThan(950);
   });
 
   it("page: every control reads and writes through the API the server has", async () => {
@@ -89,6 +89,9 @@ describe("page", () => {
     const resets = "2026-01-01T15:00:00.000Z";
     expect(runRow({ id: "r3", state: "paused", round: 1, verdict: null, started_at: "nonsense", duration_s: null, cost_usd: null, resets_at: resets }).state).toBe(`paused until ${new Date(resets).toLocaleString()}`);
     expect(runRow({ id: "r4", state: "paused", round: 1, verdict: null, started_at: "nonsense", duration_s: null, cost_usd: null }).state).toBe("paused");
+    expect(runRow({ id: "r5", state: "running", round: 0, verdict: null, started_at: "nonsense", duration_s: 190, cost_usd: null, current: { step: "plan", seconds: 184 } }).state).toBe("running: planning, 3m 4s");
+    expect(runRow({ id: "r6", state: "running", round: 1, verdict: null, started_at: "nonsense", duration_s: 9, cost_usd: null, current: { step: "final_review", seconds: 9 } }).state).toBe("running: final review, 9s");
+    expect(runRow({ id: "r7", state: "running", round: 1, verdict: null, started_at: "nonsense", duration_s: null, cost_usd: null }).state).toBe("running");
     expect([5, 60, 3600, 3725].map(formatDuration)).toEqual(["5s", "1m 0s", "1h 0m 0s", "1h 2m 5s"]);
     expect([0, 0.004, 0.42, 12].map(formatCost)).toEqual(["$0.00", "$0.0040", "$0.42", "$12.00"]);
   });

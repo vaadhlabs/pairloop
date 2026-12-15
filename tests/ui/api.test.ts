@@ -309,6 +309,25 @@ describe("ui api", () => {
     expect(runs[0]).toMatchObject({ id: b.id, cost_usd: 7, cash_usd: 3 });
   });
 
+  it("ui: a running run's entry counts its time to now and names its step with the time since its last logged call", async () => {
+    const at = (ago: number) => new Date(Date.now() - ago * 1000).toISOString();
+    const a = await createRun(repo.root, "p", "20260101-000000-aaaa");
+    await writeStatus(a.dir, status(a.id, { state: "running", step: "plan", round: 0, started_at: at(200), updated_at: at(194) }));
+    await writeFile(join(a.dir, "log.jsonl"), JSON.stringify({ role: "tests", agent: "shell", step: "test", started: at(200), ended: at(194), exit: 1 }) + "\n");
+    for (const runs of [(await api("GET", "/api/state")).json.runs, (await api("GET", "/api/runs")).json.runs]) {
+      expect(runs[0].duration_s).toBeGreaterThanOrEqual(199);
+      expect(runs[0].duration_s).toBeLessThan(230);
+      expect(runs[0].current.step).toBe("plan");
+      expect(runs[0].current.seconds).toBeGreaterThanOrEqual(193);
+      expect(runs[0].current.seconds).toBeLessThan(224);
+    }
+    const b = await createRun(repo.root, "p", "20260102-000000-bbbb");
+    await writeStatus(b.dir, status(b.id, { state: "running", step: "build", started_at: at(50), updated_at: at(50) }));
+    const fresh = (await api("GET", "/api/runs")).json.runs[0];
+    expect(fresh.current.step).toBe("build");
+    expect(fresh.current.seconds).toBeGreaterThanOrEqual(49);
+  });
+
   it("ui: a paused run's list entry says when its usage limit resets", async () => {
     const a = await createRun(repo.root, "p", "20260101-000000-aaaa");
     await writeStatus(a.dir, status(a.id, { state: "paused", paused: { role: "implementer", message: "usage limit reached", resetsAt: "2026-01-01T15:00:00.000Z" } }));
