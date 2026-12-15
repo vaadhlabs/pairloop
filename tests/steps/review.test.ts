@@ -116,6 +116,41 @@ describe("review", () => {
     expect(prompt).toContain("`verdict` is exactly one of these words:");
   });
 
+  it("review: the reviewer is told to go through the prompt item by item, and to look before claiming something about the project", async () => {
+    const agent = new FakeAgent([{ output: JSON.stringify(review({ verdict: "accept", findings: [] })) }]);
+    await runReviewer(ctx(agent), 1, { plan, diff: "d", tests });
+    const prompt = await readFile(join(runDir, "review-prompt-1.md"), "utf8");
+    const at = (x: string) => prompt.indexOf(x);
+    expect(at("## How to review")).toBeGreaterThan(0);
+    expect(prompt).toContain("Compare the diff with the user prompt, not only with the plan: the plan may have dropped or changed something.");
+    expect(prompt).toContain("search the project first");
+    // the same every round, so it sits in the part a prompt cache can reuse
+    expect(at("## How to review")).toBeLessThan(at("## User prompt"));
+  });
+
+  it("review: what the prompt asked for and isn't done becomes a note for the person when nothing must be fixed", async () => {
+    const asked = [
+      { item: "a table", status: "done", where: "src/t.ts:1" },
+      { item: "the role in the customer template", status: "partly", where: "it is in the product stack; the template isn't in this project" },
+      { item: "a migration", status: "not_done", where: "nothing in the diff" },
+    ];
+    const notes = [{ title: "n", detail: "d" }];
+    const run = async (over: Record<string, unknown>) => runReviewer(ctx(new FakeAgent([{ output: JSON.stringify(review({ asked, notes, ...over })) }])), 1, { plan, diff: "d", tests });
+    const shown = [
+      { title: "Only partly done: the role in the customer template", detail: "it is in the product stack; the template isn't in this project" },
+      { title: "Not done: a migration", detail: "nothing in the diff" },
+      { title: "n", detail: "d" },
+    ];
+    expect((await run({ verdict: "accept", findings: [] })).notes).toEqual(shown);
+    expect((await run({ verdict: "fix", findings: [{ ...finding, severity: "optional" }] })).notes).toEqual(shown);
+    expect(await readFile(join(runDir, "round-1.md"), "utf8")).toContain("- Not done: a migration: nothing in the diff");
+    // a fix round comes next, and its review says what is still missing
+    expect((await run({ verdict: "fix" })).notes).toEqual(notes);
+    expect((await run({ verdict: "ask_human", findings: [] })).notes).toEqual(notes);
+    // a reviewer that leaves the list out is still read
+    expect((await run({ asked: undefined, verdict: "accept", findings: [] })).notes).toEqual(notes);
+  });
+
   it("review: a rejected answer is kept next to the one that replaced it", async () => {
     const agent = new FakeAgent([{ output: "{ first try" }, { output: JSON.stringify(review({ verdict: "accept", findings: [] })) }]);
     expect((await runReviewer(ctx(agent), 1, { plan, diff: "d", tests })).verdict).toBe("accept");

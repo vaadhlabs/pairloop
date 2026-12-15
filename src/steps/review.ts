@@ -44,7 +44,12 @@ const VERDICTS = {
 export type Verdict = keyof typeof VERDICTS;
 const VERDICT_WORDS = Object.keys(VERDICTS) as [Verdict, ...Verdict[]];
 
+/** One thing the user prompt asks for, and whether the change does it. */
+export type Asked = { item: string; status: "done" | "partly" | "not_done"; where: string };
+
 export type Review = {
+  /** The user prompt, item by item. Left out by findings files from before 0.2.1 and by a reviewer that skips it. */
+  asked?: Asked[];
   verdict: Verdict;
   summary: string;
   prompt_issues: string[];
@@ -76,6 +81,7 @@ const findingSchema = z.object({
 });
 
 const reviewSchema = z.object({
+  asked: z.array(z.object({ item: z.string(), status: z.enum(["done", "partly", "not_done"]), where: z.string().default("") })).default([]),
   verdict: z.enum(VERDICT_WORDS),
   summary: z.string(),
   prompt_issues: z.array(z.string()).default([]),
@@ -179,8 +185,24 @@ function singleCallSection(ctx: StepContext): string {
   );
 }
 
+/** What to check, and how. `single`: the reviewer has no tools, so it can't look anything up. */
+function methodText(single: boolean): string {
+  return [
+    "## How to review",
+    "Fill `asked` first: one entry for each bullet or sentence of the user prompt that asks for something. Copy it word for word; a summary drops the part that was missed. Then find every part of it in the diff. Compare the diff with the user prompt, not only with the plan: the plan may have dropped or changed something. " +
+      "`done` means done the way the prompt says and in the place it says (the file, template, account or service it names). Done somewhere else or another way is `partly`, even when the plan explains why; say the difference in `where`. " +
+      "Anything the prompt itself rules out for this run isn't asked for.",
+    "An item that isn't `done` is also a must_fix finding when the implementer can do it. When it can't (the file isn't in the project, or a person has to decide), leave it in `asked` and say in `where`, in one short sentence, what it needs. The person is shown every item that isn't `done`, so don't repeat one in `notes`.",
+    "Before you write that the rest of the project does something (\"every other table sets a name\"), " +
+      (single ? "make sure the text above shows it." : "search the project first and name a file that shows it in the finding.") +
+      " Leave out what you couldn't confirm.",
+  ].join("\n\n");
+}
+
 const DIFF_CAP = 4000;
 const SCHEMA_EXAMPLE = {
+  // first, so the reviewer has gone through the prompt before it picks a verdict
+  asked: [{ item: "one bullet or sentence of the user prompt, copied word for word", status: "done | partly | not_done", where: "src/file.ts:12, or what is missing" }],
   verdict: "fix",
   summary: "one sentence",
   prompt_issues: ["string"],
@@ -301,7 +323,7 @@ export type ReviewOutcome = { review: Review; carried: boolean };
 /**
  * The part of a review prompt that is the same every round of a run (and for the full and the resumed prompt), so
  * a provider's prompt cache can reuse it: the role line, the workspace note, the one-call note, the output example
- * (with `R<round>` placeholders, the round's number is in `roundHead`), the verdicts and the rules for `check`.
+ * (with `R<round>` placeholders, the round's number is in `roundHead`), the verdicts, how to review and the rules for `check`.
  */
 function stablePart(ctx: StepContext, single: boolean): string[] {
   const ws = workspaceText(ctx);
@@ -313,6 +335,7 @@ function stablePart(ctx: StepContext, single: boolean): string[] {
     ...(single ? [singleCallSection(ctx)] : []),
     `## Output\n\nExample shape:\n\n\`\`\`json\n${JSON.stringify(SCHEMA_EXAMPLE, null, 2)}\n\`\`\`\n\n` +
       `\`verdict\` is exactly one of these words:\n\n${VERDICT_WORDS.map((v) => `- \`${v}\`: ${VERDICTS[v]}`).join("\n")}`,
+    methodText(single),
     checkRulesText(ctx.config.verify.allow),
   ];
 }
@@ -532,9 +555,21 @@ export async function reviewRound(ctx: StepContext, round: number, input: Review
   };
   if (final.verdict === "fix" && (final.prompt_issues.length > 0 || final.plan_issues.length > 0)) final.verdict = "replan";
 
+  noteUndone(final);
+
   await writeFile(outputFile, JSON.stringify(final, null, 2) + "\n");
   await writeFile(join(ctx.runDir, `round-${round}${suffix}.md`), renderRound(final, round));
   return { review: final, carried };
+}
+
+/**
+ * A review that would end the run accepted tells the person about everything the prompt asked for that isn't done, as
+ * notes: accepting says the change is good, not that it is all there. With a must-fix the next review says it again.
+ */
+function noteUndone(r: Review): void {
+  if ((r.verdict !== "accept" && r.verdict !== "fix") || r.findings.some((f) => f.severity === "must_fix")) return;
+  const undone = (r.asked ?? []).filter((a) => a.status !== "done");
+  if (undone.length) r.notes = [...undone.map((a) => ({ title: `${a.status === "partly" ? "Only partly done" : "Not done"}: ${a.item}`, detail: a.where })), ...(r.notes ?? [])];
 }
 
 const SECTIONS: Array<[Finding["severity"], string]> = [

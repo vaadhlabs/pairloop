@@ -50,6 +50,8 @@ export type Plan = {
   steps: string[];
   checks: string[];
   difficulty: "easy" | "medium" | "hard";
+  /** What the plan says it leaves out or does otherwise than the prompt asks. Empty when it says none or has no such heading. */
+  differs?: string[];
   raw: string;
 };
 
@@ -76,7 +78,7 @@ export async function prepareOutput(path: string): Promise<void> {
   await rm(path, { force: true });
 }
 
-const HEADINGS = ["Goal", "Files", "Steps", "Acceptance checks", "Difficulty"] as const;
+const HEADINGS = ["Goal", "Files", "Steps", "Acceptance checks", "Differs from the prompt", "Difficulty"] as const;
 
 function sections(md: string): Map<string, string> {
   const out = new Map<string, string>();
@@ -139,6 +141,13 @@ export function workspaceText(ctx: StepContext): string {
   );
 }
 
+/** The list items of a section, each on its one line, without the bullet or number. */
+const listItems = (body: string): string[] =>
+  body
+    .split("\n")
+    .map((l) => /^\s*(?:[-*]|\d+\.)\s+(.*\S)\s*$/.exec(l)?.[1])
+    .filter((x): x is string => !!x);
+
 /**
  * A heading stuck to the end of a sentence (`Reading the tests first.## Goal`) is put on its own line: cursor-agent's
  * answer is its messages joined with nothing between them. With a space before it, it is a heading someone mentions.
@@ -158,10 +167,7 @@ export function parsePlan(text: string): Plan {
   const stepsBody = need("Steps");
   const diffBody = need("Difficulty");
 
-  const steps = stepsBody
-    .split("\n")
-    .map((l) => /^\s*(?:[-*]|\d+\.)\s+(.*\S)\s*$/.exec(l)?.[1])
-    .filter((x): x is string => !!x);
+  const steps = listItems(stepsBody);
   if (stepsBody && steps.length === 0) problems.push("## Steps has no list items");
 
   let difficulty: Plan["difficulty"] | undefined;
@@ -178,6 +184,7 @@ export function parsePlan(text: string): Plan {
     steps,
     checks: firstSpans(s.get("Acceptance checks") ?? ""),
     difficulty,
+    differs: listItems(s.get("Differs from the prompt") ?? "").filter((x) => !/^["'`(]*(?:none|nothing)\b[^a-z]*$/i.test(x)),
     raw: md,
   };
 }
@@ -195,6 +202,9 @@ A list of concrete steps, one list item each.
 
 ## Acceptance checks
 Shell commands that show the work is done, each in backticks.
+
+## Differs from the prompt
+Everything the prompt asks for that this plan leaves out, or does in another place or another way than the prompt says. One list item each, at most 30 words: what the prompt says, then what the plan does instead. Include what you couldn't find and replaced with something else. Leave out choices the prompt left to you and anything it rules out for this run. The person reads this list before the work starts, so put what matters most first; the reasons go under Steps. Write "none" when there is nothing.
 
 ## Difficulty
 One word: easy, medium or hard.`;

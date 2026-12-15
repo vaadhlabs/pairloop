@@ -402,6 +402,22 @@ describe("loop", () => {
     expect(logs.join("\n")).toContain(`pairloop restore ${r.runId} before-replan`);
   });
 
+  it("loop: what the plan does otherwise than the prompt is said before the build and again at the end, and a replan replaces it", async () => {
+    const differs = (what: string) => PLAN().replace("## Difficulty", `## Differs from the prompt\n- ${what}\n\n## Difficulty`);
+    await config();
+    const r = await run({
+      planner: [{ output: differs("No template here, so the role goes in the stack.") }, { output: differs("The template is left alone.") }],
+      implementer: [score(3, 0), score(4, 0)],
+      reviewer: [review("replan", [], { plan_issues: ["wrong place"] }), review("accept")],
+    });
+    expect(r.exitCode).toBe(0);
+    const said = logs.indexOf("[plan] the plan differs from your prompt: No template here, so the role goes in the stack.");
+    expect(said).toBeGreaterThan(-1);
+    expect(said).toBeLessThan(logs.findIndex((l) => l.startsWith("[build]")));
+    expect(r.status.notes).toEqual([{ title: "the plan differs from your prompt: The template is left alone.", detail: "" }]);
+    expect(logs.slice(logs.indexOf("Notes for you:")).slice(0, 2)).toEqual(["Notes for you:", "- the plan differs from your prompt: The template is left alone."]);
+  });
+
   it("loop: replan once then ask human", async () => {
     const r = await run({
       planner: [{ output: PLAN() }, { output: PLAN() }],

@@ -169,6 +169,17 @@ Notes with \`stray.ts\` outside a list.
     expect(() => parsePlan(NO_DIFF + "\nThis leaves out ## Difficulty\neasy\n")).toThrow(/missing ## Difficulty/);
   });
 
+  it("plan: what differs from the prompt is read as a list, and none or no heading means nothing", () => {
+    const withList = (body: string) => parsePlan(GOOD.replace("## Difficulty", `## Differs from the prompt\n${body}\n\n## Difficulty`)).differs;
+    expect(withList("- The prompt wants the role in the template. There is none here, so it goes in the stack.\n- No migration: nothing to move.")).toEqual([
+      "The prompt wants the role in the template. There is none here, so it goes in the stack.",
+      "No migration: nothing to move.",
+    ]);
+    for (const none of ["none", "None.", "- none", "- None.", '- "none"', ""]) expect(withList(none), none).toEqual([]);
+    expect(withList("- None of the tests cover this yet, as the prompt asks.")).toHaveLength(1);
+    expect(parsePlan(GOOD).differs).toEqual([]);
+  });
+
   it("plan: a rejected plan is kept next to the one that replaced it", async () => {
     const agent = new FakeAgent([{ output: `FIRST-TRY\n${NO_DIFF}` }, { output: GOOD }]);
     await runPlanner(ctx(agent));

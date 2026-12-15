@@ -591,6 +591,9 @@ async function baselineStep(run: Run): Promise<Step> {
   return status.step;
 }
 
+/** How a thing the plan leaves out or does otherwise than the prompt asks starts, in the log and in the notes for the person. */
+const DIFFERS = "the plan differs from your prompt";
+
 async function planStep(run: Run): Promise<Step> {
   const { status } = run;
   let feedback: string | undefined;
@@ -616,6 +619,11 @@ async function planStep(run: Run): Promise<Step> {
   }
   // the planner may have answered on stdout only; later steps read the plan from this file
   await writeFile(join(run.dir, "plan.md"), plan.raw);
+  // said now, while stopping the run still saves the build, and again with the result; a replan replaces the last plan's
+  for (const d of plan.differs ?? []) run.log(`[plan] ${DIFFERS}: ${d}`);
+  const notes = [...(status.notes ?? []).filter((n) => !n.title.startsWith(`${DIFFERS}: `)), ...(plan.differs ?? []).map((d) => ({ title: `${DIFFERS}: ${d}`, detail: "" }))];
+  if (notes.length) status.notes = notes;
+  else delete status.notes;
   return "gate";
 }
 
